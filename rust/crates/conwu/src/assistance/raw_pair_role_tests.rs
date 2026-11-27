@@ -1,0 +1,142 @@
+use super::*;
+
+#[test]
+fn probe_hashes_match_the_160n_wire_format() -> Result<()> {
+    let observer = "192.0.2.2:3478".parse()?;
+    for (mode, hash) in [
+        ("faketcp", "3de2e50464c73713597c448becc2a214f1555f520047e38e21bdebe68f1c20de"),
+        ("phantun", "8e722e64eb6103df2dd4a8dfc06927b9437bd968373ab8586987ceaa9d616fca"),
+        ("mimic", "d309cfa28fffbfd1b8cc084596f2a7acc764f7bd79e76981f69afc4e4706c49e"),
+        ("tcpraw", "0d8a93c77e6f295a075dd58ed2af007fc5dfd13ac9c3c06cd093ad9e5f3d289c"),
+        ("tcp", "52079f2e40ac4026aab043e340130bf76f320c0021a417adffdc61f42b4bdfa9"),
+        ("https", "5feba603d64b86e44580d17ca4422a13b75bde914da97edf0e3577ed3e3faa32"),
+    ] {
+        let plan = ProbePlan::new(mode, observer);
+        assert_eq!(plan.hash()?, hash, "{mode}");
+        assert_eq!(ProbePlan::read(&json!({"ProbePlan":plan,"ProbeHash":hash}), mode)?, Some(plan));
+    }
+    Ok(())
+}
+
+struct Pair {
+    service: Assist,
+    room: String,
+    host: Value,
+    guest: Value,
+    round: uuid::Uuid,
+    addresses: [IpAddr; 2],
+}
+
+impl Pair {
+    fn open(mode: &str, capabilities: [Option<u8>; 2]) -> Result<Self> {
+        let service = Assist::default();
+        let addresses = ["192.0.2.1".parse()?, "198.51.100.1".parse()?];
+        let plan = ProbePlan::new(mode, "192.0.2.2:3478".parse()?);
+        let hash = plan.hash()?;
+        let mut create = json!({"Endpoint":"192.0.2.1:48000","HostRoom":"123456","Mode":mode,
+            "Commitment":"A".repeat(64),"ProbePlan":plan,"ProbeHash":hash,
+            "RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
+        if let Some(version) = capabilities[0] { create["RawPairRoles"] = json!(version); }
+        let host = service.request("create", &create, addresses[0])?;
+        let room = host["Room"].as_str().unwrap().to_owned();
+        let mut join = json!({"Code":room,"Mode":mode,"RequestId":conwu_core::id(),
+            "Commitment":"B".repeat(64),"RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
+        if let Some(version) = capabilities[1] { join["RawPairRoles"] = json!(version); }
+        let guest = service.request("join", &join, addresses[1])?;
+        let guest = service.request(&room, &json!({"Token":guest["Token"],"ProbeHash":hash,
+            "Endpoint":"198.51.100.1:48001","Ready":true}), addresses[1])?;
+        let host = service.request(&room, &json!({"Token":host["Token"],"Ready":true}), addresses[0])?;
+        let round = serde_json::from_value(guest["Round"].clone())?;
+        assert_eq!(host["Round"], guest["Round"]);
+        Ok(Self { service, room, host, guest, round, addresses })
+    }
+
+    fn update(&self, slot: usize, value: &Value) -> Result<Value> {
+        let participant = [&self.host, &self.guest][slot];
+        self.service.request(&self.room, &json!({"Token":participant["Token"],"RawPairRoleUpdate":value}),
+            self.addresses[slot])
+    }
+}
+
+#[test]
+fn mixed_peers_keep_the_160n_room_and_legacy_offer() -> Result<()> {
+    for versions in [[None, None], [None, Some(1)], [Some(1), None], [Some(1), Some(2)]] {
+        let pair = Pair::open("faketcp", versions)?;
+        assert!(pair.host.get("RawPairRoles").is_none());
+        assert!(pair.guest.get("RawPairRoles").is_none());
+        assert_eq!(pair.guest["RawHostPrediction"], true);
+        let legacy = json!({"Token":pair.host["Token"],"RawPredictionRound":pair.round,
+            "ProbeHash":pair.host["ProbeHash"],"RawHostPorts":[42072]});
+        assert_eq!(pair.service.request(&pair.room, &legacy, pair.addresses[0])?["RawHostPorts"], json!([42072]));
+        let update = json!({"Round":pair.round,"CanBurst":true,"PlanHash":pair.host["ProbeHash"]});
+        assert!(pair.update(0, &update).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_roles_are_scoped_to_the_authenticated_room_participants() -> Result<()> {
+    let pair = Pair::open("mimic", [Some(1), Some(1)])?;
+    let declaration = json!({"Round":pair.round,"CanBurst":false,"PlanHash":pair.host["ProbeHash"]});
+    let message = json!({"Token":pair.guest["Token"],"RawPairRoleUpdate":declaration});
+    assert!(pair.service.request(&pair.room, &message, pair.addresses[0]).is_err());
+    let withdraw = json!({"Token":pair.guest["Token"],"Withdraw":true});
+    pair.service.request(&pair.room, &withdraw, pair.addresses[1])?;
+    let legacy_guest = pair.service.request("join", &json!({"Mode":"mimic","Code":pair.room,
+        "RequestId":conwu_core::id(),"Commitment":"C".repeat(64),"RawHostPrediction":true,
+        "RawMultiCandidate":true,"RawRoundSync":true}), pair.addresses[1])?;
+    assert!(legacy_guest.get("RawPairRoles").is_none());
+    assert_eq!(legacy_guest["RawMultiCandidate"], true);
+    assert!(pair.service.request(&pair.room, &message, pair.addresses[1]).is_err());
+    for mode in ["tcp", "https"] {
+        let native = Pair::open(mode, [Some(1), Some(1)])?;
+        assert!(native.host.get("RawPairRoles").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn raw_roles_bind_the_sender_offer_and_retries_to_the_current_room_round() -> Result<()> {
+    for mode in ["faketcp", "phantun", "mimic", "tcpraw"] {
+        for sender in 0..2 {
+            let pair = Pair::open(mode, [Some(1), Some(1)])?;
+            assert_eq!(pair.host["RawPairRoles"], 1);
+            assert_eq!(pair.guest["RawPairRoles"], 1);
+            assert_eq!(pair.guest["TcpPrediction"], false);
+            assert_eq!(pair.guest["RawHostPrediction"], false);
+            let mut burst = json!({"Round":pair.round,"CanBurst":true,"PlanHash":pair.host["ProbeHash"]});
+            let dial = json!({"Round":pair.round,"CanBurst":false,"PlanHash":pair.host["ProbeHash"]});
+            let mut premature = burst.clone();
+            premature["Offer"] = json!({"Attempt":0,"Ports":[42072]});
+            assert!(pair.update(1 - sender, &premature).is_err());
+            let mut wrong = burst.clone();
+            wrong["PlanHash"] = json!("0".repeat(64));
+            assert!(pair.update(sender, &wrong).is_err());
+            assert!(pair.update(sender, &burst)?["Prediction"]["Senders"].is_null());
+            let reply = pair.update(1 - sender, &dial)?;
+            assert_eq!(reply["Prediction"]["Senders"], json!([sender,sender]));
+            burst["Offer"] = json!({"Attempt":0,"Ports":[42072]});
+            assert!(pair.update(1 - sender, &burst).is_err());
+            pair.update(sender, &burst)?;
+            pair.update(sender, &burst)?;
+            assert_eq!(pair.update(1 - sender, &dial)?["Prediction"]["Offers"][0], burst["Offer"]);
+            let legacy = json!({"Token":pair.host["Token"],"RawPredictionRound":pair.round,
+                "ProbeHash":pair.host["ProbeHash"],"RawHostPorts":[42072]});
+            assert!(pair.service.request(&pair.room, &legacy, pair.addresses[0]).is_err());
+            pair.service.rooms.lock().unwrap().get_mut(&pair.room).unwrap().start =
+                Some(Instant::now() - TCP_PREDICTION_TTL - Duration::from_secs(1));
+            assert!(pair.update(sender, &burst).unwrap_err().is::<RawRoundExpired>());
+            let retry = json!({"Token":pair.host["Token"],"RetryRound":pair.round});
+            let next = pair.service.request(&pair.room, &retry, pair.addresses[0])?;
+            assert_ne!(next["Round"], json!(pair.round));
+            assert_eq!(pair.service.request(&pair.room, &retry, pair.addresses[0])?["Round"], next["Round"]);
+            assert!(pair.update(sender, &burst).unwrap_err().is::<RawRoundExpired>());
+            let mut fresh = dial.clone();
+            fresh["Round"] = next["Round"].clone();
+            let ready = pair.update(1 - sender, &fresh)?;
+            assert!(ready["Prediction"]["Senders"].is_null());
+            assert_eq!(ready["Prediction"]["Offers"], json!([null,null]));
+        }
+    }
+    Ok(())
+}

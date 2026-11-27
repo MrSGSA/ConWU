@@ -98,9 +98,12 @@ impl RoomPrediction {
         }
         let state = state.as_mut().unwrap();
         let declaration = update.declaration();
-        ensure!(*state.ready[slot].get_or_insert_with(|| declaration.clone()) == declaration,
+        ensure!(state.ready[slot].as_ref().is_none_or(|previous| previous == &declaration),
             "端口预测配置或角色已改变");
-        let senders = state.ready[0].as_ref().zip(state.ready[1].as_ref())
+        // A rejected offer must not pin the role before this participant declares it.
+        let mut ready = state.ready.each_ref().map(Option::as_ref);
+        ready[slot] = Some(&declaration);
+        let senders = ready[0].zip(ready[1])
             .map(|(a, b)| sender_order(0, a, 1, b)).transpose()?;
         if let Some(offer) = update.offer {
             let attempt = usize::from(offer.attempt);
@@ -113,6 +116,7 @@ impl RoomPrediction {
                 "端口预测候选已提交"
             );
         }
+        state.ready[slot].get_or_insert(declaration);
         let offers = std::array::from_fn(|attempt| {
             senders.as_ref().and_then(|plan| plan.get(attempt))
                 .filter(|&&sender| usize::from(sender) != slot)

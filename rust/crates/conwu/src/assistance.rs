@@ -273,6 +273,7 @@ struct Participant {
     ready: bool,
     prediction: bool,
     raw_round_sync: bool,
+    raw_pair_roles_v1: bool,
 }
 struct Room {
     owner: Participant,
@@ -322,6 +323,11 @@ impl Room {
     fn stable_raw_round(&self) -> bool {
         self.raw_multi_requested && self.owner.raw_round_sync
             && self.guest.as_ref().is_some_and(|guest| guest.raw_round_sync)
+    }
+
+    fn raw_pair_roles_v1(&self) -> bool {
+        self.probe_hash.is_some() && self.stable_raw_round() && self.owner.raw_pair_roles_v1
+            && self.guest.as_ref().is_some_and(|guest| guest.raw_pair_roles_v1)
     }
 
     fn prediction_window(&self) -> Option<Duration> {
@@ -491,6 +497,7 @@ impl Assist {
                     ready,
                     prediction,
                     raw_round_sync: input["RawRoundSync"] == true,
+                    raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
                 },
                 guest: None,
                 withdrawn_guest: None,
@@ -560,6 +567,7 @@ impl Assist {
                     ready: false,
                     prediction,
                     raw_round_sync: input["RawRoundSync"] == true,
+                    raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
                 });
             }
             return Ok(room_state(&key, r, r.guest.as_ref().unwrap()));
@@ -604,6 +612,7 @@ impl Assist {
             return Ok(reply);
         }
         if let Some(raw_round) = input.get("RawPredictionRound") {
+            ensure!(!r.raw_pair_roles_v1(), "此轮已协商双端预测角色");
             ensure!(r.probe_hash.as_ref().is_none_or(|hash| input["ProbeHash"] == *hash),
                 "原始 TCP 探测配置未确认");
             let round: uuid::Uuid = serde_json::from_value(raw_round.clone())?;
@@ -632,16 +641,20 @@ impl Assist {
             if arm { r.raw_guest_ready = true; }
             return Ok(room_state(&key, r, if owner { &r.owner } else { r.guest.as_ref().unwrap() }));
         }
-        if let Some(update) = input.get("PredictionUpdate") {
+        let raw_update = input.get("RawPairRoleUpdate");
+        if let Some(update) = raw_update.or_else(|| input.get("PredictionUpdate")) {
             let update: PredictionUpdate = serde_json::from_value(update.clone())?;
             ensure!(r.probe_hash.as_ref().is_none_or(|hash| update.plan_hash.as_ref() == Some(hash)),
                 "TCP 探测配置未确认");
-            ensure!(
-                r.predicts()
-                    && r.round == update.round
-                    && r.start.is_some_and(|start| start.elapsed() < TCP_PREDICTION_TTL),
-                "首次配对的端口预测轮次无效或过期"
-            );
+            let active = r.round == update.round
+                && r.start.is_some_and(|start| start.elapsed() < TCP_PREDICTION_TTL);
+            if raw_update.is_some() {
+                ensure!(r.raw_pair_roles_v1() && input.get("PredictionUpdate").is_none(),
+                    "此会话未协商该首配预测方式");
+                ensure!(active, RawRoundExpired);
+            } else {
+                ensure!(r.predicts() && active, "首次配对的端口预测轮次无效或过期");
+            }
             let result = port_prediction::RoomPrediction::update(
                 &mut r.prediction, if owner { 0 } else { 1 }, update,
             )?;
@@ -701,7 +714,7 @@ impl Assist {
             r.clear_round();
         }
         if let Some(value) = input.get("RetryMimicRound") {
-            ensure!(!owner && ready && r.mode == "mimic" && r.stable_raw_round(),
+            ensure!(!owner && ready && r.mode == "mimic" && r.stable_raw_round() && !r.raw_pair_roles_v1(),
                 "此会话不支持从机请求 Mimic 新轮次");
             let failed: uuid::Uuid = serde_json::from_value(value.clone())?;
             // Retries of this request must not invalidate a newly scheduled round.
@@ -947,13 +960,20 @@ impl Assist {
 fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
     let window = r.start.zip(r.prediction_window())
         .map(|(start, lifetime)| lifetime.saturating_sub(start.elapsed()).as_millis() as u64);
-    json!({"Room":key,"Token":p.token,"Expires":r.expires,"HostRoom":r.host_room,"Commitment":r.commitment,"HostEndpoint":r.owner.endpoint,"GuestEndpoint":r.guest.as_ref().map(|g|g.endpoint.as_str()).unwrap_or(""),"Round":r.round,"StartAfterMilliseconds":r.start.map(|t|(FIRST_CONTACT_LEAD.as_millis() as i64-t.elapsed().as_millis() as i64).max(-30000)).unwrap_or(0),"PredictionWindowMilliseconds":window,"Mode":r.mode,"TcpPrediction":r.predicts(),
-        "RawPredictionSupported":r.raw_prediction_supported,"RawHostPrediction":r.raw_prediction_requested,
-        "RawMultiCandidate":r.raw_multi_requested,"RawHostPorts":r.raw_host_ports,
-        "MimicRoundRetry":r.mode == "mimic" && r.stable_raw_round(),
-        "MimicEndpointRotation":r.rotate_mimic_endpoint && r.stable_raw_round(),
-        "RawHostPort":r.raw_host_port,"RawGuestReady":r.raw_guest_ready,"ProbePlan":r.probe,"ProbeHash":r.probe_hash,"ShortCode":r.probe.is_some()})
+    let dynamic = r.raw_pair_roles_v1();
+    let mut state = json!({"Room":key,"Token":p.token,"Expires":r.expires,"HostRoom":r.host_room,"Commitment":r.commitment,"HostEndpoint":r.owner.endpoint,"GuestEndpoint":r.guest.as_ref().map(|g|g.endpoint.as_str()).unwrap_or(""),"Round":r.round,"StartAfterMilliseconds":r.start.map(|t|(FIRST_CONTACT_LEAD.as_millis() as i64-t.elapsed().as_millis() as i64).max(-30000)).unwrap_or(0),"PredictionWindowMilliseconds":window,"Mode":r.mode,"TcpPrediction":r.predicts(),
+        "RawPredictionSupported":r.raw_prediction_supported,"RawHostPrediction":r.raw_prediction_requested && !dynamic,
+        "RawMultiCandidate":r.raw_multi_requested && !dynamic,"RawHostPorts":r.raw_host_ports,
+        "MimicRoundRetry":r.mode == "mimic" && r.stable_raw_round() && !dynamic,
+        "MimicEndpointRotation":r.rotate_mimic_endpoint && r.stable_raw_round() && !dynamic,
+        "RawHostPort":r.raw_host_port,"RawGuestReady":r.raw_guest_ready,"ProbePlan":r.probe,"ProbeHash":r.probe_hash,"ShortCode":r.probe.is_some()});
+    if dynamic {
+        state["RawPairRoles"] = json!(1);
+    }
+    state
 }
+#[cfg(test)]
+mod raw_pair_role_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1963,7 +1983,7 @@ impl Client {
             crate::dns::remember_coordinator(&self.base, remote);
         }
         if status == reqwest::StatusCode::BAD_REQUEST
-            && input.get("RawPredictionRound").is_some()
+            && (input.get("RawPredictionRound").is_some() || input.get("RawPairRoleUpdate").is_some())
             && result["Error"] == RAW_ROUND_EXPIRED
         {
             return Err(RawRoundExpired.into());
