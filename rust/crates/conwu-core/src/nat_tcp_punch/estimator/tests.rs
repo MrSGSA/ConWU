@@ -28,6 +28,26 @@ fn coupled_stride() -> NatRegime {
 }
 
 #[test]
+fn short_sequential_bracket_keeps_the_middle_with_skewed_submission_times() {
+    let domain = PortDomain::default();
+    let regime = NatRegime::Sequential { beta: PortCoupling::Independent };
+    for (first, last, middle) in [(42069, 42075, 42072), (42075, 42069, 42072),
+                                  (65533, 1027, 1024), (1027, 65533, 1024)] {
+        // First timing is the 160n FakeTCP failure, relative to the first SYN.
+        for middle_us in [1133, 79] {
+            let observation = MappingObservation {
+                l1: 47999, l_mid: 48000, l2: 48001, p1: first, p2: Some(last),
+            };
+            let timing = BurstTiming { first_us: 0, middle_us, last_us: 1212 };
+            let ports = rank_candidates_with_timing(domain, observation, &regime, 4, Some(timing));
+            assert_eq!(ports.len(), 4);
+            assert!(ports.contains(&middle), "{ports:?} missing {middle}");
+            assert!(!ports.contains(&first) && !ports.contains(&last));
+        }
+    }
+}
+
+#[test]
 fn a_one_port_residual_difference_keeps_the_wide_bracket_center_and_edges() {
     let domain = PortDomain::default();
     let regime = NatRegime::Strided { beta: PortCoupling::Coupled, stride: 129, residuals: vec![0, 1] };

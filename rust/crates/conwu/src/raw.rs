@@ -755,6 +755,9 @@ impl Drop for CandidateReceiver {
 }
 
 impl ClientObservation {
+    pub(crate) fn native_mapping(&self) -> Option<&crate::native_map::Mapping> {
+        self.native.as_deref()
+    }
     pub(crate) fn tcp_observation(&self) -> &tokio::sync::Mutex<Option<crate::discovery::TcpObservation>> {
         self.native.as_ref().map_or(&self.tcp, |mapping| mapping.observation())
     }
@@ -802,7 +805,7 @@ impl ClientObservation {
         let guard = Firewall::open(mode, true, self.local, peer)?;
         if mode != "tcpraw" { guard.protect(self.local, self.observer)?; }
         let (child, _, control) = spawn(engine, mode, true, self.local, socket.local_addr()?,
-            &[self.observer.to_string()], Capture::for_recovery(mode, peer), "成员重连独立发送端").await?;
+            &[self.observer.to_string()], Capture::for_recovery(mode, peer), "同源配对接收器").await?;
         Ok(CandidateReceiver { socket, control: control.context("恢复发送端缺少控制句柄")?, child: Some(child), guard: Some(guard) })
     }
 

@@ -649,6 +649,14 @@ pub fn rank_candidates_with_timing(
                     }
                 }
             }
+            // Submission time can cluster at an anchor even when exactly one
+            // allocation occurred between the two. Keep the midpoint in the
+            // existing budget for a short sequential bracket.
+            if matches!(regime, NatRegime::Sequential { .. }) && k2.unsigned_abs() <= 12
+                && push(first_base, k2 / 2, 0)
+            {
+                return candidates;
+            }
         }
         // This visits consecutive ticks in midpoint-distance order. One
         // period covers the lattice, including both occupied tick classes.

@@ -1,6 +1,8 @@
 pub(crate) mod diagnostics;
 pub(super) mod wire;
 mod raw_member;
+mod raw_first_pair;
+pub(super) use crate::assistance::raw_pair_roles;
 pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
 use super::{Engine, Running, remote_member};
@@ -207,12 +209,16 @@ fn interface(_observer: SocketAddrV4, _local: Ipv4Addr) -> Result<u32> {
 #[derive(Clone)]
 struct Estimate {
     samples: usize,
+    preserves_ports: bool,
     domain: PortDomain,
     alternate_domain: Option<PortDomain>,
     regime: NatRegime,
 }
 
 impl Estimate {
+    fn raw_pair_sender(&self, path: ObservedPath) -> bool {
+        self.budget().is_some() && !(self.preserves_ports && path.local.port() == path.mapped.port())
+    }
     fn role_hint(&self) -> Option<PredictionRole> {
         match self.regime {
             NatRegime::Strided { .. } => Some(PredictionRole::Strided),
@@ -499,6 +505,7 @@ async fn warmup(
     let mut samples = 0;
     let mut estimator = NatPortEstimator::default();
     let mut pairs = 0;
+    let mut preserves_ports = true;
     for _ in 0..MAX_WARMUP_ROUNDS {
         let sample = async {
             let (burst, _) = start_burst(path, path.observer, true, None, stop).await?;
@@ -515,6 +522,8 @@ async fn warmup(
         match sample {
             Ok(observation) => {
                 samples += 1;
+                preserves_ports &= observation.p1 == observation.l1
+                    && observation.p2.is_none_or(|port| port == observation.l2);
                 pairs += usize::from(observation.p2.is_some());
                 estimator.observe(observation);
             }
@@ -528,6 +537,7 @@ async fn warmup(
     tracing::debug!(complete_pairs = pairs, "TCP STUN 热身结束");
     let profile = estimator.regime().cloned().map(|regime| Estimate {
         samples,
+        preserves_ports: pairs >= 2 && preserves_ports,
         domain: estimator.domain(),
         alternate_domain: estimator.alternate_domain(),
         regime,
@@ -606,22 +616,11 @@ impl Session<'_> {
                 };
                 Ok(Feedback { senders: reply.senders, offer })
             }
-            Signal::Room { state, .. } => {
+            Signal::Room { state, slot } => {
                 let room = state["Room"].as_str().context("配对房间编号缺失")?;
-                let reply = self.client.room(room, &serde_json::json!({"Token":state["Token"],"PredictionUpdate":update})).await?;
-                ensure!(
-                    ["Room", "Token", "HostRoom", "Commitment", "HostEndpoint", "GuestEndpoint", "Mode", "ProbePlan", "ProbeHash"]
-                        .iter().all(|key| reply[*key] == state[*key])
-                        && reply["TcpPrediction"] == true,
-                    "首次配对预测与本轮端点不符"
-                );
-                let reply: RoomPredictionReply = serde_json::from_value(reply["Prediction"].clone())?;
-                ensure!(reply.round == self.round, "首次配对预测轮次已改变");
+                let response = self.client.room(room, &update.room_message(state)).await?;
+                let reply = RoomPredictionReply::read(state, &response, self.round, *slot)?;
                 let offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
-                if let Some(offer) = &offer {
-                    PredictionUpdate { round: self.round, can_burst: true, offer: Some(offer.clone()), ..Default::default() }.validate()?;
-                    ensure!(Some(usize::from(offer.attempt)) == peer_attempt, "端口预测候选序号无效");
-                }
                 Ok(Feedback { senders: reply.senders, offer })
             }
         }
@@ -647,6 +646,8 @@ impl Session<'_> {
     }
 
     async fn plan(&self, estimate: Option<&Estimate>) -> Result<Option<SenderPlan>> {
+        let raw_pair = matches!(self.signal, Signal::Room { state, .. } if raw_pair_roles(state));
+        let estimate = estimate.filter(|e| !raw_pair || e.raw_pair_sender(self.path));
         let can_burst = estimate.is_some_and(|e| e.budget().is_some());
         let role_hint = estimate.and_then(Estimate::role_hint);
         self.trace.stage(if can_burst { "offer_sender_role" } else { "offer_dial_only" });
@@ -655,6 +656,7 @@ impl Session<'_> {
             .await?
         else {
             self.trace.close("plan_timeout");
+            if raw_pair { return Err(crate::assistance::RawRoundExpired.into()); }
             return Ok(None);
         };
         let (local_slot, peer_slot) = match self.signal {
@@ -1197,6 +1199,14 @@ impl Engine {
             (*running.observed_tcp.read().unwrap()).into_iter().chain(observation)
                 .find_map(|p| for_listener(p.local, p.mapped, p.observer))
         };
+        if raw_pair_roles(state) {
+            let path = path.filter(|p| SocketAddr::V4(p.mapped) == report)
+                .context("主机同源观察与本轮登记端点不符")?;
+            let mapping = (mode == "faketcp").then(|| self.faketcp_receiver(path.local.port())).transpose()?;
+            let observation = mapping.as_ref().map_or(&running.tcp_observation, |m| m.observation());
+            self.raw_first_pair_host(id, mode, path, observation, client, state, round, peer, stop).await?;
+            return Ok(());
+        }
         if agreed.is_some() && path.is_none() {
             if state["RawMultiCandidate"] == true {
                 let log = RoundLog::new(Trace::new(round, "first_pair", "burst", mode), &self.events);
@@ -1621,6 +1631,12 @@ impl RawPunch<'_> {
     async fn candidates(&self, engine: &Engine, egress: &CachedEgress,
         estimate: Option<&Estimate>, registered: u16,
     ) -> Result<(Vec<u16>, bool)> {
+        self.candidates_on(engine, egress, estimate, registered, None).await
+    }
+
+    async fn candidates_on(&self, engine: &Engine, egress: &CachedEgress,
+        estimate: Option<&Estimate>, registered: u16, worker: Option<Arc<crate::native::Attachment>>,
+    ) -> Result<(Vec<u16>, bool)> {
         let Self { mode, path, peer, client, fake, trace, attempt, stop, .. } = *self;
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()),
             "对端与 TCP STUN 使用不同的本机出口");
@@ -1633,7 +1649,11 @@ impl RawPunch<'_> {
                 &shared
             };
             ensure!(mapping.local == SocketAddr::V4(path.local), "FakeTCP 同源接收器已改变");
-            RawProbe::Fake(mapping.prepare_burst(peer, client).await?.arm_syn().await?)
+            let worker = match worker {
+                Some(worker) => worker,
+                None => mapping.prepare_burst(peer, client).await?,
+            };
+            RawProbe::Fake(worker.arm_syn().await?)
         } else {
             let control = self.control.cloned().or_else(|| engine.raw_controls.lock().unwrap()
                 .get(&(mode.to_owned(), path.local.port())).cloned())

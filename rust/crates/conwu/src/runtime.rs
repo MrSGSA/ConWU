@@ -1638,12 +1638,14 @@ impl Engine {
         let probe = same_source.map(|path| crate::assistance::ProbePlan::new(mode, path.observer));
         let probe_hash = probe.as_ref().map(crate::assistance::ProbePlan::hash).transpose()?;
         let host = Host::new(name, Some(node_private))?;
-        let (state, retries) = client.create_pair_room(json!({
+        let mut create = json!({
             "Endpoint":endpoint.to_string(),"HostRoom":host.ticket.code,"Commitment":host.key.commitment,
             "Mode":mode,"Ready":!native_prepare,"TcpPrediction":prediction.is_some(),
             "RawHostPrediction":raw_tcp_mode(mode) && n.settings.manual_endpoint.is_empty(),
             "RawMultiCandidate":true,"RawRoundSync":true,"MimicEndpointRotation":mode == "mimic","ProbePlan":probe,"ProbeHash":probe_hash
-        })).await?;
+        });
+        if raw_tcp_mode(mode) && automatic && probe.is_some() { create["RawPairRoles"] = json!(1); }
+        let (state, retries) = client.create_pair_room(create).await?;
         if retries > 0 {
             let _ = self.events.try_send(Event::Log { level: "INFO".into(),
                 text: format!("协调配对创建房间重试 {retries} 次后成功") });
@@ -1797,10 +1799,11 @@ impl Engine {
                                 let client = client.clone();
                                 let running = running.clone();
                                 let prediction = prediction.filter(|_| updated["TcpPrediction"] == true);
-                                let mimic_pair = updated["Mode"] == "mimic" && updated["RawMultiCandidate"] == true;
+                                let raw_roles = tcp_prediction::raw_pair_roles(&updated);
+                                let mimic_pair = updated["Mode"] == "mimic" && (updated["RawMultiCandidate"] == true || raw_roles);
                                 let task = engine.tracker.spawn(async move {
                                     tokio::select! {_=token.cancelled()=>return,_=tokio::time::sleep(delay)=>{}}
-                                    if updated["RawHostPrediction"] == true {
+                                    if raw_roles || updated["RawHostPrediction"] == true {
                                         let result = tokio::select! {
                                             _=token.cancelled()=>return,
                                             result=host.raw_pair_probe(&task_id, peer, &client, &updated, round, same_source, &token)=>result,
@@ -2858,10 +2861,11 @@ impl Engine {
             };
             // After submission, keep the bounded HTTPS exchange alive long
             // enough to receive the token needed to withdraw this request.
-            let input = json!({
+            let mut input = json!({
                 "Code":code.room,"RequestId":conwu_core::id(),"Commitment":exchange.key.commitment,
                 "Mode":code.mode,"TcpPrediction":stream_mode(&code.mode),"RawHostPrediction":raw_retry,"RawMultiCandidate":true,"RawRoundSync":true
             });
+            if raw_retry { input["RawPairRoles"] = json!(1); }
             let (state, retries) = client.join_pair_room(&input).await.map_err(|error| {
                 if coordinator.is_none() && transient_signal(&error) {
                     error.context("无法通过直连码中的 IP 访问协调服务器，请粘贴主机复制的完整直连码或填写协调地址")
@@ -2921,7 +2925,7 @@ impl Engine {
         targets: Vec<SocketAddr>,
         request: &Request,
         stop: &CancellationToken,
-        trace: &tcp_prediction::diagnostics::Trace,
+        trace: &tcp_prediction::diagnostics::Trace, attempt: usize,
     ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
         use futures_util::StreamExt;
 
@@ -2943,11 +2947,11 @@ impl Engine {
             RAW_CANDIDATE_RPC_WAIT
         };
         let attempts = raw_candidate_attempts(targets, |index, target| async move {
-                trace.socket(0, observed.local, target, "candidate_started", None);
+                trace.socket(attempt, observed.local, target, "candidate_started", None);
                 let trial = async {
                     let mut pipe = tokio::time::timeout(if legacy { wait } else { RAW_CANDIDATE_HELPER_WAIT },
                         observed.candidate_pipe(self, mode, target, total == 1, stop)).await??;
-                    trace.socket(0, observed.local, target, "bridge_ready", None);
+                    trace.socket(attempt, observed.local, target, "bridge_ready", None);
                     let mut request = request.clone();
                     let reply = tokio::time::timeout(wait, rpc_with_wait(&mut pipe, &mut request, stop, interval)).await??;
                     let ticket = reply.ticket.context("候选未返回配对会话")?;
@@ -2956,13 +2960,13 @@ impl Engine {
                 };
                 let result = match trial.await {
                     Ok(selected) => {
-                        trace.socket(0, observed.local, target, "ticket_validated", None);
+                        trace.socket(attempt, observed.local, target, "ticket_validated", None);
                         Ok(selected)
                     }
                     Err(error) => {
                         let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
                         let stage = if error.is::<tokio::time::error::Elapsed>() { "deadline" } else { "candidate_failed" };
-                        trace.socket(0, observed.local, target, stage, io);
+                        trace.socket(attempt, observed.local, target, stage, io);
                         Err(error)
                     }
                 };
@@ -3004,18 +3008,32 @@ impl Engine {
         stop: &CancellationToken,
     ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
         let trace = log.trace.clone();
+        self.join_receiver_candidates(prepared, &trace, stun_lease, state, registered, request, stop,
+            0, true, client.raw_pair_candidates(state, round)).await
+    }
+
+    async fn join_receiver_candidates(
+        &self, prepared: &mut crate::raw::CandidateReceiver, trace: &tcp_prediction::diagnostics::Trace,
+        stun_lease: &mut Option<discovery::StunLease>, state: &Value, registered: SocketAddr,
+        request: &Request, stop: &CancellationToken, attempt: usize, punch_registered: bool,
+        plan: impl std::future::Future<Output = Result<Vec<SocketAddr>>>,
+    ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
+        let mode = state["Mode"].as_str().context("配对承载缺失")?;
+        let dynamic = tcp_prediction::raw_pair_roles(state);
         trace.stage("registered_candidate");
         let result = async {
-            prepared.control.punch(registered, &[]).await?;
-            trace.socket(0, prepared.control.source, registered, "punch_queued", None);
+            if punch_registered {
+                prepared.control.punch(registered, &[]).await?;
+                trace.socket(attempt, prepared.control.source, registered, "punch_queued", None);
+            }
             let mut request = request.clone();
             request.id = conwu_core::id();
             let frame = pairing::encode(&request)?;
-            let plan = client.raw_pair_candidates(state, round);
             tokio::pin!(plan);
             let deadline = tokio::time::sleep(MIMIC_CANDIDATE_WINDOW);
             tokio::pin!(deadline);
             let mut plan_received = false;
+            let mut allowed = vec![registered];
             let retry_interval = Duration::from_secs(1);
             let mut attempts = HashMap::<SocketAddr, (u8, tokio::time::Instant)>::new();
             let mut resend = tokio::time::interval(retry_interval);
@@ -3030,16 +3048,19 @@ impl Engine {
                     }
                     _ = &mut deadline => {
                         trace.close("ticket_timeout");
-                        anyhow::bail!(FirstContact::NoReply { mode: "mimic".into(), prediction: true });
+                        anyhow::bail!(FirstContact::NoReply { mode: mode.into(), prediction: true });
                     }
                     result = &mut plan, if !plan_received => {
                         let candidates = result?;
-                        trace.ports(0, &candidates.iter().map(|c| c.port()).collect::<Vec<_>>());
+                        if !dynamic {
+                            trace.ports(attempt, &candidates.iter().map(|c| c.port()).collect::<Vec<_>>());
+                        }
                         trace.stage("offer_received");
                         for candidate in &candidates {
                             if *candidate != registered {
+                                allowed.push(*candidate);
                                 prepared.control.punch(*candidate, &[]).await?;
-                                trace.socket(0, prepared.control.source, *candidate, "punch_queued", None);
+                                trace.socket(attempt, prepared.control.source, *candidate, "punch_queued", None);
                             }
                         }
                         plan_received = true;
@@ -3050,13 +3071,15 @@ impl Engine {
                         }
                         let _ = self.events.try_send(Event::Log {
                             level: "INFO".into(),
-                            text: format!("Mimic 从机已准备同端口接收，尝试 {} 个主机候选", candidates.len()),
+                            text: format!("{mode} 从机已准备同端口接收，尝试 {} 个主机候选", candidates.len()),
                         });
                     }
                     _ = async {
                         tokio::select! { _ = resend.tick() => {}, _ = prepared.wait_bridge() => {} }
                     } => {
                         for bridge in prepared.bridges() {
+                            if !prepared.peer(bridge).is_some_and(|peer| peer.ip() == registered.ip()
+                                && (!dynamic || allowed.contains(&peer))) { continue; }
                             let now = tokio::time::Instant::now();
                             let (count, next) = attempts.entry(bridge).or_insert_with(|| {
                                 trace.stage("bridge_opened");
@@ -3072,6 +3095,7 @@ impl Engine {
                     result = prepared.socket.recv_from(&mut buffer) => {
                         let (length, bridge) = result?;
                         let Some(peer) = prepared.peer(bridge) else { continue };
+                        if peer.ip() != registered.ip() || dynamic && !allowed.contains(&peer) { continue; }
                         if let Some(ticket) = candidate_ticket(&buffer[..length], &request.id, state) {
                             trace.stage("ticket_validated");
                             let pipe = prepared.select(bridge, self, stop).await?;
@@ -3111,6 +3135,7 @@ impl Engine {
     ) -> Result<()> {
         let mut target = code.clone();
         let stream_pair = stream_mode(&code.mode);
+        let raw_roles = assistance.is_some_and(|(_, state)| tcp_prediction::raw_pair_roles(state));
         let raw_prediction = raw_tcp_mode(&code.mode) &&
             assistance.is_some_and(|(_, state)| state["RawHostPrediction"] == true);
         let probe = assistance.map(|(_, state)| crate::assistance::ProbePlan::read(state, &code.mode))
@@ -3234,7 +3259,7 @@ impl Engine {
                         stun_lease = Some(lease);
                         log.trace.stage("stun_ready_checked");
                     }
-                    let pipe = if raw_prediction { None } else {
+                    let pipe = if raw_prediction || raw_roles { None } else {
                         observed.prepare_raw(self, &code.mode, target.endpoint, assistance.is_some(), stop).await?
                     };
                     pipe
@@ -3249,8 +3274,8 @@ impl Engine {
                 }
                 // Use the scheduling and ordinary connect window to collect
                 // the guest profile on the pinned observer.
-                let _prewarm = if stream_pair && probe.is_some()
-                    && assistance.is_some_and(|(_, state)| state["TcpPrediction"] == true)
+                let _prewarm = if probe.is_some()
+                    && (raw_roles || stream_pair && assistance.is_some_and(|(_, state)| state["TcpPrediction"] == true))
                     && observed.mapped.ip() != target.endpoint.ip()
                     && let Some(path) = tcp_prediction::ObservedPath::new(observed.local, observed.mapped, observed.observer)
                 {
@@ -3290,6 +3315,7 @@ impl Engine {
                                     "HostEndpoint",
                                     "Mode",
                                     "RawMultiCandidate",
+                                    "RawPairRoles",
                                     "ProbePlan",
                                     "ProbeHash"
                                 ]
@@ -3361,6 +3387,15 @@ impl Engine {
                         .await?;
                 }
                 let mut carrier_target = target.endpoint;
+                if raw_roles {
+                    let (client, _) = assistance.context("原始承载首配缺少协调服务")?;
+                    let (round, state) = scheduled.as_ref().context("原始承载首配缺少协调轮次")?;
+                    let (selected_pipe, ticket, peer) = self.raw_first_pair_guest(
+                        observed, &request, client, state, *round, target.endpoint, stop,
+                    ).await?;
+                    target.endpoint = peer;
+                    break 'coordinated (selected_pipe, ticket);
+                }
                 if raw_prediction
                     && let Some((client, _)) = assistance
                     && let Some((round, state)) = scheduled.as_ref()
@@ -3437,7 +3472,7 @@ impl Engine {
                             tcp_prediction::watch_fallback(&self.components, observed.local, target.endpoint, &ports, trace)
                         } else { None };
                         self.join_raw_candidates(
-                            observed, &code.mode, state, target.endpoint, candidates, &request, stop, trace,
+                            observed, &code.mode, state, target.endpoint, candidates, &request, stop, trace, 0,
                         ).await.inspect_err(|e| {
                             trace.error(e); trace.close("no_valid_ticket");
                         })

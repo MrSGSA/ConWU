@@ -8,6 +8,52 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn first_pair_burst_guest_keeps_the_bridge_that_returned_the_bound_ticket() -> Result<()> {
+    use conwu_core::pairing::{Reply, Request, Ticket, decode, encode};
+    let app = crate::tests::app().await?;
+    let peer = SocketAddr::from((LOCAL, 42072));
+    let (mut prepared, bridge) = crate::raw::CandidateReceiver::test_member_bridge((LOCAL, 45000).into(), peer).await?;
+    let source = prepared.socket.local_addr()?;
+    let commitment = "A".repeat(64);
+    let state = serde_json::json!({"Mode":"phantun","Commitment":commitment,"RawPairRoles":1,"ProbeHash":"B".repeat(64)});
+    let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "phantun");
+    let request = Request { method: "join".into(), ..Default::default() };
+    let stop = CancellationToken::new();
+    let mut lease = None;
+    let receive = app.engine.join_receiver_candidates(&mut prepared, &trace, &mut lease, &state, peer,
+        &request, &stop, 0, false, async { Ok(vec![peer]) });
+    let host = async {
+        let mut packet = [0; 2049];
+        let (size, remote) = bridge.recv_from(&mut packet).await?;
+        assert_eq!(remote, source);
+        let received: Request = decode(&packet[..size])?;
+        assert_eq!(received.method, "join");
+        for bound in ["C".repeat(64), commitment] {
+            let ticket = Ticket {
+                room: conwu_core::id(), candidate: conwu_core::id(), code: String::new(), token: conwu_core::id(),
+                host_commitment: bound, host_name: "host".into(), expires: conwu_core::unix_seconds() + 60, identity: None,
+            };
+            let reply = Reply { id: received.id.clone(), ticket: Some(ticket), ..Default::default() };
+            bridge.send_to(&encode(&reply)?, remote).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((mut pipe, ticket, selected), ()) = time::timeout(TEST_WAIT, async { tokio::try_join!(receive, host) }).await??;
+    assert_eq!(ticket.host_commitment, state["Commitment"]);
+    assert_eq!(selected, peer);
+    prepared.finish().await;
+    pipe.tx.send(vec![1, 2, 3]).await?;
+    let mut bytes = [0; 8];
+    let (size, remote) = time::timeout(TEST_WAIT, bridge.recv_from(&mut bytes)).await??;
+    assert_eq!((&bytes[..size], remote), (&[1, 2, 3][..], source));
+    bridge.send_to(&[4, 5], source).await?;
+    assert_eq!(time::timeout(TEST_WAIT, pipe.rx.recv()).await?, Some(vec![4,5]));
+    drop(pipe);
+    app.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_member_anchor_failure_drops_live_middle_before_publishing_empty_offer() -> Result<()> {
     use tokio::io::AsyncReadExt;
     for mode in ["tcp", "https"] {
@@ -409,6 +455,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     };
 
     let dial_only = Estimate {
+        preserves_ports: false,
         samples: 6, domain: PortDomain::default(), alternate_domain: None,
         regime: if mode == "tcp" { NatRegime::Random }
             else { NatRegime::BoundedRandom { min: 30080, max: 30208 } },
@@ -509,6 +556,7 @@ async fn egress_changes_discard_the_cached_nat_profile() -> Result<()> {
     };
     let original = cache.entry(first.clone());
     *original.profile.lock().await = Some(Estimate {
+        preserves_ports: false,
         samples: 6,
         domain: PortDomain::default(),
         alternate_domain: None,
@@ -541,6 +589,7 @@ fn prediction_budget_distinguishes_regular_phase_shift_and_pba() {
         p2: Some(25476),
     };
     let model = Estimate {
+        preserves_ports: false,
         samples: 6,
         domain: PortDomain::default(),
         alternate_domain: None,
@@ -591,6 +640,7 @@ fn fixed_carrier_port_tests_both_wrap_domains_after_campus_warmup() {
         residuals: vec![0],
     });
     let estimate = Estimate {
+        preserves_ports: false,
         samples: 6,
         domain: estimator.domain(),
         alternate_domain: estimator.alternate_domain(),
@@ -606,6 +656,7 @@ fn fixed_carrier_port_tests_both_wrap_domains_after_campus_warmup() {
 #[test]
 fn matching_neighbors_remove_false_wrap_candidates_in_the_campus_example() {
     let model = Estimate {
+        preserves_ports: false,
         samples: 6,
         domain: PortDomain::default(),
         alternate_domain: PortDomain::new(1024, 32767),
@@ -624,6 +675,7 @@ fn matching_neighbors_remove_false_wrap_candidates_in_the_campus_example() {
 #[test]
 fn mimic_campus_round_covers_all_five_internal_stride_points_and_their_residuals() {
     let model = Estimate {
+        preserves_ports: false,
         samples: 6, domain: PortDomain::default(), alternate_domain: None,
         regime: NatRegime::Strided { beta: PortCoupling::Coupled, stride: 129, residuals: vec![0, 1] },
     };

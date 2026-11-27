@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod port_prediction;
-pub(crate) use port_prediction::{MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, RoomPredictionReply};
+pub(crate) use port_prediction::{MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, RoomPredictionReply, raw_pair_roles};
 pub(crate) const NATIVE_OFFER_WAIT: Duration = Duration::from_secs(4);
 pub(crate) const NATIVE_OPEN_WAIT: Duration = Duration::from_millis(6500);
 pub(crate) const NATIVE_ATTEMPT_WINDOW: Duration = Duration::from_secs(7);
@@ -140,7 +140,7 @@ const MEMBER_WAIT: Duration = Duration::from_secs(4);
 const MEMBER_POLL_GRACE: Duration = Duration::from_secs(6);
 const MEMBER_TTL: Duration = Duration::from_secs(30);
 // A scheduled TCP attempt can include discovery, warmup, and two candidate rounds.
-const TCP_PREDICTION_TTL: Duration = Duration::from_secs(45);
+pub(crate) const TCP_PREDICTION_TTL: Duration = Duration::from_secs(45);
 
 pub enum Schedule {
     Waiting,

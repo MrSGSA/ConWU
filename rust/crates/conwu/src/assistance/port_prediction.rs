@@ -13,6 +13,11 @@ use uuid::Uuid;
 const ROUNDS: usize = 2;
 pub(crate) const MAX_PORTS: usize = 16;
 
+pub(crate) fn raw_pair_roles(state: &Value) -> bool {
+    state["RawPairRoles"].as_u64() == Some(1)
+        && state["Mode"].as_str().is_some_and(raw_tcp_mode) && state["ProbeHash"].is_string()
+}
+
 pub(super) fn valid_ports(ports: &[u16]) -> bool {
     ports.len() <= MAX_PORTS
         && ports.iter().enumerate()
@@ -52,6 +57,11 @@ pub(crate) struct PredictionOffer {
 }
 
 impl PredictionUpdate {
+    pub(crate) fn room_message(&self, state: &Value) -> Value {
+        let key = if raw_pair_roles(state) { "RawPairRoleUpdate" } else { "PredictionUpdate" };
+        json!({"Token":state["Token"], (key):self})
+    }
+
     fn declaration(&self) -> Declaration {
         Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone() }
     }
@@ -84,6 +94,28 @@ pub(crate) struct RoomPredictionReply {
     pub round: Uuid,
     pub senders: Option<Vec<u8>>,
     pub offers: [Option<PredictionOffer>; ROUNDS],
+}
+
+impl RoomPredictionReply {
+    pub(crate) fn read(state: &Value, response: &Value, round: Uuid, slot: u8) -> Result<Self> {
+        let raw = raw_pair_roles(state);
+        if raw {
+            ensure!(raw_pair_roles(response) && response["Round"] == round.to_string(), super::RawRoundExpired);
+        }
+        ensure!(["Room","Token","HostRoom","Commitment","HostEndpoint","GuestEndpoint","Mode","ProbePlan","ProbeHash"]
+            .iter().all(|key| response[*key] == state[*key]) && (raw || response["TcpPrediction"] == true),
+            "首次配对预测与本轮端点不符");
+        let reply: Self = serde_json::from_value(response["Prediction"].clone())?;
+        ensure!(reply.round == round && slot < 2, "首次配对预测轮次或槽位无效");
+        for (attempt, offer) in reply.offers.iter().enumerate() {
+            if let Some(offer) = offer {
+                ensure!(usize::from(offer.attempt) == attempt && valid_ports(&offer.ports)
+                    && reply.senders.as_ref().and_then(|s| s.get(attempt)) == Some(&(1 - slot)),
+                    "端口预测候选与对端角色或序号不符");
+            }
+        }
+        Ok(reply)
+    }
 }
 
 impl RoomPrediction {

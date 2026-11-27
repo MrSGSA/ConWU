@@ -447,7 +447,7 @@ impl Mapping {
         self.leased_candidate_pipe(peer, attachment, None, parent).await
     }
 
-    async fn leased_candidate_pipe(
+    pub(crate) async fn leased_candidate_pipe(
         &self,
         peer: SocketAddr,
         attachment: Arc<Attachment>,

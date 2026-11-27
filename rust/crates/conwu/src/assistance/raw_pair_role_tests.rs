@@ -27,6 +27,46 @@ struct Pair {
     addresses: [IpAddr; 2],
 }
 
+#[test]
+fn product_room_messages_and_offers_match_both_first_pair_directions() -> Result<()> {
+    for mode in ["faketcp", "phantun", "mimic", "tcpraw"] {
+        for burst_slot in 0..2 {
+            let pair = Pair::open(mode, [Some(1); 2])?;
+            let peers = [&pair.host, &pair.guest];
+            let exchange = |slot: usize, offer: Option<PredictionOffer>| {
+                let state = peers[slot];
+                let declaration = PredictionUpdate {
+                    round: pair.round, can_burst: slot == burst_slot, offer,
+                    plan_hash: state["ProbeHash"].as_str().map(str::to_owned), ..Default::default()
+                };
+                let message = declaration.room_message(state);
+                assert!(message.get("RawPairRoleUpdate").is_some() && message.get("PredictionUpdate").is_none());
+                pair.service.request(&pair.room, &message, pair.addresses[slot])
+            };
+            let dial_slot = 1 - burst_slot;
+            exchange(dial_slot, None)?;
+            exchange(burst_slot, None)?;
+            exchange(burst_slot, Some(PredictionOffer { attempt: 0, ports: vec![42072] }))?;
+            let reply = exchange(dial_slot, None)?;
+            let read = |response: &Value| RoomPredictionReply::read(peers[dial_slot], response, pair.round, dial_slot as u8);
+            assert_eq!(read(&reply)?.offers[0].as_ref().unwrap().ports, [42072]);
+            for key in ["Token", "GuestEndpoint", "HostEndpoint", "ProbeHash", "Commitment", "RawPairRoles", "Round"] {
+                let mut changed = reply.clone();
+                changed[key] = Value::Null;
+                assert!(read(&changed).is_err(), "{mode} accepted a changed {key}");
+            }
+            let mut changed = reply;
+            changed["Prediction"]["Senders"][0] = json!(dial_slot);
+            assert!(read(&changed).is_err());
+        }
+    }
+    for version in [Value::Null, json!(2)] {
+        let state = json!({"Mode":"tcp","RawPairRoles":version,"Token":"test"});
+        assert!(PredictionUpdate::default().room_message(&state).get("PredictionUpdate").is_some());
+    }
+    Ok(())
+}
+
 impl Pair {
     fn open(mode: &str, capabilities: [Option<u8>; 2]) -> Result<Self> {
         let service = Assist::default();
