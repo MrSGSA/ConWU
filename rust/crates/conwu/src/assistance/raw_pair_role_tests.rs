@@ -166,9 +166,14 @@ fn raw_roles_bind_the_sender_offer_and_retries_to_the_current_room_round() -> Re
             pair.service.rooms.lock().unwrap().get_mut(&pair.room).unwrap().start =
                 Some(Instant::now() - TCP_PREDICTION_TTL - Duration::from_secs(1));
             assert!(pair.update(sender, &burst).unwrap_err().is::<RawRoundExpired>());
+            let stale = pair.service.request(&pair.room, &json!({"Token":pair.host["Token"],"Ready":true}), pair.addresses[0])?;
+            assert!(matches!(Schedule::read(&stale, Duration::ZERO)?, Schedule::Expired(id) if id == pair.round));
             let retry = json!({"Token":pair.host["Token"],"RetryRound":pair.round});
             let next = pair.service.request(&pair.room, &retry, pair.addresses[0])?;
             assert_ne!(next["Round"], json!(pair.round));
+            let peer_retry = json!({"Token":pair.guest["Token"],"RetryRound":pair.round,"Ready":true,"ProbeHash":pair.guest["ProbeHash"]});
+            let next_guest = pair.service.request(&pair.room, &peer_retry, pair.addresses[1])?;
+            assert_eq!(next_guest["Round"], next["Round"]);
             assert_eq!(pair.service.request(&pair.room, &retry, pair.addresses[0])?["Round"], next["Round"]);
             assert!(pair.update(sender, &burst).unwrap_err().is::<RawRoundExpired>());
             let mut fresh = dial.clone();
@@ -176,6 +181,20 @@ fn raw_roles_bind_the_sender_offer_and_retries_to_the_current_room_round() -> Re
             let ready = pair.update(1 - sender, &fresh)?;
             assert!(ready["Prediction"]["Senders"].is_null());
             assert_eq!(ready["Prediction"]["Offers"], json!([null,null]));
+            let stale_state = [&pair.host, &pair.guest][1 - sender];
+            assert!(RoomPredictionReply::read(stale_state, &ready, pair.round, (1 - sender) as u8)
+                .is_err_and(|error| error.is::<RawRoundExpired>()));
+            let mut declaration = burst.clone();
+            declaration["Round"] = next["Round"].clone();
+            declaration.as_object_mut().unwrap().remove("Offer");
+            pair.update(sender, &declaration)?;
+            declaration["Offer"] = json!({"Attempt":0,"Ports":[42075]});
+            pair.update(sender, &declaration)?;
+            let reply = pair.update(1 - sender, &fresh)?;
+            let next_round = serde_json::from_value(next["Round"].clone())?;
+            let current = [&next, &next_guest][1 - sender];
+            let resumed = RoomPredictionReply::read(current, &reply, next_round, (1 - sender) as u8)?;
+            assert_eq!(resumed.offers[0].as_ref().unwrap().ports, vec![42075]);
         }
     }
     Ok(())

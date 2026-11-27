@@ -212,7 +212,7 @@ async fn process(panel: Arc<Panel>, remote: SocketAddr, request: Request) -> Res
     let post = request.method() == "POST";
     let get = request.method() == "GET";
     ensure!(
-        (get || post) && (query.is_empty() || get && path == "/api/status"),
+        (get || post) && (query.is_empty() || get && matches!(path.as_str(), "/api/status" | "/api/punch-diagnostics")),
         "非法请求方法或查询"
     );
     if get && !path.starts_with("/api/") {
@@ -303,6 +303,8 @@ async fn process(panel: Arc<Panel>, remote: SocketAddr, request: Request) -> Res
                     command["networkId"].as_str().unwrap_or(""),
                     command["operationId"].as_str(),
                 )
+            } else if command["method"] == "punch-diagnostics" {
+                panel.app.punch_diagnostics(command["round"].as_str())?
             } else {
                 panel.app.submit(command.clone())?
             };
@@ -408,6 +410,13 @@ async fn process(panel: Arc<Panel>, remote: SocketAddr, request: Request) -> Res
     if post && path == "/api/logout" && panel.remote.is_some() {
         panel.sessions.lock().unwrap().remove(&cookie);
         return Ok(panel.authenticated(StatusCode::NO_CONTENT.into_response(), "", 0));
+    }
+    if get && path == "/api/punch-diagnostics" {
+        let mut params = url::form_urlencoded::parse(query.as_bytes());
+        let param = params.next();
+        ensure!(param.as_ref().is_none_or(|(key, _)| key == "round") && params.next().is_none(), "打洞诊断查询无效");
+        let value = panel.app.punch_diagnostics(param.as_ref().map(|(_, value)| value.as_ref()))?;
+        return Ok(panel.authenticated(axum::Json(value).into_response(), &cookie, age));
     }
     if get && path == "/api/status" {
         let params = url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();

@@ -40,6 +40,26 @@ impl Journal {
     pub fn rows(&self) -> Vec<Value> {
         self.inner.lock().unwrap().0.iter().cloned().collect()
     }
+    pub fn punch_rounds(&self, selected: Option<uuid::Uuid>) -> Vec<Value> {
+        const MAX_ROUNDS: usize = 16;
+        let inner = self.inner.lock().unwrap();
+        let mut rounds: Vec<Value> = Vec::new();
+        for entry in inner.0.iter().rev() {
+            let summary = &entry["punch"];
+            let Some(round) = summary["round"].as_str() else { continue; };
+            let Ok(id) = uuid::Uuid::parse_str(round) else { continue; };
+            if id.is_nil() || selected.is_some_and(|selected| selected != id) { continue; }
+            if let Some(group) = rounds.iter_mut().find(|group| group["round"] == round) {
+                group["summaries"].as_array_mut().unwrap().push(summary.clone());
+            } else if rounds.len() < MAX_ROUNDS {
+                rounds.push(json!({"round":round,"summaries":[summary]}));
+            }
+        }
+        for group in &mut rounds {
+            group["summaries"].as_array_mut().unwrap().reverse();
+        }
+        rounds
+    }
     pub fn push(&self, level: &str, message: &str) {
         let text = redact(message);
         match level {
@@ -135,6 +155,27 @@ pub fn redact(message: &str) -> String {
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn export_groups_structured_entries_by_round() {
+        let journal = Journal { path: Default::default(), inner: Mutex::new((VecDeque::new(), None)) };
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        journal.push("INFO", "ordinary log line");
+        journal.punch_summary(json!({"round":first,"flow":"first_pair","role":"dial"}));
+        journal.punch_summary(json!({"round":second,"flow":"reconnect","role":"burst"}));
+        journal.punch_summary(json!({"round":first,"flow":"first_pair","role":"burst"}));
+        journal.punch_summary(json!({"round":uuid::Uuid::nil(),"flow":"first_pair"}));
+        let all = journal.punch_rounds(None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["round"], first.to_string());
+        assert_eq!(all[0]["summaries"][0]["role"], "dial");
+        assert_eq!(all[0]["summaries"][1]["role"], "burst");
+        assert_eq!(journal.punch_rounds(Some(second)), vec![all[1].clone()]);
+        assert!(journal.punch_rounds(Some(uuid::Uuid::new_v4())).is_empty());
+    }
+
     #[test]
     fn secrets_and_newlines_are_not_persisted() {
         let message =

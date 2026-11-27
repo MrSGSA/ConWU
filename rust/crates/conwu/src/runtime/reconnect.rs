@@ -1,4 +1,4 @@
-use crate::runtime::remote_member;
+use crate::{model::Settings, runtime::remote_member};
 use conwu_core::{identity::Profile, metadata::Snapshot};
 use std::{net::SocketAddr, time::Duration};
 use tokio::time::Instant;
@@ -9,6 +9,24 @@ const RETRY_DELAYS: [u64; 5] = [2, 4, 8, 15, 15];
 const RESAMPLE_DELAY: u64 = 2;
 const BACKGROUND_RETRY_DELAY: u64 = 15;
 const NATIVE_RESAMPLE_DELAYS: [u64; 5] = [2, 4, 4, 8, 15];
+const ABSENT_PEER_SLOWDOWN: Duration = Duration::from_secs(60);
+const LONG_OUTAGE: Duration = Duration::from_secs(300);
+const LONG_RETRY_DELAY: Duration = Duration::from_secs(60);
+const PRESENCE_POLL: Duration = Duration::from_secs(5);
+
+pub(super) fn same_local_settings(previous: &Settings, next: &Settings) -> bool {
+    let mut previous = previous.clone();
+    // Received announcements update these fields even when the local path
+    // and the peer's transport endpoints have not changed.
+    for key in ["peerMetadataRevision", "coordinatorEndpoints"] {
+        if let Some(value) = next.extra.get(key) {
+            previous.extra.insert(key.into(), value.clone());
+        } else {
+            previous.extra.remove(key);
+        }
+    }
+    &previous == next
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RoundOutcome {
@@ -51,6 +69,9 @@ pub(super) struct Reconnect {
     epoch: CancellationToken,
     failures: usize,
     due: Instant,
+    peer_ready: Instant,
+    failure_started: Option<Instant>,
+    presence_only: bool,
     round: Option<Uuid>,
     finished: Option<Uuid>,
     native_resamples: usize,
@@ -61,8 +82,10 @@ pub(super) struct Reconnect {
 
 impl Default for Reconnect {
     fn default() -> Self {
+        let now = Instant::now();
         Self { peer: None, epoch: CancellationToken::new(), failures: 0,
-            due: Instant::now(), round: None, finished: None, native_resamples: 0,
+            due: now, peer_ready: now, failure_started: None, presence_only: false,
+            round: None, finished: None, native_resamples: 0,
             fast_native_poll: false, private_raw: false, retire_raw_listener: false }
     }
 }
@@ -72,7 +95,11 @@ impl Reconnect {
         self.epoch.cancel();
         self.epoch = CancellationToken::new();
         self.failures = 0;
-        self.due = Instant::now();
+        let now = Instant::now();
+        self.due = now;
+        self.peer_ready = now;
+        self.failure_started = None;
+        self.presence_only = false;
         self.round = None;
         self.finished = None;
         self.native_resamples = 0;
@@ -99,6 +126,25 @@ impl Reconnect {
         self.due.saturating_duration_since(Instant::now())
     }
 
+    pub(super) fn presence_delay(&self) -> Option<Duration> {
+        let delay = self.delay();
+        (self.presence_only && !delay.is_zero()).then(|| delay.min(PRESENCE_POLL))
+    }
+
+    pub(super) fn waiting_for_peer(&mut self, request: &CancellationToken) {
+        if request.is_cancelled() { return; }
+        let absent = self.peer_ready.elapsed();
+        let delay = if absent >= LONG_OUTAGE { LONG_RETRY_DELAY }
+            else if absent >= ABSENT_PEER_SLOWDOWN { Duration::from_secs(BACKGROUND_RETRY_DELAY) }
+            else { return; };
+        self.due = Instant::now() + delay;
+        self.presence_only = true;
+    }
+
+    pub(super) fn disconnected(&mut self) {
+        self.peer_ready = Instant::now();
+    }
+
     pub(super) fn report(&self) -> (CancellationToken, Option<Uuid>) {
         (self.epoch.child_token(), self.finished)
     }
@@ -123,6 +169,7 @@ impl Reconnect {
             return false;
         }
         self.round = Some(round);
+        self.peer_ready = Instant::now();
         true
     }
 
@@ -154,8 +201,13 @@ impl Reconnect {
             RoundOutcome::Resample => RESAMPLE_DELAY,
             RoundOutcome::CandidatesTried | RoundOutcome::RawTimedOut => BACKGROUND_RETRY_DELAY,
         };
-        self.due = Instant::now() + Duration::from_secs(delay);
-        tracing::debug!(%round, ?outcome, effective_rounds = self.failures, delay, "成员重连轮次结束");
+        let now = Instant::now();
+        let long_failure = now.duration_since(*self.failure_started.get_or_insert(now)) >= LONG_OUTAGE;
+        let delay = if long_failure { LONG_RETRY_DELAY } else { Duration::from_secs(delay) };
+        self.due = now + delay;
+        self.presence_only = long_failure;
+        self.fast_native_poll &= !long_failure;
+        tracing::debug!(%round, ?outcome, effective_rounds = self.failures, delay = delay.as_secs(), "成员重连轮次结束");
     }
 
     pub(super) fn connected(&mut self) {
@@ -164,7 +216,11 @@ impl Reconnect {
         self.fast_native_poll = false;
         self.private_raw = false;
         self.retire_raw_listener = false;
-        self.due = Instant::now();
+        let now = Instant::now();
+        self.due = now;
+        self.peer_ready = now;
+        self.failure_started = None;
+        self.presence_only = false;
         if self.round.is_some() { self.finished = self.round; }
     }
 }
@@ -177,6 +233,63 @@ mod tests {
     fn presence(revision: i64, boot: Uuid, port: u16) -> PeerPresence {
         PeerPresence { revision, device: "peer".into(), boot: Some(boot),
             endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false }
+    }
+
+    #[test]
+    fn peer_metadata_updates_preserve_local_reconnect_settings() {
+        let previous = Settings::new_network();
+        let mut next = previous.clone();
+        next.extra.insert("peerMetadataRevision".into(), serde_json::json!(42));
+        next.extra.insert("coordinatorEndpoints".into(), serde_json::json!(["192.0.2.1:48000"]));
+        assert!(same_local_settings(&previous, &next));
+        next.listen_port += 1;
+        assert!(!same_local_settings(&previous, &next));
+    }
+
+    #[test]
+    fn missing_peer_slows_probes_and_presence_changes_wake_them() {
+        let mut reconnect = Reconnect::default();
+        let boot = Uuid::new_v4();
+        reconnect.update_peer(presence(1, boot, 41000));
+        let (request, _) = reconnect.report();
+        reconnect.waiting_for_peer(&request);
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+
+        reconnect.peer_ready = Instant::now() - ABSENT_PEER_SLOWDOWN;
+        reconnect.waiting_for_peer(&request);
+        assert!(reconnect.delay() > Duration::from_secs(14));
+        assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
+
+        reconnect.peer_ready = Instant::now() - LONG_OUTAGE;
+        reconnect.waiting_for_peer(&request);
+        assert!(reconnect.delay() > Duration::from_secs(59));
+        assert!(reconnect.delay() <= LONG_RETRY_DELAY);
+        assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41000)), (false, false));
+        assert_eq!(reconnect.update_peer(presence(3, boot, 41001)), (true, false));
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+        assert!(reconnect.presence_delay().is_none() && request.is_cancelled());
+        reconnect.waiting_for_peer(&request);
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+    }
+
+    #[test]
+    fn five_minutes_of_failed_rounds_caps_resampling_at_sixty_seconds() {
+        let mut reconnect = Reconnect::default();
+        let boot = Uuid::new_v4();
+        reconnect.update_peer(presence(1, boot, 41000));
+        reconnect.failure_started = Some(Instant::now() - LONG_OUTAGE);
+        let (request, _) = reconnect.report();
+        let round = Uuid::new_v4();
+        assert!(reconnect.begin(round, Some(boot), &request));
+        reconnect.complete(round, &request, RoundOutcome::NativeResample);
+        assert!(reconnect.delay() > Duration::from_secs(59));
+        assert!(reconnect.delay() <= LONG_RETRY_DELAY);
+        assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
+        assert!(reconnect.fast_native_poll().is_none());
+        assert_eq!(reconnect.update_peer(presence(2, Uuid::new_v4(), 41000)), (true, true));
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+        assert!(reconnect.failure_started.is_none());
     }
 
     #[tokio::test]

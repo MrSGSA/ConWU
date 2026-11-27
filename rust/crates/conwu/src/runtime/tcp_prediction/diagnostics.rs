@@ -78,10 +78,14 @@ pub(super) struct Tuple {
 #[derive(Serialize)]
 pub(crate) struct Summary {
     pub(crate) round: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network_id: Option<String>,
     pub(crate) flow: &'static str,
     transport: String,
     role: &'static str,
     regime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preserves_ports: Option<bool>,
     valid_samples: usize,
     profile_source: &'static str,
     start_unix_ms: i64,
@@ -109,10 +113,12 @@ impl Trace {
             start: Instant::now(),
             inner: Arc::new(Mutex::new(Summary {
                 round,
+                network_id: None,
                 flow,
                 role,
                 transport: mode.to_owned(),
                 regime: None,
+                preserves_ports: None,
                 valid_samples: 0,
                 profile_source: "not_sampled",
                 start_unix_ms: unix_ms(),
@@ -127,6 +133,10 @@ impl Trace {
                 stun_lease: None,
             })),
         }
+    }
+    pub(crate) fn for_network(self, id: &str) -> Self {
+        self.inner.lock().unwrap().network_id = Some(id.to_owned());
+        self
     }
     pub(crate) fn elapsed(&self) -> i64 {
         self.start.elapsed().as_millis() as i64
@@ -179,6 +189,7 @@ impl Trace {
     ) {
         let mut data = self.inner.lock().unwrap();
         data.regime = estimate.map(|e| format!("{:?}", e.regime));
+        data.preserves_ports = estimate.map(|e| e.preserves_ports);
         data.valid_samples = samples;
         data.profile_source = source;
     }
@@ -226,6 +237,12 @@ impl Trace {
         self.inner.lock().unwrap().attempts.values().any(|attempt|
             !attempt.ordered_ports.is_empty()
                 && (attempt.stages_ms.contains_key("offer_published") || attempt.stages_ms.contains_key("candidate_connect")))
+    }
+    pub(in crate::runtime) fn dialed_registered_endpoint(&self) -> bool {
+        self.inner.lock().unwrap().stages_ms.contains_key("dial_registered_endpoint")
+    }
+    pub(super) fn neither_can_burst(&self) -> bool {
+        self.inner.lock().unwrap().close_reason == "neither_can_burst"
     }
     pub(in crate::runtime) fn native_sampling_failed(&self) -> bool {
         let data = self.inner.lock().unwrap();

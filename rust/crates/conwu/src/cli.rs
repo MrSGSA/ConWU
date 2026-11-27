@@ -177,7 +177,7 @@ pub async fn execute(mut args: Vec<String>) -> Result<()> {
         .is_none_or(|s| matches!(s.as_str(), "help" | "--help"))
     {
         println!(
-            "ConWU Windows / Linux\n  run [--data 目录] [--no-open]   运行后台\n  status | web                  查询状态或获取面板地址\n  config show|apply <JSON>       本机设置\n  profiles                      连接配置列表\n  profile show|export|create|update|copy|assign|apply|delete\n  network list|status|create|join|invite|approve|reject|cancel|leave|withdraw|close|resume|rename|remove\n  network join <配对码> [--coordinator <HTTPS地址>] [--coordinated-only] [--name <名称>]\n  network join-file <文件> [--coordinator <HTTPS地址>] [--coordinated-only]\n  start|stop|retry <网络ID>       启动、暂停或重连\n  update check                  检查官方更新\n  coordinator status|backup|inspect|restore <文件.slcoord> [--confirm-rollback]\n所有管理命令支持 --data 目录。密码通过标准输入提供。"
+            "ConWU Windows / Linux\n  run [--data 目录] [--no-open]   运行后台\n  status | web                  查询状态或获取面板地址\n  diagnostics [--round <编号>]    导出打洞诊断 JSON\n  config show|apply <JSON>       本机设置\n  profiles                      连接配置列表\n  profile show|export|create|update|copy|assign|apply|delete\n  network list|status|create|join|invite|approve|reject|cancel|leave|withdraw|close|resume|rename|remove\n  network join <配对码> [--coordinator <HTTPS地址>] [--coordinated-only] [--name <名称>]\n  network join-file <文件> [--coordinator <HTTPS地址>] [--coordinated-only]\n  start|stop|retry <网络ID>       启动、暂停或重连\n  update check                  检查官方更新\n  coordinator status|backup|inspect|restore <文件.slcoord> [--confirm-rollback]\n所有管理命令支持 --data 目录。密码通过标准输入提供。"
         );
         return Ok(());
     }
@@ -192,8 +192,18 @@ pub async fn execute(mut args: Vec<String>) -> Result<()> {
         ))?);
     }
     let client = Client::open(&root)?;
-    let state = client.call(json!({"method":"status"})).await?["status"].clone();
     let first = args[0].as_str();
+    if first == "diagnostics" {
+        let round = match &args[1..] {
+            [] => None,
+            [flag, round] if flag == "--round" => Some(uuid::Uuid::parse_str(round).context("打洞轮次编号无效")?),
+            _ => anyhow::bail!("用法为 diagnostics [--round <编号>]"),
+        };
+        let result = client.call(json!({"method":"punch-diagnostics","round":round})).await?;
+        ensure!(result["ok"] == true, "{}", result["error"].as_str().unwrap_or("打洞诊断导出失败"));
+        return print(&result);
+    }
+    let state = client.call(json!({"method":"status"})).await?["status"].clone();
     if first == "web" {
         let result = client.call(json!({"method":"open"})).await?;
         println!("{}", result["url"].as_str().context("缺少面板地址")?);

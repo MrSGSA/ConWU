@@ -204,7 +204,8 @@ impl Engine {
             trace.error(error);
             trace.close(if error.is::<StunLeaseLost>() { "stun_lease_lost" } else { "prediction_failed" });
         } else {
-            trace.close(if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
+            trace.close(if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
+                else if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
         }
         result
     }

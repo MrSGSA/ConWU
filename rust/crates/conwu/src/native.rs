@@ -181,13 +181,14 @@ impl Attachment {
         let pid = child.id().context("原生子进程未启动")?;
         let cancel = parent.child_token();
         let finished = CancellationToken::new();
+        let mut io_task = None;
         #[cfg(target_os = "linux")]
         let syn_sent = SynSubmission::default();
         #[cfg(target_os = "linux")]
         if let Some(stdout) = child.stdout.take() {
             use tokio::io::{AsyncBufReadExt, BufReader};
             let sent = syn_sent.clone();
-            tokio::spawn(async move {
+            io_task = Some(tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Some(value) = line.strip_prefix("CONWU_NATIVE_SYN_SENT ")
@@ -196,7 +197,7 @@ impl Attachment {
                         sent.report(submitted);
                     }
                 }
-            });
+            }));
         }
         let setup = async {
             let mut io = server.accept(pid).await?;
@@ -207,12 +208,12 @@ impl Attachment {
                 let session = session.context("捕获会话缺失")?;
                 let stop = cancel.clone();
                 let hello = hello.clone();
-                tokio::spawn(async move {
+                io_task = Some(tokio::spawn(async move {
                     let result = raw_channel(raw, pid, hello, session, stop.clone()).await;
                     if result.is_err() {
                         stop.cancel();
                     }
-                });
+                }));
             }
             exchange(&mut io, &descriptor, 1, 2, 1).await?;
             Ok::<_, anyhow::Error>(io)
@@ -226,6 +227,7 @@ impl Attachment {
                 cancel.cancel();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if let Some(task) = io_task { let _ = task.await; }
                 return Err(e);
             }
         };
@@ -295,6 +297,8 @@ impl Attachment {
             drop(io);
             let _ = child.kill().await;
             let _ = child.wait().await;
+            cancel.cancel();
+            if let Some(task) = io_task { let _ = task.await; }
             #[cfg(windows)]
             crate::capture::retire(&descriptor);
         });
@@ -512,11 +516,18 @@ async fn raw_channel(
     session: Arc<crate::capture::Session>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let mut io = tokio::select! {_=stop.cancelled()=>return Ok(()),r=tokio::time::timeout(Duration::from_secs(20),server.accept(pid))=>r??};
-    let mut received = vec![0; identity.len()];
-    io.read_exact(&mut received).await?;
-    ensure!(received == identity, "原生捕获管道身份不符");
-    io.write_all(&identity).await?;
+    let handshake = async {
+        let mut io = server.accept(pid).await?;
+        let mut received = vec![0; identity.len()];
+        io.read_exact(&mut received).await?;
+        ensure!(received == identity, "原生捕获管道身份不符");
+        io.write_all(&identity).await?;
+        Ok::<_, anyhow::Error>(io)
+    };
+    let io = tokio::select! {
+        _ = stop.cancelled() => return Ok(()),
+        result = tokio::time::timeout(Duration::from_secs(20), handshake) => result??,
+    };
     let (read, write) = tokio::io::split(io);
     let incoming = async {
         let mut read = read;

@@ -300,6 +300,17 @@ impl App {
         );
         out
     }
+    pub(crate) fn punch_diagnostics(&self, selected_round: Option<&str>) -> Result<Value> {
+        let selected_round = selected_round.map(uuid::Uuid::parse_str).transpose().context("打洞轮次编号无效")?;
+        let networks = self.db.read().unwrap().networks.iter().map(|network| {
+            let observation = self.engine.current(&network.id).filter(|r| !r.cancel.is_cancelled())
+                .map(|running| running.punch_diagnostics());
+            json!({"networkId":network.id,"transport":network.settings.mode().ok(),"observation":observation})
+        }).collect::<Vec<_>>();
+        Ok(json!({"ok":true,"schema":1,"generatedUnixMs":unix_seconds()*1000,
+            "platform":std::env::consts::OS,"networks":networks,"rounds":self.logs.punch_rounds(selected_round)}))
+    }
+
     fn network_status(&self, n: &Network, db: &Database) -> Value {
         let mut out = base_status(db);
         let revoked = n.is_revoked();
@@ -1448,6 +1459,7 @@ impl App {
                 let cold = kind == "pause-network" && action["cold"] == true;
                 let mut next = self.db.read().unwrap().clone();
                 let n = next.networks.iter_mut().find(|n| n.id == id).unwrap();
+                let retry_running = n.enabled && !n.paused && kind == "reconnect";
                 n.paused = kind != "reconnect";
                 n.enabled = !cold;
                 let n = n.clone();
@@ -1456,6 +1468,9 @@ impl App {
                     self.engine.remove(id).await?;
                 } else {
                     self.engine.install(n).await?;
+                    if retry_running {
+                        self.engine.refresh_discovery(id)?;
+                    }
                 }
             }
             "leave" | "delete-network" | "forget-network" | "remove-network" => {

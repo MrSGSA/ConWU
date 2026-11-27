@@ -675,7 +675,6 @@ impl Session<'_> {
         self.trace.stage("plan_confirmed");
         if senders.is_empty() {
             self.trace.close("neither_can_burst");
-            return Ok(None);
         }
         Ok(Some(SenderPlan { senders, local_slot, can_burst, role_hint }))
     }
@@ -718,9 +717,17 @@ impl Session<'_> {
     async fn run_raw(&self, engine: &Arc<Engine>, running: &Arc<Running>, n: &crate::model::Network,
         entry: &CachedEgress, estimate: Option<&Estimate>, isolated: Option<&crate::raw::MemberReceiver>,
     ) -> Result<bool> {
-        let Some(SenderPlan { senders, local_slot, can_burst, role_hint }) = self.plan(estimate).await? else { return Ok(false); };
         let mode = n.settings.mode()?;
+        let estimate = estimate.filter(|entry| mode != "faketcp" || entry.raw_pair_sender(self.path));
+        let plan = tokio::select! {
+            _ = self.stop.cancelled() => return Ok(false),
+            plan = self.plan(estimate) => plan?,
+        };
+        let Some(SenderPlan { senders, local_slot, can_burst, role_hint }) = plan else { return Ok(false); };
         let timing = RawMemberTiming::for_mode(mode);
+        if senders.is_empty() {
+            return self.dial_registered_peer(engine, running, n, timing.round, isolated).await;
+        }
         let mut result = Ok(false);
         let attempts = senders.len();
         for (attempt, sender) in senders.into_iter().enumerate() {
@@ -729,14 +736,15 @@ impl Session<'_> {
             let _mimic_events = isolated.filter(|_| mode == "mimic").map(|receiver| raw_member::AttemptLog::new(
                 &receiver.control, self.target.into(), &self.trace, attempt,
             ));
+            let mut fresh = None;
             let operation = async { if sender == local_slot {
                 // The router may retain the previous member tuple even after the
                 // local receiver and helper have been replaced. Use a distinct
                 // STUN-bound sender port so the middle SYN allocates a new mapping.
-                let fresh = if mode == "faketcp" {
+                if mode == "faketcp" {
                     self.trace.stage("prepare_fresh_sender");
-                    Some(engine.faketcp_receiver(self.path.local.port())?.fresh_sender(engine).await?)
-                } else { None };
+                    fresh = Some(engine.faketcp_receiver(self.path.local.port())?.fresh_sender(engine).await?);
+                }
                 let mut recovery = if mode != "faketcp" && isolated.is_none() && let Some(observed) =
                     running.raw_sender_recovery.replacement(self.path, self.target.into()).await? {
                     self.trace.stage("prepare_fresh_sender");
@@ -766,11 +774,15 @@ impl Session<'_> {
                 )).flatten();
                 let punch = RawPunch { mode, path, peer: self.target.into(), client: false, fake: fresh.as_deref(),
                     control: control.as_ref(), member: true, trace: &self.trace, attempt, stop: self.stop };
-                let result = StunLease::during(observation, path.addresses(), next,
+                StunLease::during(observation, path.addresses(), next,
                     |status| self.trace.stun_lease(status), async { Ok(()) }, |_| async {
                         let sample = async {
                             let registered = path.mapped.port();
-                            let first = punch.candidates(engine, entry, estimate, registered).await;
+                            let worker = match &fresh {
+                                Some(mapping) => Some(mapping.prepare_temporary_sender(self.target.into()).await?),
+                                None => None,
+                            };
+                            let first = punch.candidates_on(engine, entry, estimate, registered, worker).await;
                             if mode == "tcpraw" && (matches!(&first, Ok((_, false)))
                                 || first.as_ref().is_err_and(|error| error.is::<MissingFirstAnchor>()))
                             {
@@ -836,22 +848,7 @@ impl Session<'_> {
                             let _ = engine.dial_reserved(&n.id, self.target.into(), running).await;
                         }
                         Ok(wait_for_member_link(running, next, None).await)
-                    }).await;
-                if matches!(result, Ok(true)) && let Some(mapping) = fresh {
-                    let endpoint = SocketAddr::V4(self.target);
-                    let guard = running.peer.lock().unwrap().as_ref().and_then(|peer| {
-                        peer.routes.values().find(|route| {
-                            route.verified && route.endpoint == endpoint && !route.cancel.is_cancelled()
-                        }).map(|route| route.cancel.clone())
-                    });
-                    if let Some(route) = guard {
-                        engine.tracker.spawn(async move {
-                            tokio::select! { _ = route.cancelled() => {}, _ = mapping.cancel.cancelled() => {} }
-                            let _ = mapping.close().await;
-                        });
-                    }
-                }
-                result
+                    }).await
             } else {
                 if isolated.is_some() {
                     self.trace.stage("prepare_fresh_dialer");
@@ -871,20 +868,86 @@ impl Session<'_> {
                         self.dial_raw(engine, running, n, attempt, ports, next, timing.mesh, isolated, attempt + 1 == attempts).await
                     }).await
             }};
-            match time::timeout_at(next, operation).await.unwrap_or_else(|_| {
-                self.trace.close("round_deadline");
-                Ok(false)
-            }) {
+            let outcome = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => Ok(false),
+                result = time::timeout_at(next, operation) => result.unwrap_or_else(|_| {
+                    self.trace.close("round_deadline");
+                    Ok(false)
+                }),
+            };
+            if let Some(mapping) = fresh {
+                let route = if matches!(outcome, Ok(true)) && !self.stop.is_cancelled() {
+                    let target = SocketAddr::V4(self.target);
+                    running.peer.lock().unwrap().as_ref().and_then(|peer| {
+                        peer.routes.values().find(|route| {
+                            route.verified && route.endpoint == target && !route.cancel.is_cancelled()
+                        }).map(|route| route.cancel.clone())
+                    })
+                } else { None };
+                if let Some(route) = route {
+                    running.raw_reconnect_workers.spawn(async move {
+                        tokio::select! { _ = route.cancelled() => {}, _ = mapping.cancel.cancelled() => {} }
+                        mapping.finish().await;
+                    });
+                } else {
+                    mapping.finish().await;
+                    self.trace.stage("temporary_sender_stopped");
+                }
+            }
+            if self.stop.is_cancelled() { return Ok(false); }
+            match outcome {
                 Ok(true) => return Ok(true),
                 Err(error) if error.is::<ExitChanged>() || error.is::<StunLeaseLost>() => return Err(error),
                 Err(error) => { self.trace.error(&error); result = Err(error); },
                 Ok(false) => {},
             }
             if attempt + 1 < attempts {
-                if wait_for_member_link(running, next, None).await { return Ok(true); }
+                tokio::select! {
+                    _ = self.stop.cancelled() => return Ok(false),
+                    linked = wait_for_member_link(running, next, None) => if linked { return Ok(true); },
+                }
             }
         }
         result
+    }
+
+    async fn dial_registered_peer(
+        &self,
+        engine: &Arc<Engine>,
+        running: &Arc<Running>,
+        network: &crate::model::Network,
+        window: Duration,
+        isolated: Option<&crate::raw::MemberReceiver>,
+    ) -> Result<bool> {
+        let peer = SocketAddr::V4(self.target);
+        ensure!(discovery::local_route(peer)? == IpAddr::V4(*self.path.local.ip()),
+            "对端与 TCP STUN 使用不同的本机出口");
+        self.trace.attempt(0, "dial");
+        let deadline = time::Instant::now() + window;
+        let attempt = StunLease::during(self.observation, self.path.addresses(), deadline,
+            |status| self.trace.stun_lease(status), async { Ok(()) }, |_| async {
+                self.trace.stage("dial_registered_endpoint");
+                self.trace.socket(0, self.path.local.into(), peer, "registered_endpoint", None);
+                if member_link_verified(running, Some(peer)) { return Ok(true); }
+                let profile = network.profile.as_ref().context("原始承载成员身份缺失")?;
+                if let Some(receiver) = isolated {
+                    let greeting = running.member_greeting(profile)?;
+                    receiver.control.punch(peer, &greeting).await?;
+                } else if network.settings.mode()? == "faketcp" {
+                    let mapping = engine.faketcp_receiver(self.path.local.port())?;
+                    ensure!(mapping.local == SocketAddr::V4(self.path.local), "FakeTCP 同源接收器已改变");
+                    let greeting = running.member_greeting(profile)?;
+                    mapping.punch_registered(peer, !network.created_here, &greeting).await?;
+                } else {
+                    engine.dial_reserved(&network.id, peer, running).await?;
+                }
+                Ok(wait_for_member_link(running, deadline, Some(peer)).await)
+            });
+        tokio::select! {
+            _ = self.stop.cancelled() => Ok(false),
+            result = time::timeout_at(deadline, attempt) => result.unwrap_or(Ok(false)),
+        }
     }
 
     async fn wait_for_mimic_retirement(&self, can_burst: bool, role_hint: Option<PredictionRole>) {
@@ -1209,7 +1272,7 @@ impl Engine {
         }
         if agreed.is_some() && path.is_none() {
             if state["RawMultiCandidate"] == true {
-                let log = RoundLog::new(Trace::new(round, "first_pair", "burst", mode), &self.events);
+                let log = RoundLog::new(Trace::new(round, "first_pair", "burst", mode).for_network(id), &self.events);
                 log.trace.attempt(0, "burst");
                 log.trace.stage("check_stun_path");
                 log.trace.close("host_observation_changed");
@@ -1217,7 +1280,7 @@ impl Engine {
             anyhow::bail!("主机 TCP STUN 已改变，请重新生成配对码");
         }
         if state["RawMultiCandidate"] == true {
-            let mut log = RoundLog::new(Trace::new(round, "first_pair", "burst", mode), &self.events);
+            let mut log = RoundLog::new(Trace::new(round, "first_pair", "burst", mode).for_network(id), &self.events);
             log.trace.attempt(0, "burst");
             log.trace.stage("plan_confirmed");
             log.trace.stage("warmup");
@@ -1406,6 +1469,7 @@ impl Engine {
 
     pub(super) async fn predict_room_path(
         &self,
+        id: &str,
         client: &Client,
         state: &serde_json::Value,
         owner: bool,
@@ -1416,7 +1480,7 @@ impl Engine {
         stop: &CancellationToken,
     ) -> Result<Option<TcpStream>> {
         let SocketAddr::V4(target) = target else { return Ok(None) };
-        let trace = Trace::new(round, "first_pair", "member", state["Mode"].as_str().unwrap_or("tcp"));
+        let trace = Trace::new(round, "first_pair", "member", state["Mode"].as_str().unwrap_or("tcp")).for_network(id);
         let _log = RoundLog::new(trace.clone(), &self.events);
         let probe = ProbePlan::read(state, state["Mode"].as_str().unwrap_or("tcp"))?;
         ensure!(probe.is_none_or(|plan| plan.observer == SocketAddr::V4(path.observer)), "TCP STUN 与配对探测配置不符");
@@ -1471,6 +1535,7 @@ impl Engine {
         path: ObservedPath,
         target: SocketAddr,
         trace: &Trace,
+        request: &CancellationToken,
     ) -> Result<bool> {
         let network = running.config.read().unwrap().clone();
         let round = trace.round();
@@ -1513,14 +1578,18 @@ impl Engine {
         };
         let operation = async {
             trace.stage("warmup");
-            let estimate = entry.estimate(path, &stop, Some(&trace)).await?;
+            let estimate = tokio::select! {
+                _ = stop.cancelled() => return Ok(false),
+                result = entry.estimate(path, &stop, Some(trace)) => result?,
+            };
             if conwu_core::code::raw_tcp_mode(mode) {
                 let connected = session.run_raw(self, running, &network, &entry, estimate.as_ref(), None).await?;
                 if connected {
                     trace.stage("mesh_authenticated");
                     trace.close("success");
                 } else {
-                    trace.close(if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
+                    trace.close(if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
+                        else if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
                 }
                 return Ok(connected);
             }
@@ -1530,12 +1599,33 @@ impl Engine {
                 self.serve_predicted_socket(running, &network, &peer, stream, Some(log)).await?;
                 return Ok(wait_for_member_link(running, time::Instant::now() + Duration::from_secs(2), Some(endpoint)).await);
             }
+            if trace.neither_can_burst() {
+                let connected = session.dial_registered_peer(self, running, &network, OPEN_WAIT + Duration::from_secs(2), None).await?;
+                if connected { trace.stage("mesh_authenticated"); }
+                trace.close(if connected { "success" } else { "registered_endpoint_timeout" });
+                return Ok(connected);
+            }
             Ok(false)
         };
+        let cancelled = async {
+            tokio::select! {
+                _ = running.cancel.cancelled() => "round_cancelled",
+                _ = request.cancelled() => "round_cancelled",
+                _ = entry.retired.cancelled() => "egress_changed",
+            }
+        };
+        tokio::pin!(operation);
         let result = tokio::select! {
-            _ = stop.cancelled() => return Ok(false),
-            _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(false); },
-            result = operation => result,
+            biased;
+            reason = cancelled => {
+                stop.cancel();
+                if mode == "faketcp" && let Err(error) = operation.await {
+                    trace.error(&error);
+                }
+                trace.close(reason);
+                return Ok(false);
+            }
+            result = &mut operation => result,
         };
         if result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
             self.tcp_prediction.retire(&entry);

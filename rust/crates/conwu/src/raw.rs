@@ -853,9 +853,7 @@ impl Drop for ClientObservation {
             let guard = self.guard.take();
             tokio::spawn(async move {
                 let _guard = guard;
-                while mapping.close().await.is_err() {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                mapping.finish().await;
             });
         }
     }
@@ -1132,9 +1130,7 @@ pub async fn listen(
             child.finish().await;
         }
         if let Some(mapping) = mapping {
-            while mapping.close().await.is_err() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
+            mapping.finish().await;
             engine.fake_mappings.write().unwrap().remove(&port);
         }
         let mut tables = engine.raw_tables.lock().unwrap();

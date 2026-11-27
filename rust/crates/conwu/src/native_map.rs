@@ -18,11 +18,12 @@ use std::{
 #[cfg(target_os = "linux")]
 use tokio::sync::mpsc;
 use tokio::{net::UdpSocket, process::Command};
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 pub struct Mapping {
-    tracker: tokio_util::task::TaskTracker,
+    tracker: TaskTracker,
+    workers_tracker: TaskTracker,
     pub local: SocketAddr,
     pub observer: SocketAddr,
     target: SocketAddr,
@@ -105,6 +106,7 @@ impl Mapping {
         let capture = crate::capture::Owner::open(&engine.components, local, observer, &cancel)?;
         let mapping = Arc::new(Self {
             tracker: engine.tracker.clone(),
+            workers_tracker: TaskTracker::new(),
             local,
             observer,
             target,
@@ -201,6 +203,13 @@ impl Mapping {
         self.prepare_worker(peer, client, false, true).await
     }
 
+    pub(crate) async fn prepare_temporary_sender(self: &Arc<Self>, peer: SocketAddr) -> Result<Arc<Attachment>> {
+        // The round may time out while the child is connecting to its control
+        // socket. Keep preparation alive so close can cancel and join it.
+        let mapping = self.clone();
+        self.workers_tracker.spawn(async move { mapping.prepare_burst(peer, false).await }).await?
+    }
+
     async fn prepare_worker(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool) -> Result<Arc<Attachment>> {
         ensure!(
             peer.is_ipv4()
@@ -210,6 +219,7 @@ impl Mapping {
             "FakeTCP 同步候选无效"
         );
         let mut workers = self.workers.lock().await;
+        ensure!(!self.cancel.is_cancelled(), "FakeTCP 同源接收器已退出");
         if let Some(old) = workers.get(&peer) {
             if old.live(Duration::from_secs(12))
                 && old.client == client
@@ -314,7 +324,7 @@ impl Mapping {
             let token = stop.clone();
             let last = last.clone();
             let peers = self.peers.clone();
-            tokio::spawn(async move {
+            self.workers_tracker.spawn(async move {
                 let mut incoming = [0; 2049];
                 let mut outgoing = [0; 2049];
                 loop {
@@ -329,7 +339,8 @@ impl Mapping {
             let addresses = self.peers.clone();
             let ingress = proxy.clone();
             let last = last.clone();
-            tokio::spawn(async move {
+            let tracker = self.workers_tracker.clone();
+            self.workers_tracker.spawn(async move {
                 let mut relays: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
                 let mut incoming = [0; 2049];
                 loop {
@@ -356,7 +367,7 @@ impl Mapping {
                         let stop = token.clone();
                         let addresses = addresses.clone();
                         let last = last.clone();
-                        tokio::spawn(async move {
+                        tracker.spawn(async move {
                             let mut bytes = [0; 2049];
                             loop {
                                 let r = tokio::select! {_=stop.cancelled()=>break,r=receiver.recv(&mut bytes)=>r};
@@ -404,6 +415,11 @@ impl Mapping {
         learning: bool,
     ) -> Result<()> {
         let attachment = self.prepare(peer, client, learning).await?;
+        self.start_punch(peer, greeting, &attachment).await
+    }
+
+    pub(crate) async fn punch_registered(&self, peer: SocketAddr, client: bool, greeting: &[u8]) -> Result<()> {
+        let attachment = self.prepare_burst(peer, client).await?;
         self.start_punch(peer, greeting, &attachment).await
     }
 
@@ -500,17 +516,28 @@ impl Mapping {
         #[cfg(not(windows))]
         let _ = peer;
     }
-    pub async fn close(&self) -> Result<()> {
-        self.cancel.cancel();
-        let mut workers = self.workers.lock().await;
-        let closing = workers.values().map(|worker| async move {
-            worker.stop.cancel();
-            worker.attachment.close().await
-        });
-        for result in futures_util::future::join_all(closing).await {
-            result?;
+    pub(crate) async fn finish(&self) {
+        while let Err(error) = self.close().await {
+            tracing::debug!(reason = %crate::logging::redact(&error.to_string()), "等待 FakeTCP 同源接收器退出");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        workers.clear();
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.cancel.cancel();
+        {
+            let mut workers = self.workers.lock().await;
+            let closing = workers.values().map(|worker| async move {
+                worker.stop.cancel();
+                worker.attachment.close().await
+            });
+            for result in futures_util::future::join_all(closing).await {
+                result?;
+            }
+            workers.clear();
+        }
+        self.workers_tracker.close();
+        self.workers_tracker.wait().await;
         #[cfg(windows)]
         self.capture.close().await?;
         if let Some(observed) = self.observation.lock().await.take() {

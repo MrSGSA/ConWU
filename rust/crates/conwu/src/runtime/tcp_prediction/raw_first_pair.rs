@@ -11,7 +11,7 @@ use serde_json::Value;
 #[derive(Clone, Copy)]
 enum Participant<'a> {
     Host(&'a str),
-    Guest(&'a ClientObservation, &'a Request),
+    Guest(&'a str, &'a ClientObservation, &'a Request),
 }
 
 type Joined = (Pipe, Ticket, SocketAddr);
@@ -27,13 +27,13 @@ impl Engine {
     }
 
     pub(in crate::runtime) async fn raw_first_pair_guest(
-        self: &Arc<Self>, observed: &ClientObservation, request: &Request, client: &Client,
+        self: &Arc<Self>, id: &str, observed: &ClientObservation, request: &Request, client: &Client,
         state: &Value, round: Uuid, peer: SocketAddr, stop: &CancellationToken,
     ) -> Result<Joined> {
         let mode = state["Mode"].as_str().context("配对承载缺失")?;
         let path = ObservedPath::new(observed.local, observed.mapped, observed.observer)
             .context("原始承载首配缺少 IPv4 同源观察")?;
-        self.raw_first_pair(Participant::Guest(observed, request), mode, path, observed.tcp_observation(),
+        self.raw_first_pair(Participant::Guest(id, observed, request), mode, path, observed.tcp_observation(),
             client, state, round, peer, stop).await?.context(FirstContact::NoReply { mode: mode.into(), prediction: true })
     }
 
@@ -51,7 +51,8 @@ impl Engine {
             RawRoundExpired);
         let SocketAddr::V4(target) = peer else { anyhow::bail!("首配角色协商需要 IPv4 对端"); };
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
-        let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode);
+        let id = match side { Participant::Host(id) | Participant::Guest(id, ..) => id };
+        let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode).for_network(id);
         let mut log = RoundLog::new(trace.clone(), &self.events);
         if mode == "mimic" { log.watch_mimic(&self.components, path.local.into(), peer); }
         let session = Session {
@@ -70,7 +71,7 @@ impl Engine {
                 let estimate = entry.estimate(path, stop, Some(&trace)).await?;
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
-                    Participant::Guest(observed, _) if mode != "faketcp" => {
+                    Participant::Guest(_, observed, _) if mode != "faketcp" => {
                         if wants_sender || cfg!(windows) && mode == "mimic" {
                             match observed.recovery_receiver(self, mode, peer).await {
                                 Ok(ready) => receiver = Some(ready),
@@ -82,22 +83,22 @@ impl Engine {
                         }
                         receiver.as_ref().is_some_and(|r| r.control.confirms_syn)
                     }
-                    Participant::Guest(observed, _) => observed.native_mapping().is_some(),
+                    Participant::Guest(_, observed, _) => observed.native_mapping().is_some(),
                     Participant::Host(_) if mode == "faketcp" => self.faketcp_receiver(path.local.port()).is_ok(),
                     Participant::Host(_) => self.raw_controls.lock().unwrap().get(&(mode.into(), path.local.port()))
                         .is_some_and(|c| c.source == SocketAddr::V4(path.local) && c.confirms_syn),
                 };
                 let selection = session.plan(estimate.as_ref().filter(|_| sender_ready)).await?;
-                let Some(plan) = selection else {
+                let Some(plan) = selection.filter(|plan| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
                     return match (side, receiver.as_mut()) {
                         (Participant::Host(id), _) => self.punch_unpaired(id, peer, None).await.map(|()| None),
-                        (Participant::Guest(_, request), Some(prepared)) => {
+                        (Participant::Guest(_, _, request), Some(prepared)) => {
                             self.join_receiver_candidates(prepared, &trace, &mut None, state,
                                 peer, request, stop, 0, true, async { Ok(vec![peer]) }).await.map(Some)
                         }
-                        (Participant::Guest(observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
+                        (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
                             vec![peer], request, stop, &trace, 0).await.map(Some),
                     };
                 };
@@ -142,7 +143,7 @@ impl Session<'_> {
     ) -> Result<Option<Joined>> {
         let peer = SocketAddr::V4(self.target);
         let trace = &self.trace;
-        let guest = match side { Participant::Guest(observed, _) => Some(observed), _ => None };
+        let guest = match side { Participant::Guest(_, observed, _) => Some(observed), _ => None };
         let fake = guest.and_then(ClientObservation::native_mapping);
         let mut native_pipe = None;
         let mut punch_targets = !burst;
@@ -197,7 +198,7 @@ impl Session<'_> {
                 trace.close("listener_handoff");
                 Ok(None)
             }
-            Participant::Guest(observed, request) => {
+            Participant::Guest(_, observed, request) => {
                 let selected = if let Some(mut pipe) = native_pipe {
                     let ticket = rpc(&mut pipe, &mut request.clone(), self.stop).await.map_err(|error| {
                         if error.downcast_ref::<std::io::Error>().is_some_and(|e|

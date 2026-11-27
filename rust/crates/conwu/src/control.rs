@@ -132,6 +132,8 @@ mod windows {
                                 input["networkId"].as_str().unwrap_or(""),
                                 input["operationId"].as_str(),
                             ))
+                        } else if input["method"] == "punch-diagnostics" {
+                            panel.app.punch_diagnostics(input["round"].as_str())
                         } else {
                             panel.app.submit(input)
                         };

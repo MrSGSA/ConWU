@@ -415,9 +415,21 @@ function appendStatusLogs(status){
 }
 let logFilter='ALL',logSearch='',autoScroll=true;
 function visibleLogs(){return logLines.filter(l=>(logFilter==='ALL'||l.level===logFilter)&&(!logSearch||l.message.toLowerCase().includes(logSearch.toLowerCase())));}
-function logsPage(){return heading('日志','查看连接与操作记录，定位发生问题的阶段。')+`<article class="card" data-static-style="u14"><div class="terminal-actions row between wrap"><div class="row"><select class="preview-select" id="log-filter" aria-label="日志等级筛选">${['ALL','INFO','WARN','ERROR','DEBUG'].map(v=>`<option ${logFilter===v?'selected':''} value="${v}">${v==='ALL'?'全部等级':v}</option>`).join('')}</select><input id="log-search" class="preview-select" aria-label="搜索日志" value="${esc(logSearch)}" placeholder="搜索日志"></div><div class="row"><button class="text-btn" data-action="copy-logs">复制日志</button><button class="text-btn" data-action="download-logs">导出</button><button class="text-btn" data-settings="logging">日志设置</button></div></div><div class="terminal terminal-content" id="terminal-content"><div id="terminal-lines" role="log" aria-label="当前后台日志"></div></div><div class="table-foot row between"><span id="log-count"></span><label><input type="checkbox" id="auto-scroll" ${autoScroll?'checked':''}>自动滚动</label></div></article>`;}
+function logsPage(){return heading('日志','查看连接与操作记录，定位发生问题的阶段。')+`<article class="card" data-static-style="u14"><div class="terminal-actions row between wrap"><div class="row"><select class="preview-select" id="log-filter" aria-label="日志等级筛选">${['ALL','INFO','WARN','ERROR','DEBUG'].map(v=>`<option ${logFilter===v?'selected':''} value="${v}">${v==='ALL'?'全部等级':v}</option>`).join('')}</select><input id="log-search" class="preview-select" aria-label="搜索日志" value="${esc(logSearch)}" placeholder="搜索日志"></div><div class="row wrap"><button class="text-btn" data-action="copy-logs">复制日志</button><button class="text-btn" data-action="download-logs">导出日志</button><button class="text-btn" data-action="download-punch" title="在搜索框输入完整轮次编号可导出指定轮次">导出打洞诊断</button><button class="text-btn" data-settings="logging">日志设置</button></div></div><div class="terminal terminal-content" id="terminal-content"><div id="terminal-lines" role="log" aria-label="当前后台日志"></div></div><div class="table-foot row between"><span id="log-count"></span><label><input type="checkbox" id="auto-scroll" ${autoScroll?'checked':''}>自动滚动</label></div></article>`;}
 function updateLogView(){const terminal=$('terminal-content');if(!terminal)return;const value=saved.logging.terminal,light=value==='light'||value==='auto'&&theme==='light';terminal.classList.toggle('light',light);const scroll=terminal.scrollTop,horizontal=terminal.scrollLeft,lines=visibleLogs(),box=$('terminal-lines'),signature=lines.map(l=>l.ordinal).join(',');if(box.dataset.entries!==signature){box.innerHTML=lines.map(l=>`<div class="log-entry"><span class="dim">${esc(l.time)}</span><span class="${l.level==='ERROR'?'warn':l.level==='WARN'?'warn':'info'}">[${esc(l.level)}]</span><span class="message">${esc(l.message.replace(/\r\n|\r|\n/g,' ↵ '))}</span></div>`).join('');box.dataset.entries=signature;}const count=lines.length+' 条 · 最多保留 500 条面板日志';if($('log-count').textContent!==count)$('log-count').textContent=count;terminal.scrollTop=autoScroll?terminal.scrollHeight:scroll;terminal.scrollLeft=horizontal;}
 async function copyText(value){if(!value)return;await navigator.clipboard.writeText(value);notify('已复制');}
+function downloadLog(content,type,filename){
+ const url=URL.createObjectURL(new Blob([content],{type})),link=document.createElement('a');
+ link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+async function downloadPunchDiagnostics(){
+ const search=logSearch.trim();
+ const round=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(search)?search:'';
+ const report=await api('/api/punch-diagnostics'+(round?'?round='+encodeURIComponent(round):''));
+ if(round&&!report.rounds.length)throw Error('本机日志中找不到该轮次。');
+ const suffix=round||new Date().toISOString().slice(0,10);
+ downloadLog(JSON.stringify(report,null,2)+'\n','application/json','ConWU-打洞诊断-'+suffix+'.json');
+}
 async function run(action){try{return await action();}catch(error){notice(error.message,true,expired?'authorization':'action');if(page==='join'){joinError=error.message;if($('join-error'))$('join-error').textContent=joinError;}throw error;}}
 document.addEventListener('input',e=>{if(e.target.matches('#settings-fields input:not([type=checkbox]):not([type=radio]),#settings-fields textarea'))inputChange(e.target);if(e.target.id==='log-search'){logSearch=e.target.value;updateLogView();}});
 document.addEventListener('change',e=>{if(e.target.matches('#settings-fields select,#settings-fields input[type=radio],#settings-fields input[type=checkbox]'))inputChange(e.target);if(e.target.id==='log-filter'){logFilter=e.target.value;updateLogView();}if(e.target.id==='auto-scroll')autoScroll=e.target.checked;});
@@ -437,7 +449,8 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b||
  case 'network-toggle':if(state.networkEnabled&&!await confirmAction('断开网络？','当前串流会中断，网络和设置保留。','断开'))return;await command(state.networkEnabled?'stop':'start');break;
  case 'retry':await command('retry');break;case 'register-service':await command('register-service');break;
  case 'copy-logs':await copyText(visibleLogs().map(l=>l.time+' ['+l.level+'] '+l.message).join('\n'));break;
- case 'download-logs':{const blob=new Blob([visibleLogs().map(l=>l.time+' ['+l.level+'] '+l.message).join('\n')],{type:'text/plain;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='ConWU-'+new Date().toISOString().slice(0,10)+'.log';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);break;}
+ case 'download-logs':downloadLog(visibleLogs().map(l=>l.time+' ['+l.level+'] '+l.message).join('\n'),'text/plain;charset=utf-8','ConWU-'+new Date().toISOString().slice(0,10)+'.log');break;
+ case 'download-punch':await downloadPunchDiagnostics();break;
  }
 }).catch(()=>{});});
 $('dialog-cancel').onclick=()=>closeDialog(false);$('dialog-confirm').onclick=()=>closeDialog(true);$('confirm-dialog').addEventListener('cancel',e=>{e.preventDefault();closeDialog(false);});
