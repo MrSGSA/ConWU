@@ -14,7 +14,7 @@ pub fn open(config: &Config) -> io::Result<Arc<dyn TunDevice>> {
     }
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(linux::Device::open(config)?))
+        Ok(Arc::new(linux::Device::open(config, None)?))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {

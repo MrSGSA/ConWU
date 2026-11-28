@@ -72,14 +72,15 @@ impl Engine {
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
                     Participant::Guest(_, observed, _) if mode != "faketcp" => {
-                        if wants_sender || cfg!(windows) && mode == "mimic" {
-                            match observed.recovery_receiver(self, mode, peer).await {
-                                Ok(ready) => receiver = Some(ready),
-                                Err(error) => {
-                                    trace.stage("receiver_unavailable");
-                                    trace.error(&error);
-                                }
+                        match observed.first_pair_receiver(self, mode, peer, wants_sender).await {
+                            Ok(ready) => receiver = ready,
+                            Err(error) => {
+                                trace.stage("receiver_unavailable");
+                                trace.error(&error);
                             }
+                        }
+                        if receiver.as_ref().is_some_and(|r| r.learns_peer_port(peer.ip())) {
+                            trace.stage("reflexive_receiver_ready");
                         }
                         receiver.as_ref().is_some_and(|r| r.control.confirms_syn)
                     }

@@ -3210,6 +3210,11 @@ impl Engine {
     ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
         let mode = state["Mode"].as_str().context("配对承载缺失")?;
         let dynamic = tcp_prediction::raw_pair_roles(state);
+        let learns_port = dynamic && mode == "mimic" && prepared.learns_peer_port(registered.ip());
+        let accepts_peer = |peer: SocketAddr, allowed: &[SocketAddr], offer_ready: bool| {
+            peer.ip() == registered.ip()
+                && (!dynamic || allowed.contains(&peer) || learns_port && offer_ready)
+        };
         trace.stage("registered_candidate");
         let result = async {
             if punch_registered {
@@ -3268,8 +3273,9 @@ impl Engine {
                         tokio::select! { _ = resend.tick() => {}, _ = prepared.wait_bridge() => {} }
                     } => {
                         for bridge in prepared.bridges() {
-                            if !prepared.peer(bridge).is_some_and(|peer| peer.ip() == registered.ip()
-                                && (!dynamic || allowed.contains(&peer))) { continue; }
+                            if !prepared.peer(bridge).is_some_and(|peer| accepts_peer(peer, &allowed, plan_received)) {
+                                continue;
+                            }
                             let now = tokio::time::Instant::now();
                             let (count, next) = attempts.entry(bridge).or_insert_with(|| {
                                 trace.stage("bridge_opened");
@@ -3285,10 +3291,16 @@ impl Engine {
                     result = prepared.socket.recv_from(&mut buffer) => {
                         let (length, bridge) = result?;
                         let Some(peer) = prepared.peer(bridge) else { continue };
-                        if peer.ip() != registered.ip() || dynamic && !allowed.contains(&peer) { continue; }
+                        if !accepts_peer(peer, &allowed, plan_received) { continue; }
+                        let reflexive = learns_port && !allowed.contains(&peer);
+                        if reflexive && !attempts.get(&bridge).is_some_and(|(sent, _)| *sent > 0) { continue; }
                         if let Some(ticket) = candidate_ticket(&buffer[..length], &request.id, state) {
                             trace.stage("ticket_validated");
                             let pipe = prepared.select(bridge, self, stop).await?;
+                            if reflexive {
+                                trace.socket(attempt, prepared.control.source, peer, "reflexive_selected", None);
+                                trace.stage("reflexive_ticket_validated");
+                            }
                             trace.stage("bridge_selected");
                             trace.close("success");
                             return Ok((pipe, ticket, peer));

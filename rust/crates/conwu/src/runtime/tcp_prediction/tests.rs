@@ -54,6 +54,58 @@ async fn first_pair_burst_guest_keeps_the_bridge_that_returned_the_bound_ticket(
 }
 
 #[tokio::test]
+async fn mimic_first_pair_learns_an_unlisted_port_from_the_current_ticket() -> Result<()> {
+    use conwu_core::pairing::{Reply, Request, Ticket, decode, encode};
+    let app = crate::tests::app().await?;
+    let registered = SocketAddr::from((LOCAL, 42072));
+    let actual = SocketAddr::from((LOCAL, 39101));
+    let (mut prepared, bridge) = crate::raw::CandidateReceiver::test_member_bridge((LOCAL, 45000).into(), actual).await?;
+    prepared.scope_test_bridge(LOCAL);
+    let unrelated = tokio::net::UdpSocket::bind((LOCAL, 0)).await?;
+    let source = prepared.socket.local_addr()?;
+    let commitment = "A".repeat(64);
+    let state = serde_json::json!({"Mode":"mimic","Commitment":commitment,"RawPairRoles":1,"ProbeHash":"B".repeat(64)});
+    let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
+    let request = Request { method: "join".into(), ..Default::default() };
+    let stop = CancellationToken::new();
+    let mut lease = None;
+    let (release_offer, offer) = oneshot::channel();
+    let receive = app.engine.join_receiver_candidates(&mut prepared, &trace, &mut lease, &state, registered,
+        &request, &stop, 0, false, async { Ok(offer.await?) });
+    let current_candidate = conwu_core::id();
+
+    let host = async {
+        let mut packet = [0; 2049];
+        assert!(time::timeout(Duration::from_millis(100), bridge.recv_from(&mut packet)).await.is_err());
+        release_offer.send(vec![registered]).unwrap();
+        let (size, remote) = bridge.recv_from(&mut packet).await?;
+        assert_eq!(remote, source);
+        let received: Request = decode(&packet[..size])?;
+        let ticket = |bound, candidate| Ticket {
+            room: conwu_core::id(), candidate, code: String::new(), token: conwu_core::id(),
+            host_commitment: bound, host_name: "host".into(), expires: conwu_core::unix_seconds() + 60, identity: None,
+        };
+        let previous = Reply { id: conwu_core::id(), ticket: Some(ticket(commitment.clone(), conwu_core::id())), ..Default::default() };
+        let wrong_host = Reply { id: received.id.clone(), ticket: Some(ticket("C".repeat(64), conwu_core::id())), ..Default::default() };
+        let foreign = Reply { id: received.id.clone(), ticket: Some(ticket(commitment.clone(), conwu_core::id())), ..Default::default() };
+        let current = Reply { id: received.id, ticket: Some(ticket(commitment, current_candidate.clone())), ..Default::default() };
+        bridge.send_to(&encode(&previous)?, source).await?;
+        bridge.send_to(&encode(&wrong_host)?, source).await?;
+        unrelated.send_to(&encode(&foreign)?, source).await?;
+        bridge.send_to(&encode(&current)?, source).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((pipe, ticket, selected), ()) = time::timeout(TEST_WAIT, async { tokio::try_join!(receive, host) }).await??;
+    assert_eq!(selected, actual);
+    assert_eq!(ticket.candidate, current_candidate);
+    assert!(trace.snapshot()["stages_ms"]["reflexive_ticket_validated"].is_number());
+    prepared.finish().await;
+    drop(pipe);
+    app.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_member_anchor_failure_drops_live_middle_before_publishing_empty_offer() -> Result<()> {
     use tokio::io::AsyncReadExt;
     for mode in ["tcp", "https"] {

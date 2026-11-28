@@ -22,6 +22,7 @@ TOPOLOGIES = {"3-4": (3, 4), "4-3": (4, 3)}
 PACKAGE_SHA = "0f90ae1341ecd649a1c72bfd38fb70344b253b5bbdc7664d5036dc2d073c1cd6"
 WAN = ("192.0.2.1", "198.51.100.1")
 LAN = ("10.220.1.2", "10.220.2.2")
+GUEST_GATEWAY = "10.220.2.1"
 HUB = "192.0.2.2"
 STUN = f"{HUB}:3478"
 COORDINATOR = f"https://{HUB}:1145"
@@ -270,9 +271,9 @@ class Trial:
             self.ip(index, "link", "set", "lo", "up")
         links = [(0, "10.220.1.2/30", 5 if self.hotspot is not None else 3, "10.220.1.1/30"),
                  (3, "192.0.2.1/30", 2, "192.0.2.2/30"),
-                 (1, "10.220.2.2/30", 4, "10.220.2.1/30"),
+                 (1, f"{LAN[1]}/30", 4, f"{GUEST_GATEWAY}/30"),
                  (4, "198.51.100.1/30", 2, "198.51.100.2/30")]
-        gateways = [(0, "10.220.1.1"), (1, "10.220.2.1"), (3, HUB), (4, "198.51.100.2")]
+        gateways = [(0, "10.220.1.1"), (1, GUEST_GATEWAY), (3, HUB), (4, "198.51.100.2")]
         routers = [2, 3, 4]
         if self.hotspot is not None:
             links.append((5, f"{HOTSPOT_WAN}/30", 3, f"{HOTSPOT_GATEWAY}/30"))
@@ -454,7 +455,7 @@ class Trial:
                 if receiver.wait(timeout=5) != 0:
                     raise RuntimeError("overlay echo receiver rejected payload")
 
-    def pair(self, mode, pin, phase):
+    def pair(self, mode, pin, phase, *, before_approval=None):
         started = time.monotonic()
         phase["stage"] = "create"
         settings = self.status(0)["networkDefaults"]
@@ -500,6 +501,8 @@ class Trial:
 
         pending = wait("matching verification codes", verified, JOIN)
         phase["joinToVerificationSeconds"] = elapsed(join_time)
+        if before_approval is not None:
+            phase["foreignSource"] = before_approval()
         phase["stage"] = "approval"
         approval = time.monotonic()
         self.network(0, host, "approve", verification=pending["verification"], candidate=pending["candidate"])
@@ -601,15 +604,26 @@ def summarize(trial, result):
 
 def run_case(topology, mode, release, run, *, coordinator_release=None):
     trial = Trial(f"{topology}-{mode}", TOPOLOGIES[topology], release, run, coordinator_release=coordinator_release)
+    return run_first_pair(trial, topology, mode)
+
+
+def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_approval=None):
     result = {"topology": topology, "mode": mode, "fixtureVerified": False,
               "first": {"stage": "not_run", "passed": False}}
     try:
         trial.setup()
+        if shifted_host_port is not None:
+            rule = (f'insert rule ip conwu_nat source ip saddr {HOTSPOT_WAN} ip daddr {WAN[1]} '
+                    f'oifname "n{trial.token}1a" meta l4proto tcp counter snat to {WAN[0]}:{shifted_host_port}\n')
+            (trial.evidence / "peer-snat.nft").write_text(rule, encoding="utf-8")
+            command(*trial.ns(3, "nft", "-f", "-"), input=rule)
         result["controls"] = trial.check_nat()
         trial.capture_headers()
+        if shifted_host_port is not None:
+            trial.capture(1, f"n{trial.token}2a", (WAN[0], LAN[1], GUEST_GATEWAY), "guest-lan.jsonl")
         pin = trial.launch()
         result["fixtureVerified"] = True
-        trial.pair(mode, pin, result["first"])
+        trial.pair(mode, pin, result["first"], before_approval=before_approval)
     except Exception as error:
         if result["fixtureVerified"]:
             result["first"]["error"] = explain(error)
@@ -713,6 +727,79 @@ def captured_packets(path):
     for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
         if line.startswith("{") and line.endswith("\n"):
             yield json.loads(line)
+
+
+def probe_foreign_source(trial):
+    listeners = []
+    for pid in command("ip", "netns", "pids", trial.names[1]).split():
+        try:
+            args = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
+        except FileNotFoundError:
+            continue
+        if Path(args[0]).name != "conwu-raw" or "--server" not in args or "--peer-ip" not in args:
+            continue
+        if args[args.index("--peer-ip") + 1] == WAN[0]:
+            listeners.append(args[args.index("--source") + 1])
+    if len(listeners) != 1:
+        raise RuntimeError("expected one round-scoped guest receiver before approval")
+    host, port = listeners[0].rsplit(":", 1)
+    if host != LAN[1]:
+        raise RuntimeError("round-scoped guest receiver used an unexpected address")
+    probe = """
+import json, socket, sys
+with socket.socket() as stream:
+    stream.bind((sys.argv[1], 0))
+    source = stream.getsockname()[1]
+    stream.settimeout(1)
+    try:
+        stream.connect((sys.argv[2], int(sys.argv[3])))
+        outcome = 'connected'
+    except ConnectionRefusedError:
+        outcome = 'refused'
+    except TimeoutError:
+        outcome = 'timeout'
+    print(json.dumps({'outcome': outcome, 'sourcePort': source, 'destinationPort': int(sys.argv[3])}))
+"""
+    return json.loads(command(*trial.ns(4, "python3", "-B", "-c", probe, GUEST_GATEWAY, host, port)))
+
+
+def run_mimic_reflexive(release, run, *, baseline):
+    # Keep TCP STUN on the stepped pool and translate only peer traffic beyond it.
+    port = 39091
+    trial = Trial("hotspot-reflexive-mimic", (4, 2), release, run, hotspot=2)
+    before_approval = None if baseline else lambda: probe_foreign_source(trial)
+    row = run_first_pair(trial, "hotspot-4-2", "mimic", shifted_host_port=port, before_approval=before_approval)
+    guest_rounds = first_rounds(trial.evidence / "guest-rounds.json")
+    offered = sorted({port for trace in guest_rounds for attempt in trace["attempts"].values()
+                      for port in attempt["ordered_ports"]})
+    packets = list(captured_packets(trial.evidence / "guest-lan.jsonl"))
+    delivered = [p for p in packets if p.get("source") == WAN[0] and p["sport"] == port
+                 and p["syn"] and not p["ack"]]
+    replied = [p for p in packets if p.get("source") == LAN[1] and p["dport"] == port
+               and p["syn"] and p["ack"]]
+    selected = [p for trace in guest_rounds for attempt in trace["attempts"].values()
+                for p in attempt["sockets"] if "reflexive_selected" in p["times_ms"]]
+    evidence = {"actualHostPort": port, "offeredPorts": offered, "guestLanSyns": len(delivered),
+                "guestLanSynAcks": len(replied), "ticketSelected": selected}
+    row["peerReflexive"] = evidence
+    observed = bool(offered and port not in offered and delivered)
+    if baseline:
+        row["passed"] = observed and row["first"]["stage"] == "pairing" and not row["first"]["passed"] and not replied
+    else:
+        foreign = row["first"].get("foreignSource", {})
+        source_port, target_port = foreign.get("sourcePort"), foreign.get("destinationPort")
+        foreign_syns = sum(p.get("source") == GUEST_GATEWAY and p["sport"] == source_port
+                           and p["dport"] == target_port and p["syn"] and not p["ack"] for p in packets)
+        foreign_replies = sum(p.get("source") == LAN[1] and p["dport"] == source_port
+                              and p["sport"] == target_port and p["syn"] and p["ack"] for p in packets)
+        evidence.update(foreignSyns=foreign_syns, foreignSynAcks=foreign_replies)
+        row["passed"] = (observed and bool(replied) and row["milestoneCasePassed"]
+                         and any(p["remote"] == f"{WAN[0]}:{port}" for p in selected)
+                         and row["first"]["paths"][1]["outerTarget"] == f"{WAN[0]}:{port}"
+                         and foreign.get("outcome") == "refused" and foreign_syns > 0 and not foreign_replies)
+    write_json(trial.evidence / "result.json", row)
+    print(f'{trial.identifier}: reflexive={row["passed"]}, ingress={len(delivered)}, reply={len(replied)}', flush=True)
+    return row
 
 
 def captured_mapping(path, source):
@@ -859,7 +946,8 @@ def main():
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
-    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior"), default="baseline")
+    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior",
+                                             "mimic-reflexive-baseline", "mimic-reflexive"), default="baseline")
     args = parser.parse_args()
     run = args.run.resolve(strict=True)
     live = run / "live"
@@ -871,6 +959,11 @@ def main():
     if args.expect == "tcp-nat-behavior" and args.sha256 == PACKAGE_SHA:
         parser.error("TCP mapping diagnostics requires a candidate archive and its SHA-256")
     release, build = release_build(args.archive, args.sha256, live)
+    if args.expect in ("mimic-reflexive-baseline", "mimic-reflexive"):
+        row = run_mimic_reflexive(release, run, baseline=args.expect == "mimic-reflexive-baseline")
+        write_json(run / "summary.json", {"expect": args.expect, "passed": row["passed"], "build": build,
+                   "archiveSHA256": args.sha256, "cases": [row]})
+        return 0 if row["passed"] else 1
     if args.expect == "tcp-nat-behavior":
         cases = [run_tcp_behavior_case(run, release, "nat1", 1),
                  run_tcp_behavior_case(run, release, "nat2", 2),

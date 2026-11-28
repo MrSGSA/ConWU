@@ -34,6 +34,6 @@ pub fn open(config: &Config) -> io::Result<Arc<dyn TunDevice>> {
     }
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(linux::Device::open(config)?))
+        Ok(Arc::new(linux::Device::open(config, config.peer_ip)?))
     }
 }

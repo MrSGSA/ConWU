@@ -238,6 +238,13 @@ impl Capture {
             _ => Self::Exact,
         }
     }
+
+    fn peer_scope(self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Peer(ip) => Some(ip),
+            _ => None,
+        }
+    }
 }
 
 async fn spawn(
@@ -763,6 +770,7 @@ pub struct ClientObservation {
 pub(crate) struct CandidateReceiver {
     pub socket: Arc<UdpSocket>,
     pub control: Control,
+    peer_scope: Option<Ipv4Addr>,
     child: Option<Helper>,
     guard: Option<Firewall>,
 }
@@ -807,7 +815,16 @@ impl CandidateReceiver {
         let bridge = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let control = Control::test_probe_control(local, true);
         control.peers.lock().unwrap().insert(bridge.local_addr()?, peer);
-        Ok((Self { socket, control, child: None, guard: None }, bridge))
+        Ok((Self { socket, control, peer_scope: None, child: None, guard: None }, bridge))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scope_test_bridge(&mut self, peer: Ipv4Addr) {
+        self.peer_scope = Some(peer);
+    }
+
+    pub(crate) fn learns_peer_port(&self, expected: IpAddr) -> bool {
+        self.peer_scope.is_some_and(|ip| IpAddr::V4(ip) == expected)
     }
 
     pub(crate) async fn finish(mut self) {
@@ -902,7 +919,7 @@ impl ClientObservation {
             Capture::Peer(ip), "首次配对多候选",
         ).await?;
         let control = control.context("Mimic 多候选控制不可用")?;
-        Ok(CandidateReceiver { socket, control, child: Some(child), guard: None })
+        Ok(CandidateReceiver { socket, control, peer_scope: Some(ip), child: Some(child), guard: None })
     }
 
     /// Bind and observe the actual replacement socket on the agreed reflector.
@@ -922,12 +939,38 @@ impl ClientObservation {
     }
 
     pub(crate) async fn recovery_receiver(&self, engine: &Engine, mode: &str, peer: SocketAddr) -> Result<CandidateReceiver> {
+        self.receiver_with_capture(engine, mode, peer, Capture::for_recovery(mode, peer)).await
+    }
+
+    pub(crate) async fn first_pair_receiver(
+        &self, engine: &Engine, mode: &str, peer: SocketAddr, wants_sender: bool,
+    ) -> Result<Option<CandidateReceiver>> {
+        if cfg!(target_os = "linux") && mode == "mimic" && let IpAddr::V4(ip) = peer.ip() {
+            match self.receiver_with_capture(engine, mode, peer, Capture::Peer(ip)).await {
+                Ok(receiver) => return Ok(Some(receiver)),
+                // Older Linux workers only implement the exact-tuple receiver.
+                Err(error) if wants_sender => tracing::debug!(%error, "Mimic 首配切回精确候选接收器"),
+                Err(error) => return Err(error),
+            }
+        }
+        if wants_sender || cfg!(windows) && mode == "mimic" {
+            self.recovery_receiver(engine, mode, peer).await.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn receiver_with_capture(
+        &self, engine: &Engine, mode: &str, peer: SocketAddr, capture: Capture,
+    ) -> Result<CandidateReceiver> {
         let socket = bind_bridge().await?;
-        let guard = Firewall::open(mode, true, self.local, peer)?;
+        let peer_scope = capture.peer_scope();
+        let guard = Firewall::open_for_peer(mode, true, self.local, peer, peer_scope)?;
         if mode != "tcpraw" { guard.protect(self.local, self.observer)?; }
         let (child, _, control) = spawn(engine, mode, true, self.local, socket.local_addr()?,
-            &[self.observer.to_string()], Capture::for_recovery(mode, peer), "同源配对接收器").await?;
-        Ok(CandidateReceiver { socket, control: control.context("恢复发送端缺少控制句柄")?, child: Some(child), guard: Some(guard) })
+            &[self.observer.to_string()], capture, "同源配对接收器").await?;
+        Ok(CandidateReceiver { socket, control: control.context("同源接收器缺少控制句柄")?,
+            peer_scope, child: Some(child), guard: Some(guard) })
     }
 
     pub(crate) async fn candidate_pipe(
@@ -1369,6 +1412,16 @@ impl Firewall {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Result<Self> {
+        Self::open_for_peer(mode, server, local, remote, None)
+    }
+
+    fn open_for_peer(
+        mode: &str,
+        server: bool,
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer_scope: Option<Ipv4Addr>,
+    ) -> Result<Self> {
         let name = format!("conwu_rust_{}", conwu_core::id());
         #[cfg(target_os = "linux")]
         {
@@ -1434,7 +1487,12 @@ impl Firewall {
                 if local.is_ipv6() && !local.ip().is_unspecified() {
                     rule.extend([address_field.into(), "daddr".into(), local.ip().to_string()]);
                 }
-                if !server {
+                if let Some(peer) = peer_scope {
+                    rule.extend([
+                        "ip".into(), "daddr".into(), local.ip().to_string(),
+                        "ip".into(), "saddr".into(), peer.to_string(),
+                    ]);
+                } else if !server {
                     rule.extend([
                         address_field.into(),
                         "saddr".into(),
@@ -1451,7 +1509,7 @@ impl Firewall {
         }
         #[cfg(windows)]
         {
-            let _ = (mode, remote);
+            let _ = (mode, remote, peer_scope);
             if server {
                 run(
                     "netsh.exe",
@@ -1590,7 +1648,7 @@ mod tests {
         let old_events = Arc::downgrade(&control.handshake_stages);
         let old_targets = Arc::downgrade(&control.peers);
         let lifetime = TaskTracker::new();
-        let listener = CandidateReceiver { socket, control, child: None, guard: None }
+        let listener = CandidateReceiver { socket, control, peer_scope: None, child: None, guard: None }
             .serve_member(&app.engine, "mimic", &retire, &lifetime);
         assert!(listener.owns_peer(remote));
         let round = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>()).await;
@@ -1602,7 +1660,7 @@ mod tests {
 
         let replacement = CandidateReceiver {
             socket: bind_bridge().await?, control: Control::test_probe_control(local, true),
-            child: None, guard: None,
+            peer_scope: None, child: None, guard: None,
         }.serve_member(&app.engine, "mimic", &retire, &lifetime);
         assert!(!replacement.owns_peer(remote));
         replacement.control.probe(remote, Duration::from_secs(1), Some(uuid::Uuid::new_v4())).await?;

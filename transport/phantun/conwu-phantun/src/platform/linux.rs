@@ -38,7 +38,7 @@ fn option<T>(socket: i32, level: i32, name: i32, value: &T) -> io::Result<()> {
 }
 
 impl Device {
-    pub fn open(config: &Config) -> io::Result<Self> {
+    pub fn open(config: &Config, peer_scope: Option<Ipv4Addr>) -> io::Result<Self> {
         let ipv6 = config.source.is_ipv6();
         let ethertype = if ipv6 { libc::ETH_P_IPV6 } else { libc::ETH_P_IP };
         let protocol = (ethertype as u16).to_be();
@@ -125,7 +125,11 @@ impl Device {
         if !config.source.ip().is_unspecified() {
             match_ip(&mut code, config.source.ip(), if ipv6 { 24 } else { 16 });
         }
-        if !config.server {
+        if let Some(peer) = peer_scope {
+            // A round-scoped IPv4 listener verifies the source address here.
+            // Its handshake can learn the actual source port.
+            match_ip(&mut code, IpAddr::V4(peer), 12);
+        } else if !config.server {
             match_ip(&mut code, config.remote.ip(), if ipv6 { 8 } else { 12 });
             let (load, offset) = if ipv6 { (0x28, 40) } else { (0x48, 0) };
             instruction(&mut code, load, offset);
