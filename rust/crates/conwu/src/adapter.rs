@@ -181,61 +181,23 @@ mod windows {
         fn ConvertInterfaceLuidToGuid(luid: *const u64, guid: *mut AdapterGuid) -> u32;
         fn ConvertInterfaceGuidToLuid(guid: *const AdapterGuid, luid: *mut u64) -> u32;
     }
-    #[repr(C)]
-    struct DeviceInfo {
-        size: u32,
-        class: AdapterGuid,
-        dev_inst: u32,
-        reserved: usize,
-    }
-    #[link(name = "setupapi")]
+    #[link(name = "cfgmgr32")]
     unsafe extern "system" {
-        fn SetupDiCreateDeviceInfoList(class: *const AdapterGuid, parent: Handle) -> Handle;
-        fn SetupDiOpenDeviceInfoW(
-            set: Handle,
-            id: *const u16,
-            parent: Handle,
-            flags: u32,
-            info: *mut DeviceInfo,
-        ) -> i32;
-        fn SetupDiDestroyDeviceInfoList(set: Handle) -> i32;
+        fn CM_Locate_DevNodeW(dev_inst: *mut u32, id: *const u16, flags: u32) -> u32;
     }
     fn device_present(id: uuid::Uuid) -> Result<bool> {
-        let set = unsafe { SetupDiCreateDeviceInfoList(std::ptr::null(), std::ptr::null_mut()) };
-        ensure!(set != (-1isize as Handle), "无法核对旧虚拟网卡设备");
-        let mut info = DeviceInfo {
-            size: std::mem::size_of::<DeviceInfo>() as u32,
-            class: AdapterGuid {
-                data1: 0,
-                data2: 0,
-                data3: 0,
-                data4: [0; 8],
-            },
-            dev_inst: 0,
-            reserved: 0,
-        };
-        let name = format!(r"SWD\WINTUN\{{{}}}", id.hyphenated()).to_ascii_uppercase();
-        let found = unsafe {
-            SetupDiOpenDeviceInfoW(
-                set,
-                wide(&name).as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                &mut info,
-            )
-        } != 0;
-        let error = std::io::Error::last_os_error();
-        unsafe { SetupDiDestroyDeviceInfoList(set) };
-        if !found {
-            ensure!(
-                matches!(
-                    error.raw_os_error().map(|e| e as u32),
-                    Some(0xe000020b | 433 | 1168)
-                ),
-                "旧虚拟网卡设备查询失败：{error}"
-            );
+        const CM_LOCATE_DEVNODE_NORMAL: u32 = 0;
+        const CR_SUCCESS: u32 = 0;
+        const CR_NO_SUCH_DEVNODE: u32 = 0x0d;
+        // A removed software adapter can still have a SetupAPI record.
+        // Only a device in the current PnP tree blocks the next generation.
+        let name = wide(&format!(r"SWD\WINTUN\{{{}}}", id.hyphenated()).to_ascii_uppercase());
+        let mut dev_inst = 0;
+        match unsafe { CM_Locate_DevNodeW(&mut dev_inst, name.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } {
+            CR_SUCCESS => Ok(true),
+            CR_NO_SUCH_DEVNODE => Ok(false),
+            code => anyhow::bail!("旧虚拟网卡设备查询失败（CONFIGRET 0x{code:08X}）"),
         }
-        Ok(found)
     }
     type Receive = unsafe extern "system" fn(Handle, *mut u32) -> *mut u8;
     type Release = unsafe extern "system" fn(Handle, *const u8);

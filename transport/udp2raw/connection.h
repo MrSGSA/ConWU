@@ -15,6 +15,10 @@ extern int disable_anti_replay;
 #include "log.h"
 #include "network.h"
 #include "misc.h"
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+#include "native_ipv6_datagram.h"
+#include <memory>
+#endif
 
 const int disable_conv_clear = 0;  // a udp connection in the multiplexer is called conversation in this program,conv for short.
 
@@ -23,6 +27,9 @@ struct anti_replay_t  // its for anti replay attack,similar to openvpn/ipsec 's 
     u64_t max_packet_received;
     char window[anti_replay_window_size];
     anti_replay_seq_t anti_replay_seq;
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+    std::unique_ptr<native_ipv6_datagram::Reassembly> ipv6_datagrams;
+#endif
     anti_replay_seq_t get_new_seq_for_send();
     anti_replay_t();
     void re_init();

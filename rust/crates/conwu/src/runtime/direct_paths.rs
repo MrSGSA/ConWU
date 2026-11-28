@@ -144,9 +144,9 @@ impl Engine {
                     .await?
                 };
                 let mut request = request.clone();
-                let reply = if mode == "faketcp" {
-                    // The native worker may discard the first datagram while
-                    // finishing the outer handshake.
+                let reply = if matches!(mode, "faketcp" | "tcpraw") {
+                    // A native worker may still be installing the outer connection
+                    // when the first datagram arrives. Retry inside this tier's window.
                     rpc_with_wait(&mut pipe, &mut request, stop, RAW_CANDIDATE_RPC_WAIT).await?
                 } else {
                     rpc(&mut pipe, &mut request, stop).await?

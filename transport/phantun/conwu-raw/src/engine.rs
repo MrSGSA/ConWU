@@ -1,7 +1,11 @@
 use crate::{Carrier, Config, event, packet::*, udp_endpoint};
-use fake_tcp::tun::TunDevice;
+use fake_tcp::{
+    datagram::{IPV6_MIN_MTU, Ipv6Datagrams},
+    tun::TunDevice,
+};
 use serde_json::json;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4},
@@ -46,6 +50,7 @@ struct Flow {
     udp: Option<Arc<UdpSocket>>,
     application: Option<SocketAddr>,
     pending: Option<Vec<u8>>,
+    ipv6_datagrams: Option<Box<Ipv6Datagrams>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<tokio::net::tcp::OwnedWriteHalf>,
     pump: Option<JoinHandle<()>>,
@@ -212,6 +217,48 @@ mod tests {
             assert!(flow.phase == Phase::Established);
         }
     }
+
+    #[tokio::test]
+    async fn ipv6_raw_carriers_reassemble_full_datagrams_at_the_minimum_mtu() {
+        let local = "[2001:db8::1]:41421".parse().unwrap();
+        let remote = "[2001:db8::2]:41420".parse().unwrap();
+        let datagram: Vec<_> = (0..1344).map(|index| index as u8).collect();
+        for carrier in [Carrier::Mimic, Carrier::TcpRaw] {
+            let (mut sender, wire) = fixture(false, remote);
+            sender.config.source = local;
+            sender.config.carrier = carrier;
+            let mut flow = Flow::new(local, remote, Phase::Established);
+            flow.timestamp = Some((17, 42));
+            sender.output(&mut flow, &datagram).unwrap();
+
+            let packets = wire.packets();
+            assert_eq!(packets.len(), 2);
+            assert_eq!(packets[0].len(), IPV6_MIN_MTU);
+            assert!(packets[1].len() <= IPV6_MIN_MTU);
+            let first = parse(&packets[0]).unwrap();
+            let last = parse(&packets[1]).unwrap();
+            assert_eq!(first.timestamp.is_some(), carrier == Carrier::TcpRaw);
+            assert_eq!(last.seq, first.seq.wrapping_add(first.payload.len() as u32));
+
+            let application = udp_endpoint().unwrap();
+            let udp = udp_endpoint().unwrap();
+            udp.connect(application.local_addr().unwrap()).await.unwrap();
+            let (mut receiver, _) = fixture(true, application.local_addr().unwrap());
+            receiver.config.source = remote;
+            receiver.config.carrier = carrier;
+            let mut flow = Flow::new(remote, local, Phase::Established);
+            flow.udp = Some(Arc::new(udp));
+            receiver.flows.insert(local, flow);
+            receiver.incoming(last).await.unwrap();
+            assert_eq!(
+                application.try_recv(&mut [0; 2048]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+            );
+            receiver.incoming(first).await.unwrap();
+            assert_eq!(receive(&application).await, datagram);
+        }
+    }
+
     fn fixture(server: bool, target: SocketAddr) -> (Engine, Arc<Wire>) {
         let config = Config {
             server,
@@ -632,6 +679,7 @@ impl Flow {
             udp: None,
             application: None,
             pending: None,
+            ipv6_datagrams: None,
             reader: None,
             writer: None,
             pump: None,
@@ -639,6 +687,22 @@ impl Flow {
             prediction: false,
             probe_owner: None,
         }
+    }
+
+    fn ipv6_datagrams(&mut self, carrier: Carrier) -> Option<&mut Ipv6Datagrams> {
+        if self.local.is_ipv4() {
+            return None;
+        }
+        let local = self.local;
+        let datagrams = self.ipv6_datagrams.get_or_insert_with(|| {
+            // TCPRAW may append 12 bytes of timestamp options to a data segment.
+            let tcp_header = if carrier == Carrier::TcpRaw { 32 } else { 20 };
+            Box::new(Ipv6Datagrams::new(
+                IPV6_MIN_MTU - 40 - tcp_header,
+                max_datagram(local, carrier),
+            ))
+        });
+        Some(datagrams.as_mut())
     }
 }
 impl Drop for Flow {
@@ -984,34 +1048,45 @@ impl Engine {
             }
             return Ok(());
         }
-        let seq = flow.seq;
-        if self.config.carrier == Carrier::Mimic {
-            if flow.peer_window < data.len() as u32 {
-                // Window probes are control only; a late frame is discarded,
-                // never queued awaiting reliable TCP retransmission.
-                self.dropped += 1;
-                return self.send(flow, ACK, seq.wrapping_sub(1), &[], &[0]).map(|_| ());
-            }
-            let payload = mimic_encode(data);
-            // The original XDP ingress runs before GRO. Our shared raw-device
-            // path also runs after virtual-NIC offloads on some platforms;
-            // PSH preserves datagram segment boundaries there. Mimic's ingress
-            // accepts PSH on ordinary data, while probes stay ACK-only.
-            self.send(flow, ACK | PSH, seq, &[], &payload)?;
-            flow.peer_window = flow.peer_window.saturating_sub(data.len() as u32);
+        let carrier = self.config.carrier;
+        let (first, last) = if let Some(datagrams) = flow.ipv6_datagrams(carrier) {
+            let Some((first, last)) = datagrams.encode(data) else {
+                return Ok(());
+            };
+            (Cow::Owned(first), last)
         } else {
-            let mut options = vec![];
-            if let Some((peer, own)) = flow.timestamp {
-                options.extend_from_slice(&[1, 1, 8, 10]);
-                options.extend_from_slice(
-                    &own.wrapping_add(flow.timestamp_at.elapsed().as_millis() as u32)
-                        .to_be_bytes(),
-                );
-                options.extend_from_slice(&peer.to_be_bytes());
-            }
-            self.send(flow, ACK | PSH, seq, &options, data)?;
+            (Cow::Borrowed(data), None)
+        };
+        let wire_len = (first.len() + last.as_ref().map_or(0, Vec::len)) as u32;
+        if carrier == Carrier::Mimic && flow.peer_window < wire_len {
+            // Probe the window and discard the datagram without queuing a partial send.
+            self.dropped += 1;
+            let seq = flow.seq.wrapping_sub(1);
+            return self.send(flow, ACK, seq, &[], &[0]).map(|_| ());
         }
-        flow.seq = seq.wrapping_add(data.len() as u32);
+        let mut options = vec![];
+        if let (Carrier::TcpRaw, Some((peer, own))) = (carrier, flow.timestamp) {
+            options.extend_from_slice(&[1, 1, 8, 10]);
+            options.extend_from_slice(
+                &own.wrapping_add(flow.timestamp_at.elapsed().as_millis() as u32)
+                    .to_be_bytes(),
+            );
+            options.extend_from_slice(&peer.to_be_bytes());
+        }
+        for part in std::iter::once(first.as_ref()).chain(last.as_deref()) {
+            let payload = if carrier == Carrier::Mimic {
+                Cow::Owned(mimic_encode(part))
+            } else {
+                Cow::Borrowed(part)
+            };
+            // PSH preserves data segment boundaries through virtual-NIC offloads.
+            let seq = flow.seq;
+            self.send(flow, ACK | PSH, seq, &options, &payload)?;
+            flow.seq = seq.wrapping_add(payload.len() as u32);
+        }
+        if carrier == Carrier::Mimic {
+            flow.peer_window -= wire_len;
+        }
         Ok(())
     }
     async fn establish(&mut self, flow: &mut Flow) -> io::Result<()> {
@@ -1271,12 +1346,17 @@ impl Engine {
                 if after(consumed, flow.ack) || consumed == flow.ack {
                     flow.ack = consumed;
                 }
-                let data = if self.config.carrier == Carrier::Mimic {
-                    mimic_decode(segment.payload)
+                let carrier = self.config.carrier;
+                let payload = if carrier == Carrier::Mimic {
+                    Cow::Owned(mimic_decode(segment.payload))
                 } else {
-                    segment.payload.to_vec()
+                    Cow::Borrowed(segment.payload)
                 };
-                if let Some(udp) = &flow.udp {
+                let data = match flow.ipv6_datagrams(carrier) {
+                    Some(datagrams) => datagrams.decode(&payload, Instant::now()),
+                    None => Some(Cow::Borrowed(payload.as_ref())),
+                };
+                if let (Some(data), Some(udp)) = (data, &flow.udp) {
                     let send = async {
                         if self.config.server {
                             udp.send(&data).await
@@ -1294,7 +1374,7 @@ impl Engine {
                 // Always refresh the advertised window, even when the reverse
                 // direction has no business data. Never wait for missing bytes.
                 flow.received_since_window =
-                    flow.received_since_window.saturating_add(data.len() as u32);
+                    flow.received_since_window.saturating_add(segment.payload.len() as u32);
                 if self.config.carrier == Carrier::Mimic && flow.received_since_window >= 65536 {
                     let seq = flow.seq;
                     self.control(&mut flow, ACK, seq)?;

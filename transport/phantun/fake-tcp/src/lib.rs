@@ -40,6 +40,7 @@
 
 #![cfg_attr(feature = "benchmark", feature(test))]
 
+pub mod datagram;
 pub mod packet;
 pub mod tun;
 

@@ -8,6 +8,9 @@
 #include "connection.h"
 #include "encrypt.h"
 #include "fd_manager.h"
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+#include "native_attach.h"
+#endif
 #ifdef UDP2RAW_NATIVE
 #include "native_broker.h"
 #endif
@@ -20,6 +23,19 @@ conn_manager_t conn_manager;
 
 extern char fake_http_hostname[256];
 
+namespace {
+constexpr int safer_header_size = 2 * sizeof(my_id_t) + sizeof(anti_replay_seq_t) + 2;
+constexpr int max_record_body = max_data_len - safer_header_size;
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+static_assert(safer_header_size == native_ipv6_datagram::safer_header_size);
+static_assert(max_record_body <= 2 * native_ipv6_datagram::max_part);
+
+bool managed_ipv6_faketcp() {
+    return raw_ip_version == AF_INET6 && raw_mode == mode_faketcp && native_attached();
+}
+#endif
+}
+
 anti_replay_seq_t anti_replay_t::get_new_seq_for_send() {
     return anti_replay_seq++;
 }
@@ -30,6 +46,9 @@ anti_replay_t::anti_replay_t() {
 }
 void anti_replay_t::re_init() {
     max_packet_received = 0;
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+    ipv6_datagrams.reset();
+#endif
     // memset(window,0,sizeof(window));
 }
 
@@ -430,18 +449,9 @@ int recv_handshake(packet_info_t &info,id_t &id1,id_t &id2,id_t &id3)
         return 0;
 }*/
 
-int send_safer(conn_info_t &conn_info, char type, const char *data, int len)  // safer transfer function with anti-replay,when mutually verification is done.
+static int send_safer_record(conn_info_t &conn_info, char type, const char *data, int len)
 {
-#ifdef UDP2RAW_NATIVE
-    native_wire_scope wire_scope(native_wire_classify(type, data, len));
-#endif
-    packet_info_t &send_info = conn_info.raw_info.send_info;
-    packet_info_t &recv_info = conn_info.raw_info.recv_info;
-
-    if (type != 'h' && type != 'd') {
-        mylog(log_warn, "first byte is not h or d  ,%x\n", type);
-        return -1;
-    }
+    if (len < 0 || len > max_record_body) return -1;
 
     char send_data_buf[buf_len];  // buf for send data and send hb
     char send_data_buf2[buf_len];
@@ -463,7 +473,7 @@ int send_safer(conn_info_t &conn_info, char type, const char *data, int len)  //
 
     memcpy(send_data_buf + 2 + sizeof(n_tmp_id) * 2 + sizeof(n_seq), data, len);  // data;
 
-    int new_len = len + sizeof(n_seq) + sizeof(n_tmp_id) * 2 + 2;
+    int new_len = len + safer_header_size;
 
     if (g_fix_gro == 0) {
         if (my_encrypt(send_data_buf, send_data_buf2, new_len) != 0) {
@@ -489,27 +499,50 @@ int send_safer(conn_info_t &conn_info, char type, const char *data, int len)  //
 
     return 0;
 }
-int send_data_safer(conn_info_t &conn_info, const char *data, int len, u32_t conv_num)  // a wrap for  send_safer for transfer data.
+int send_safer(conn_info_t &conn_info, char type, const char *data, int len)
 {
-    packet_info_t &send_info = conn_info.raw_info.send_info;
-    packet_info_t &recv_info = conn_info.raw_info.recv_info;
+    if (type != 'h' && type != 'd') {
+        mylog(log_warn, "first byte is not h or d  ,%x\n", type);
+        return -1;
+    }
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+    // Heartbeat payload is padding, including the first record that confirms readiness.
+    if (type == 'h' && managed_ipv6_faketcp()) len = std::min(len, native_ipv6_datagram::max_part);
+#endif
+#ifdef UDP2RAW_NATIVE
+    native_wire_scope wire_scope(native_wire_classify(type, data, len));
+#endif
+    return send_safer_record(conn_info, type, data, len);
+}
 
+int send_data_safer(conn_info_t &conn_info, const char *data, int len, u32_t conv_num)
+{
+    constexpr int conv_size = sizeof(u32_t);
+    if (len < 0 || len > max_record_body - conv_size) return -1;
     char send_data_buf[buf_len];
-    // send_data_buf[0]='d';
     u32_t n_conv_num = htonl(conv_num);
     memcpy(send_data_buf, &n_conv_num, sizeof(n_conv_num));
 
-    memcpy(send_data_buf + sizeof(n_conv_num), data, len);
-    int new_len = len + sizeof(n_conv_num);
-    send_safer(conn_info, 'd', send_data_buf, new_len);
-    return 0;
+    memcpy(send_data_buf + conv_size, data, len);
+    const int new_len = len + conv_size;
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+    constexpr int part_limit = native_ipv6_datagram::max_part;
+    if (managed_ipv6_faketcp() && new_len > part_limit) {
+#ifdef UDP2RAW_NATIVE
+        native_wire_scope wire_scope(native_wire_classify('d', send_data_buf, new_len));
+#endif
+        if (send_safer_record(conn_info, native_ipv6_datagram::first, send_data_buf, part_limit) != 0) return -1;
+        return send_safer_record(conn_info, native_ipv6_datagram::last, send_data_buf + part_limit, new_len - part_limit);
+    }
+#endif
+    return send_safer(conn_info, 'd', send_data_buf, new_len);
 }
 int reserved_parse_safer(conn_info_t &conn_info, const char *input, int input_len, char &type, char *&data, int &len)  // subfunction for recv_safer,allow overlap
 {
     static char recv_data_buf[buf_len];
 
     // char *recv_data_buf=recv_data_buf0; //fix strict alias warning
-    if (my_decrypt(input, recv_data_buf, input_len) != 0) {
+    if (my_decrypt(input, recv_data_buf, input_len) != 0 || input_len < safer_header_size) {
         // printf("decrypt fail\n");
         return -1;
     }
@@ -542,23 +575,20 @@ int reserved_parse_safer(conn_info_t &conn_info, const char *input, int input_le
 
     // printf("recv _len %d\n ",recv_len);
     data = recv_data_buf + sizeof(anti_replay_seq_t) + sizeof(my_id_t) * 2;
-    len = input_len - (sizeof(anti_replay_seq_t) + sizeof(my_id_t) * 2);
-
-    if (data[0] != 'h' && data[0] != 'd') {
-        mylog(log_debug, "first byte is not h or d  ,%x\n", data[0]);
+    type = data[0];
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+    const bool fragment = native_ipv6_datagram::is_part(type) && managed_ipv6_faketcp();
+#else
+    const bool fragment = false;
+#endif
+    if (type != 'h' && type != 'd' && !fragment) {
+        mylog(log_debug, "unsupported safer record type %x\n", type);
         return -1;
     }
 
     uint8_t roller = data[1];
-
-    type = data[0];
     data += 2;
-    len -= 2;
-
-    if (len < 0) {
-        mylog(log_debug, "len <0 ,%d\n", len);
-        return -1;
-    }
+    len = input_len - safer_header_size;
 
     if (roller != conn_info.oppsite_roller) {
         conn_info.oppsite_roller = roller;
@@ -576,6 +606,19 @@ int reserved_parse_safer(conn_info_t &conn_info, const char *input, int input_le
 
     if (after_recv_raw0(conn_info.raw_info) != 0) return -1;  // TODO might need to move this function to somewhere else after --fix-gro is introduced
 
+#if defined(UDP2RAW_NATIVE) || defined(STREAMLINK_LINUX)
+    if (fragment) {
+        auto &pending = conn_info.blob->anti_replay.ipv6_datagrams;
+        if (!pending) pending = std::make_unique<native_ipv6_datagram::Reassembly>();
+        auto datagram = pending->push(type, h_seq, {data, static_cast<std::size_t>(len)},
+                                      max_record_body, get_current_time());
+        if (!datagram) return 1;
+        memcpy(recv_data_buf, datagram->data(), datagram->size());
+        data = recv_data_buf;
+        len = static_cast<int>(datagram->size());
+        type = 'd';
+    }
+#endif
     return 0;
 }
 int recv_safer_notused(conn_info_t &conn_info, char &type, char *&data, int &len)  /// safer transfer function with anti-replay,when mutually verification is done.
@@ -646,9 +689,9 @@ int recv_safer_multi(conn_info_t &conn_info, vector<char> &type_arr, vector<stri
 
             int ret = reserved_parse_safer(conn_info, recv_data, single_len, type, data, len);
 
-            if (ret != 0) {
+            if (ret < 0) {
                 mylog(log_debug, "parse failed, offset= %d,single_len=%d(%d)\n", (int)(recv_data - ori_recv_data), single_len, single_len_no_xor);
-            } else {
+            } else if (ret == 0) {
                 type_arr.push_back(type);
                 data_arr.emplace_back(data, data + len);
                 // std::copy(data,data+len,data_arr[data_arr.size()-1]);
