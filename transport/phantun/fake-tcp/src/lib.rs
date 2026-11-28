@@ -187,7 +187,13 @@ impl Socket {
         }
         match self.state {
             State::Established => {
-                let buf = self.build_tcp_packet(tcp::TcpFlags::ACK, Some(payload));
+                let mut flags = tcp::TcpFlags::ACK;
+                if self.local_addr.is_ipv6() && !payload.is_empty() {
+                    // Each IPv6 segment carries a separate datagram record.
+                    // Flush it at the receive offload boundary.
+                    flags |= tcp::TcpFlags::PSH;
+                }
+                let buf = self.build_tcp_packet(flags, Some(payload));
                 self.seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
                 self.tun.send(&buf).await.ok().and(Some(()))
             }

@@ -1,8 +1,10 @@
 //! Process-owned Phantun carrier. The ConWU parent owns authorization and keys;
 //! this child sees only already protected datagrams and public endpoint tuples.
+mod datagram;
 mod parent;
 mod platform;
 
+use datagram::{Datagrams, IPV6_MIN_MTU, MAX_DATAGRAM_IPV4, MAX_DATAGRAM_IPV6};
 use fake_tcp::{Socket, Stack};
 use serde_json::json;
 use std::{
@@ -13,8 +15,6 @@ use std::{
 use tokio::net::UdpSocket;
 
 const ABI: u32 = 1;
-const MAX_DATAGRAM: usize = 1460;
-const MAX_DATAGRAM_IPV6: usize = 1440;
 const IDLE: Duration = Duration::from_secs(180);
 
 fn udp_endpoint() -> io::Result<UdpSocket> {
@@ -145,8 +145,9 @@ fn event(value: serde_json::Value) {
 }
 
 fn info() -> serde_json::Value {
-    json!({"component":"ConWU.Phantun", "abi":ABI, "wire":"phantun-0.8", "maxDatagram":MAX_DATAGRAM,
-        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"ipv6":true,"ipv6MaxDatagram":MAX_DATAGRAM_IPV6})
+    json!({"component":"ConWU.Phantun", "abi":ABI, "wire":"phantun-0.8", "maxDatagram":MAX_DATAGRAM_IPV4,
+        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,
+        "ipv6":true,"ipv6MaxDatagram":MAX_DATAGRAM_IPV6,"ipv6MinMtu":IPV6_MIN_MTU,"ipv6Framing":1})
 }
 
 struct PeerLifetime(SocketAddr);
@@ -156,32 +157,38 @@ impl Drop for PeerLifetime {
     }
 }
 
-fn max_datagram(endpoint: SocketAddr) -> usize {
-    if endpoint.is_ipv4() { MAX_DATAGRAM } else { MAX_DATAGRAM_IPV6 }
-}
-
-async fn forward_server(socket: Socket, target: SocketAddr, mut hello:tokio::sync::mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+async fn forward_server(
+    socket: Socket,
+    target: SocketAddr,
+    mut hello: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
     let udp = udp_endpoint()?;
     udp.connect(target).await?;
     let _lifetime = PeerLifetime(udp.local_addr()?);
     event(json!({"event":"peer-opened", "abi":ABI, "udp":udp.local_addr()?.to_string(), "peer":socket.remote_addr().to_string()}));
-    let max_datagram = max_datagram(socket.remote_addr());
+    let mut datagrams = Datagrams::new(socket.remote_addr());
     let mut from_udp = [0u8; 2048];
     let mut from_tcp = [0u8; 1500];
     let mut last_received = tokio::time::Instant::now();
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
-            Some(greeting) = hello.recv() => { if !greeting.is_empty() && socket.send(&greeting).await.is_none(){return Ok(());} },
-            _ = timer.tick() => { if last_received.elapsed()>Duration::from_secs(30){return Ok(());} },
+            Some(greeting) = hello.recv() => {
+                if datagrams.send(&socket, &greeting).await.is_none() { return Ok(()); }
+            },
+            _ = timer.tick() => {
+                if last_received.elapsed() > Duration::from_secs(30) { return Ok(()); }
+            },
             res = udp.recv(&mut from_udp) => {
                 let size = res?;
-                if size > max_datagram { continue; }
-                if socket.send(&from_udp[..size]).await.is_none() { return Ok(()); }
+                if datagrams.send(&socket, &from_udp[..size]).await.is_none() { return Ok(()); }
             },
             res = socket.recv(&mut from_tcp) => {
                 let Some(size) = res else { return Ok(()); };
-                if size > 0 { last_received=tokio::time::Instant::now();udp.send(&from_tcp[..size]).await?; }
+                if let Some(datagram) = datagrams.receive(&from_tcp[..size]) {
+                    last_received = tokio::time::Instant::now();
+                    udp.send(&datagram).await?;
+                }
             },
             _ = tokio::time::sleep(IDLE) => return Ok(()),
         }
@@ -264,7 +271,8 @@ async fn run(config: Config) -> io::Result<()> {
             json!({"event":"ready", "abi":ABI, "role":"client", "pid":std::process::id(), "source":config.source.to_string(), "udp":udp.local_addr()?.to_string()}),
         );
         let client = async {
-            let max_datagram = max_datagram(config.remote);
+            let mut datagrams = Datagrams::new(config.remote);
+            let max_datagram = datagrams.limit();
             let mut from_udp = [0u8; 2048];
             let (size, application) = loop {
                 let (size, application) = udp.recv_from(&mut from_udp).await?;
@@ -284,7 +292,7 @@ async fn run(config: Config) -> io::Result<()> {
                     "Phantun handshake not completed",
                 )
             })?;
-            if socket.send(&from_udp[..size]).await.is_none() {
+            if datagrams.send(&socket, &from_udp[..size]).await.is_none() {
                 return Err(io::Error::other("Phantun initial send failed"));
             }
             let mut from_tcp = [0u8; 1500];
@@ -292,12 +300,14 @@ async fn run(config: Config) -> io::Result<()> {
                 tokio::select! {
                     res = udp.recv_from(&mut from_udp) => {
                         let (size, source) = res?;
-                        if source != application || size == 0 || size > max_datagram { continue; }
-                        if socket.send(&from_udp[..size]).await.is_none() { return Ok(()); }
+                        if source != application { continue; }
+                        if datagrams.send(&socket, &from_udp[..size]).await.is_none() { return Ok(()); }
                     },
                     res = socket.recv(&mut from_tcp) => {
                         let Some(size) = res else { return Ok(()); };
-                        if size > 0 { udp.send_to(&from_tcp[..size], application).await?; }
+                        if let Some(datagram) = datagrams.receive(&from_tcp[..size]) {
+                            udp.send_to(&datagram, application).await?;
+                        }
                     },
                     _ = tokio::time::sleep(IDLE) => return Ok(()),
                 }
