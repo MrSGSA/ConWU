@@ -145,6 +145,7 @@ fn legacy_crypto_and_wire_compatibility() {
         name: "Rust 互通测试".into(),
         boot_id: None,
         traversal: None,
+        direct_paths: None,
         pkarr_source: None,
         existing_endpoints: Some(vec!["203.0.113.10:44680".into()]),
         existing_entry_only: true,
