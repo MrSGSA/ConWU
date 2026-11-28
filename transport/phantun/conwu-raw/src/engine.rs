@@ -130,23 +130,31 @@ mod tests {
     #[tokio::test]
     async fn assisted_listener_and_active_handshake_share_the_observed_source_port() {
         let reflector = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let helper = tcp_socket(true).unwrap();
-        helper.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let helper = tcp_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
         let local = helper.local_addr().unwrap();
         let helper = helper.connect(reflector.local_addr().unwrap()).await.unwrap();
         let _reflection = reflector.accept().await.unwrap();
-        let listener = tcp_socket(true).unwrap();
-        listener.bind(local).unwrap();
+        let listener = tcp_socket(local, true).unwrap();
         let _listener = listener.listen(8).unwrap();
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let active = tcp_socket(true).unwrap();
-        active.bind(local).unwrap();
+        let active = tcp_socket(local, true).unwrap();
         let active = tokio::time::timeout(Duration::from_secs(1), active.connect(peer.local_addr().unwrap())).await.unwrap().unwrap();
         let _accepted = peer.accept().await.unwrap();
         assert_eq!(active.local_addr().unwrap(), helper.local_addr().unwrap());
-        let unrelated = tcp_socket(false).unwrap();
-        let result = unrelated.bind(local).and_then(|_| unrelated.listen(8));
+        let result = tcp_socket(local, false).and_then(|unrelated| unrelated.listen(8));
         assert_eq!(result.err().expect("ordinary listener stole the assisted port").kind(), io::ErrorKind::AddrInUse);
+    }
+    #[tokio::test]
+    async fn ipv6_tcpraw_socket_uses_hop_limit_after_handshake() {
+        let listener = tcp_socket("[::1]:0".parse().unwrap(), false).unwrap().listen(8).unwrap();
+        let client = tcp_socket("[::1]:0".parse().unwrap(), false).unwrap();
+        assert!(socket2::SockRef::from(&client).only_v6().unwrap());
+        let stream = client.connect(listener.local_addr().unwrap()).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        for stream in [&stream, &accepted] {
+            prepare_system(stream).unwrap();
+            assert_eq!(socket2::SockRef::from(stream).unicast_hops_v6().unwrap(), 1);
+        }
     }
     #[tokio::test]
     async fn duplicate_kernel_completion_keeps_the_existing_writer_alive() {
@@ -708,8 +716,14 @@ impl Drop for Engine {
         }
     }
 }
-fn tcp_socket(assisted: bool) -> io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
+fn tcp_socket(local: SocketAddr, assisted: bool) -> io::Result<TcpSocket> {
+    let socket = if local.is_ipv6() {
+        let socket = TcpSocket::new_v6()?;
+        socket2::SockRef::from(&socket).set_only_v6(true)?;
+        socket
+    } else {
+        TcpSocket::new_v4()?
+    };
     socket.set_reuseaddr(cfg!(target_os = "linux") || assisted)?;
     // The retained reflector, listener and active handshake belong to one
     // source-port lease. Linux needs REUSEPORT on all three; REUSEADDR alone
@@ -717,6 +731,7 @@ fn tcp_socket(assisted: bool) -> io::Result<TcpSocket> {
     // listeners must not join that group or admit independent port owners.
     #[cfg(target_os = "linux")]
     if assisted { socket.set_reuseport(true)?; }
+    socket.bind(local)?;
     Ok(socket)
 }
 
@@ -742,9 +757,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         send_warning_at: None,
     };
     if config.server && config.carrier == Carrier::TcpRaw {
-        let socket = tcp_socket(config.protected_tcp_peer.is_some())?;
-        socket.bind(config.source)?;
-        let listener = socket.listen(128)?;
+        let listener = tcp_socket(config.source, config.protected_tcp_peer.is_some())?.listen(128)?;
         engine
             .tasks
             .push(tokio::spawn(accept(listener, tx.clone())));
@@ -752,7 +765,7 @@ pub async fn run(config: Config) -> io::Result<()> {
     if !config.server {
         let udp = Arc::new(udp_endpoint()?);
         let pump = udp.clone();
-        let limit = max_datagram(config.source);
+        let limit = max_datagram(config.source, config.carrier);
         engine.udp = Some(udp.clone());
         engine.tasks.push(tokio::spawn(async move {
             let mut bytes = [0u8; 2048];
@@ -830,8 +843,8 @@ async fn accept(listener: TcpListener, tx: mpsc::Sender<Message>) {
     loop {
         match listener.accept().await {
             Ok((stream, remote)) => {
-                // Kernel packets only get TTL=1 after its complete three-way handshake.
-                // The parent's owned output rule prevents them from reaching the wire.
+                // The output filter suppresses kernel packets only after the
+                // complete three-way handshake.
                 if prepare_system(&stream).is_err() {
                     continue;
                 }
@@ -844,9 +857,14 @@ async fn accept(listener: TcpListener, tx: mpsc::Sender<Message>) {
     }
 }
 fn prepare_system(stream: &TcpStream) -> io::Result<()> {
-    socket2::SockRef::from(stream).set_linger(Some(Duration::ZERO))?;
-    socket2::SockRef::from(stream).set_recv_buffer_size(65536)?;
-    stream.set_ttl(1)?;
+    let socket = socket2::SockRef::from(stream);
+    socket.set_linger(Some(Duration::ZERO))?;
+    socket.set_recv_buffer_size(65536)?;
+    if stream.local_addr()?.is_ipv6() {
+        socket.set_unicast_hops_v6(1)?;
+    } else {
+        stream.set_ttl(1)?;
+    }
     stream.set_nodelay(true)
 }
 impl Engine {
@@ -957,7 +975,7 @@ impl Engine {
         Ok(sent)
     }
     fn output(&mut self, flow: &mut Flow, data: &[u8]) -> io::Result<()> {
-        if data.is_empty() || data.len() > max_datagram(flow.local) {
+        if data.is_empty() || data.len() > max_datagram(flow.local, self.config.carrier) {
             return Ok(());
         }
         if flow.phase != Phase::Established {
@@ -1017,7 +1035,7 @@ impl Engine {
             let tx = self.tx.clone();
             let remote = flow.remote;
             let generation = flow.generation;
-            let limit = max_datagram(flow.local);
+            let limit = max_datagram(flow.local, self.config.carrier);
             flow.pump = Some(tokio::spawn(async move {
                 let mut bytes = [0u8; 2048];
                 while let Ok(size) = pump.recv(&mut bytes).await {
@@ -1491,7 +1509,7 @@ impl Engine {
         let assisted=self.config.protected_tcp_peer.is_some();
         self.tasks.push(tokio::spawn(async move{
             let result=async {
-                let socket=tcp_socket(assisted)?;socket.bind(local)?;
+                let socket=tcp_socket(local, assisted)?;
                 // Tokio calls the nonblocking system connect on the first poll.
                 // Report that submission only when the kernel accepted the open.
                 let mut connect = std::pin::pin!(socket.connect(key));

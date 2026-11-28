@@ -119,7 +119,6 @@ fn arguments() -> io::Result<Config> {
         || config.remote.port() == 0
         || config.remote.ip().is_unspecified()
         || unsupported_ip(config.remote.ip())
-        || config.source.is_ipv6() && config.carrier != Carrier::Mimic
         || config.server && !(config.remote.is_ipv4() && config.remote.ip().is_loopback())
         || !config.server
             && (config.source.is_ipv4() != config.remote.is_ipv4()
@@ -187,7 +186,7 @@ fn main() {
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--conwu-info"] {
         println!(
             "{}",
-            json!({"component":"ConWU.RawCarriers","abi":1,"platform":std::env::consts::OS,"carriers":["mimic-v1-zero-padding","tcpraw-v1-kernel-handshake"],"mimicIpv6":true,"maxDatagram":MAX_DATAGRAM,"fixedSourcePort":true,"boundedConnections":true,"parentWatchdog":true,"inputStop":true,"routeCloseEvents":true,"routeOpenEvents":true,"samePortMimic":true,"samePortTcpraw":true,"tcpControlGuard":1,"assistedPunch":1,"windowsMimicBackend":"xdp-afxdp-generic","windowsTcprawBackend":"windivert-tcpraw","mimicBackendFallback":false,"xdpRuntimeVersion":"1.4.0"})
+            json!({"component":"ConWU.RawCarriers","abi":1,"platform":std::env::consts::OS,"carriers":["mimic-v1-zero-padding","tcpraw-v1-kernel-handshake"],"mimicIpv6":true,"tcprawIpv6":true,"maxDatagram":MAX_DATAGRAM,"fixedSourcePort":true,"boundedConnections":true,"parentWatchdog":true,"inputStop":true,"routeCloseEvents":true,"routeOpenEvents":true,"samePortMimic":true,"samePortTcpraw":true,"tcpControlGuard":1,"assistedPunch":1,"windowsMimicBackend":"xdp-afxdp-generic","windowsTcprawBackend":"windivert-tcpraw","mimicBackendFallback":false,"xdpRuntimeVersion":"1.4.0"})
         );
         return;
     }

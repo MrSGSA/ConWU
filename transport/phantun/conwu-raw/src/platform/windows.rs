@@ -55,8 +55,9 @@ impl Device {
                 config.remote.port()
             )
         };
+        let hop_field = if config.source.is_ipv6() { "ipv6.HopLimit" } else { "ip.TTL" };
         let kernel_output = if mimic { None } else { Some(WinDivert::network(
-            &format!("outbound and ip and tcp and ip.TTL == 1 and ({})", exact),
+            &format!("outbound and {family} and tcp and {hop_field} == 1 and ({exact})"),
             -1,
             WinDivertFlags::default().set_drop(),
         )

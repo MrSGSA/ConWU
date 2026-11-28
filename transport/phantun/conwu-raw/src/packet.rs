@@ -1,5 +1,6 @@
 //! Raw IP wire boundary. Mimic's zero-padding format rotates the first twelve
 //! UDP payload octets to the tail; TCPRAW puts each datagram in a PSH segment.
+use crate::Carrier;
 use fake_tcp::packet::MAX_PACKET_LEN;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "windows")]
@@ -182,8 +183,13 @@ pub fn mimic_decode(data: &[u8]) -> Vec<u8> {
     let n = data.len().min(12);
     [&data[data.len() - n..], &data[..data.len() - n]].concat()
 }
-pub fn max_datagram(local: SocketAddr) -> usize {
-    if local.is_ipv6() { MAX_PACKET_LEN - 60 } else { MAX_DATAGRAM }
+pub fn max_datagram(local: SocketAddr, carrier: Carrier) -> usize {
+    match local {
+        SocketAddr::V4(_) => MAX_DATAGRAM,
+        // Reserve TCP timestamp space as for IPv4, plus the larger IP header.
+        SocketAddr::V6(_) if carrier == Carrier::TcpRaw => MAX_DATAGRAM - 20,
+        SocketAddr::V6(_) => MAX_PACKET_LEN - 60,
+    }
 }
 
 pub fn syn_options(local: SocketAddr) -> [u8; 8] {

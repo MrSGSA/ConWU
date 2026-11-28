@@ -655,7 +655,7 @@ async fn connect_from(
     parent: &CancellationToken,
     purpose: &'static str,
 ) -> Result<Pipe> {
-    ensure!(remote.is_ipv4() || matches!(mode, "phantun" | "mimic"), "此原始承载当前只支持 IPv4");
+    ensure!(remote.is_ipv4() || matches!(mode, "phantun" | "mimic" | "tcpraw"), "此原始承载当前只支持 IPv4");
     ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
     if source.port() == 0 {
         let port = if source.is_ipv4() {
@@ -684,7 +684,7 @@ pub(crate) struct Ipv6Listener {
 }
 
 enum Ipv6Backend {
-    Worker { child: Helper, control: Control, firewall: Firewall, reservation: socket2::Socket },
+    Worker { child: Helper, control: Control, firewall: Firewall, reservation: Option<socket2::Socket> },
     FakeTcp(Arc<crate::native_map::Mapping>),
 }
 
@@ -701,14 +701,19 @@ impl Ipv6Listener {
             return Ok(Self { socket, backend: Ipv6Backend::FakeTcp(mapping) });
         }
         let source = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
-        // Reserve the port before installing the family-specific packet filter.
-        let reservation = socket2::Socket::new(
-            socket2::Domain::IPV6,
-            socket2::Type::STREAM,
-            Some(socket2::Protocol::TCP),
-        )?;
-        reservation.set_only_v6(true)?;
-        reservation.bind(&source.into())?;
+        // TCPRAW owns the port through the worker's kernel listener.
+        let reservation = if mode == "tcpraw" {
+            None
+        } else {
+            let socket = socket2::Socket::new(
+                socket2::Domain::IPV6,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?;
+            socket.set_only_v6(true)?;
+            socket.bind(&source.into())?;
+            Some(socket)
+        };
         let firewall = Firewall::open(mode, true, source, target)?;
         let (child, _, control) = spawn(
             engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收",
@@ -1400,14 +1405,22 @@ impl Firewall {
                 hook.into(),
             ];
             if mode == "tcpraw" {
+                let (family, hop) = if local.is_ipv6() { ("ip6", "hoplimit") } else { ("ip", "ttl") };
                 rule.extend([
-                    "ip".into(),
-                    "ttl".into(),
+                    family.into(),
+                    hop.into(),
                     "1".into(),
                     "tcp".into(),
                     "sport".into(),
                     local.port().to_string(),
                 ]);
+                if local.is_ipv6() && !local.ip().is_unspecified() {
+                    rule.extend(["ip6".into(), "saddr".into(), local.ip().to_string()]);
+                }
+                if local.is_ipv6() && !server {
+                    rule.extend(["ip6".into(), "daddr".into(), remote.ip().to_string(),
+                        "tcp".into(), "dport".into(), remote.port().to_string()]);
+                }
             } else {
                 let (family, address_field) = if local.is_ipv4() {
                     ("ipv4", "ip")
