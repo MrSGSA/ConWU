@@ -1034,11 +1034,10 @@ pub async fn observe_client(
     parent: &CancellationToken,
 ) -> Result<ClientObservation> {
     if mode == "faketcp" {
-        let target = UdpSocket::bind("127.0.0.1:0").await?.local_addr()?;
         let mapping = crate::native_map::Mapping::open(
             engine,
             free_tcp()?,
-            target,
+            None,
             observers,
             parent,
         )
@@ -1201,7 +1200,7 @@ pub async fn listen(
     let socket = bind_bridge().await?;
     let target = socket.local_addr()?;
     let (mapping, observation_error) = if mode == "faketcp" && autonomous {
-        let open = || crate::native_map::Mapping::open(engine, port, target, stun, &stop);
+        let open = || crate::native_map::Mapping::open(engine, port, Some(target), stun, &stop);
         let mapping = if require_observation {
             crate::assistance::retry_pair_step("准备 FakeTCP 同源接收器", |error| {
                 !crate::discovery::stun_address_in_use(error) && crate::discovery::transient_observer(error)
@@ -1419,7 +1418,7 @@ impl Firewall {
         Self::open_for_peer(mode, server, local, remote, None)
     }
 
-    fn open_for_peer(
+    pub(crate) fn open_for_peer(
         mode: &str,
         server: bool,
         local: SocketAddr,

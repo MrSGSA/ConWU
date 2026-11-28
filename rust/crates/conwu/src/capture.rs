@@ -243,8 +243,7 @@ pub struct Owner {
     stop: CancellationToken,
     sessions: Mutex<HashMap<uuid::Uuid, Weak<Session>>>,
     receiver: Mutex<Option<tokio::task::JoinHandle<Result<()>>>>,
-    unknown: mpsc::Sender<SocketAddr>,
-    unknown_receiver: Mutex<Option<mpsc::Receiver<SocketAddr>>>,
+    unknown: Mutex<Option<(Option<IpAddr>, mpsc::Sender<SocketAddr>)>>,
 }
 impl Owner {
     pub fn open(
@@ -258,7 +257,6 @@ impl Owner {
             local,
             observer,
         )?);
-        let (unknown, unknown_receiver) = mpsc::channel(16);
         let owner = Arc::new(Self {
             local,
             observer,
@@ -266,8 +264,7 @@ impl Owner {
             stop: parent.child_token(),
             sessions: Mutex::new(HashMap::new()),
             receiver: Mutex::new(None),
-            unknown,
-            unknown_receiver: Mutex::new(Some(unknown_receiver)),
+            unknown: Mutex::new(None),
         });
         let weak = Arc::downgrade(&owner);
         let stop = owner.stop.clone();
@@ -319,7 +316,11 @@ impl Owner {
                     }
                 }
                 if !known && !handled && p.flags == 2 && p.payload == 0 {
-                    let _ = owner.unknown.try_send(remote);
+                    if let Some((peer, sender)) = &*owner.unknown.lock().unwrap()
+                        && peer.is_none_or(|ip| remote.ip() == ip && p.ack == 0)
+                    {
+                        let _ = sender.try_send(remote);
+                    }
                 }
             }
             Ok(())
@@ -385,8 +386,12 @@ impl Owner {
             .insert(id, Arc::downgrade(&session));
         Ok(session)
     }
-    pub fn take_unknown(&self) -> Option<mpsc::Receiver<SocketAddr>> {
-        self.unknown_receiver.lock().unwrap().take()
+    pub(crate) fn watch_unknown(&self, peer: Option<IpAddr>) -> Result<mpsc::Receiver<SocketAddr>> {
+        let mut unknown = self.unknown.lock().unwrap();
+        ensure!(unknown.as_ref().is_none_or(|(_, sender)| sender.is_closed()), "已有 FakeTCP SYN 接收器");
+        let (sender, receiver) = mpsc::channel(16);
+        *unknown = Some((peer, sender));
+        Ok(receiver)
     }
     pub async fn close(&self) -> Result<()> {
         self.stop.cancel();

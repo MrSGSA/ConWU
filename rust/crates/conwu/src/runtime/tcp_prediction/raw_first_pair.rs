@@ -1,11 +1,13 @@
 use super::*;
 use crate::{
     assistance::RawRoundExpired,
+    native_map::ReflexiveSyns,
     raw::{CandidateReceiver, ClientObservation, Firewall},
     runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, rpc, validate_pair_ticket},
     transport::Pipe,
 };
 use conwu_core::pairing::{Request, Ticket};
+use futures_util::FutureExt;
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
@@ -67,6 +69,22 @@ impl Engine {
             .context(RawRoundExpired)?;
         let operation = StunLease::during(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
             |status| trace.stun_lease(status), async { Ok(()) }, |_| async {
+                let mut reflexive = match side {
+                    Participant::Guest(_, observed, _) => observed.native_mapping().and_then(|mapping| {
+                        match mapping.reflexive_syns(peer) {
+                            Ok(syns) => {
+                                trace.stage("reflexive_receiver_ready");
+                                Some(syns)
+                            }
+                            Err(error) => {
+                                trace.stage("reflexive_receiver_unavailable");
+                                trace.error(&error);
+                                None
+                            }
+                        }
+                    }),
+                    Participant::Host(_) => None,
+                };
                 trace.stage("warmup");
                 let estimate = entry.estimate(path, stop, Some(&trace)).await?;
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
@@ -100,7 +118,7 @@ impl Engine {
                                 peer, request, stop, 0, true, async { Ok(vec![peer]) }).await.map(Some)
                         }
                         (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
-                            vec![peer], request, stop, &trace, 0).await.map(Some),
+                            vec![peer], request, stop, &trace, 0, reflexive.as_mut()).await.map(Some),
                     };
                 };
                 for (attempt, &sender) in plan.senders.iter().enumerate() {
@@ -108,7 +126,7 @@ impl Engine {
                     trace.attempt(attempt, if burst { "burst" } else { "dial" });
                     let deadline = time::Instant::now() + Duration::from_secs(12);
                     let step = session.first_pair_attempt(self, side, state, mode, &entry,
-                        estimate.as_ref(), &plan, burst, attempt, receiver.as_mut());
+                        estimate.as_ref(), &plan, burst, attempt, receiver.as_mut(), reflexive.as_mut());
                     match time::timeout_at(deadline, step).await {
                         Ok(Ok(joined @ Some(_))) => return Ok(joined),
                         Ok(Ok(None)) => {}
@@ -141,6 +159,7 @@ impl Session<'_> {
         &self, engine: &Arc<Engine>, side: Participant<'_>, state: &Value, mode: &str,
         entry: &CachedEgress, estimate: Option<&Estimate>, plan: &SenderPlan, burst: bool, attempt: usize,
         receiver: Option<&mut CandidateReceiver>,
+        reflexive: Option<&mut ReflexiveSyns>,
     ) -> Result<Option<Joined>> {
         let peer = SocketAddr::V4(self.target);
         let trace = &self.trace;
@@ -201,19 +220,29 @@ impl Session<'_> {
             }
             Participant::Guest(_, observed, request) => {
                 let selected = if let Some(mut pipe) = native_pipe {
-                    let ticket = rpc(&mut pipe, &mut request.clone(), self.stop).await.map_err(|error| {
-                        if error.downcast_ref::<std::io::Error>().is_some_and(|e|
-                            matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe))
-                        { error.context(FirstContact::NoReply { mode: mode.into(), prediction: true }) } else { error }
-                    })?.ticket.context("主机未返回配对票据")?;
-                    validate_pair_ticket(&ticket, Some(state))?;
-                    (pipe, ticket, peer)
+                    let exchange = async move {
+                        let ticket = rpc(&mut pipe, &mut request.clone(), self.stop).await.map_err(|error| {
+                            if error.downcast_ref::<std::io::Error>().is_some_and(|e|
+                                matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe))
+                            { error.context(FirstContact::NoReply { mode: mode.into(), prediction: true }) } else { error }
+                        })?.ticket.context("主机未返回配对票据")?;
+                        validate_pair_ticket(&ticket, Some(state))?;
+                        Ok((pipe, ticket, peer))
+                    };
+                    if let Some(syns) = reflexive {
+                        let observed = engine.join_raw_candidates(observed, mode, state, peer, Vec::new(),
+                            request, self.stop, trace, attempt, Some(syns));
+                        futures_util::future::select_ok([exchange.boxed(), observed.boxed()]).await?.0
+                    } else {
+                        exchange.await?
+                    }
                 } else if let Some(prepared) = receiver {
                     let mut lease = None; // The enclosing StunLease::during owns the observation.
                     engine.join_receiver_candidates(prepared, trace, &mut lease, state, peer, request, self.stop,
                         attempt, punch_targets, async { Ok(targets) }).await?
                 } else {
-                    engine.join_raw_candidates(observed, mode, state, peer, targets, request, self.stop, trace, attempt).await?
+                    engine.join_raw_candidates(observed, mode, state, peer, targets, request, self.stop,
+                        trace, attempt, reflexive).await?
                 };
                 trace.close("ticket_handoff");
                 Ok(Some(selected))

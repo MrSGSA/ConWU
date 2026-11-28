@@ -42,13 +42,13 @@ const RAW_CANDIDATE_RPC_WAIT: Duration = Duration::from_millis(470);
 const MIMIC_CANDIDATE_WINDOW: Duration = crate::assistance::MIMIC_OFFER_WINDOW;
 const FAKETCP_OBSERVATION_RETRY: Duration = Duration::from_secs(4);
 
-fn raw_candidate_attempts<T, F>(targets: impl IntoIterator<Item = SocketAddr>, run: impl Fn(usize, SocketAddr) -> F)
+fn raw_candidate_attempts<C, T, F>(targets: impl futures_util::Stream<Item = C>, run: impl Fn(usize, C) -> F)
     -> impl futures_util::Stream<Item = T>
 where F: std::future::Future<Output = T>,
 {
     use futures_util::StreamExt;
     let schedule = Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now()));
-    futures_util::stream::iter(targets.into_iter().enumerate()).map(move |(index, target)| {
+    targets.enumerate().map(move |(index, target)| {
         let run = run(index, target);
         let schedule = schedule.clone();
         async move {
@@ -71,7 +71,7 @@ async fn raw_candidates_are_staggered_and_hold_at_most_eight_slots() -> Result<(
     let gates = permits.clone();
     let candidates = (43000..43010).map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
     let task = tokio::spawn(async move {
-        raw_candidate_attempts(candidates, |index, target| {
+        raw_candidate_attempts(futures_util::stream::iter(candidates), |index, target| {
             let started = started.clone();
             let gates = gates.clone();
             async move {
@@ -3116,8 +3116,9 @@ impl Engine {
         request: &Request,
         stop: &CancellationToken,
         trace: &tcp_prediction::diagnostics::Trace, attempt: usize,
+        reflexive: Option<&mut crate::native_map::ReflexiveSyns>,
     ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
-        use futures_util::StreamExt;
+        use futures_util::{StreamExt, stream};
 
         ensure!(
             discovery::local_route(registered)? == observed.local.ip(),
@@ -3136,24 +3137,66 @@ impl Engine {
         } else {
             RAW_CANDIDATE_RPC_WAIT
         };
-        let attempts = raw_candidate_attempts(targets, |index, target| async move {
+        // A single Windows worker can also learn from a SYN-ACK that matches its own SYN.
+        let native_learning = cfg!(windows) && mode == "faketcp" && total == 1 && reflexive.is_some();
+        let announced_failed = CancellationToken::new();
+        let may_learn = reflexive.is_some();
+        let one_candidate = total == 1 && (!may_learn || native_learning);
+        let planned = stream::iter(targets.iter().copied().map(|peer| (peer, false)));
+        let observed_port = stream::once(async {
+            let syns = reflexive?;
+            if native_learning {
+                // Close the original learner before giving the observed tuple to another worker.
+                announced_failed.cancelled().await;
+                observed.native_mapping()?.retire_candidate(targets[0]).await.inspect_err(|e| trace.error(e)).ok()?;
+            }
+            let candidate = async {
+                while let Some(peer) = syns.incoming.recv().await {
+                    if peer.ip() == registered.ip() && peer != registered && peer != observed.local
+                        && peer != observed.observer && !targets.contains(&peer)
+                    {
+                        return Some((peer, true));
+                    }
+                }
+                None
+            };
+            tokio::time::timeout(RAW_CANDIDATE_WAIT, candidate).await.ok().flatten()
+        }).filter_map(std::future::ready);
+        let attempts = raw_candidate_attempts(stream::select(planned, observed_port), |index, (target, learned)| {
+            let announced_failed = &announced_failed;
+            async move {
+                if learned {
+                    trace.socket(attempt, observed.local, target, "reflexive_observed", None);
+                }
                 trace.socket(attempt, observed.local, target, "candidate_started", None);
                 let trial = async {
                     let mut pipe = tokio::time::timeout(if legacy { wait } else { RAW_CANDIDATE_HELPER_WAIT },
-                        observed.candidate_pipe(self, mode, target, total == 1, stop)).await??;
+                        observed.candidate_pipe(self, mode, target, one_candidate && !learned, stop)).await??;
                     trace.socket(attempt, observed.local, target, "bridge_ready", None);
                     let mut request = request.clone();
-                    let reply = tokio::time::timeout(wait, rpc_with_wait(&mut pipe, &mut request, stop, interval)).await??;
+                    let (deadline, retry) = if learned || native_learning {
+                        let native = tcp_prediction::FAKETCP_MESH_WAIT;
+                        (native, native / 3)
+                    } else { (wait, interval) };
+                    let reply = tokio::time::timeout(deadline, rpc_with_wait(&mut pipe, &mut request, stop, retry)).await??;
                     let ticket = reply.ticket.context("候选未返回配对会话")?;
                     validate_pair_ticket(&ticket, Some(state))?;
-                    Ok::<_, anyhow::Error>((pipe, ticket, target))
+                    let peer = if native_learning && !learned && let Some(mapping) = observed.native_mapping() {
+                        mapping.selected_candidate_peer(target).await
+                    } else { target };
+                    Ok::<_, anyhow::Error>((pipe, ticket, peer))
                 };
                 let result = match trial.await {
                     Ok(selected) => {
-                        trace.socket(attempt, observed.local, target, "ticket_validated", None);
+                        trace.socket(attempt, observed.local, selected.2, "ticket_validated", None);
+                        if learned || selected.2 != target {
+                            trace.socket(attempt, observed.local, selected.2, "reflexive_selected", None);
+                            trace.stage("reflexive_ticket_validated");
+                        }
                         Ok(selected)
                     }
                     Err(error) => {
+                        if native_learning && !learned { announced_failed.cancel(); }
                         let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
                         let stage = if error.is::<tokio::time::error::Elapsed>() { "deadline" } else { "candidate_failed" };
                         trace.socket(attempt, observed.local, target, stage, io);
@@ -3161,7 +3204,8 @@ impl Engine {
                     }
                 };
                 (index, result)
-            });
+            }
+        });
         tokio::pin!(attempts);
         loop {
             let next = tokio::select! {
@@ -3171,7 +3215,7 @@ impl Engine {
             match next {
                 Some((index, Ok(selected))) => {
                     tracing::debug!(
-                        mode, candidate = index + 1, total, changed = selected.2 != registered,
+                        mode, candidate = index + 1, planned = total, changed = selected.2 != registered,
                         "已选择原始 TCP 主机候选"
                     );
                     return Ok(selected);
@@ -3687,7 +3731,7 @@ impl Engine {
                             tcp_prediction::watch_fallback(&self.components, observed.local, target.endpoint, &ports, trace)
                         } else { None };
                         self.join_raw_candidates(
-                            observed, &code.mode, state, target.endpoint, candidates, &request, stop, trace, 0,
+                            observed, &code.mode, state, target.endpoint, candidates, &request, stop, trace, 0, None,
                         ).await.inspect_err(|e| {
                             trace.error(e); trace.close("no_valid_ticket");
                         })

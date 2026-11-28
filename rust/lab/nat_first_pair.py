@@ -730,7 +730,14 @@ def captured_packets(path):
             yield json.loads(line)
 
 
-def probe_foreign_source(trial, mode):
+def guest_reflexive_socket(trial, mode, actual_port):
+    if mode == "faketcp":
+        local_ports = {p["dport"] for p in captured_packets(trial.evidence / "guest-lan.jsonl")
+                       if p.get("source") == WAN[0] and p["sport"] == actual_port and p["target"] == LAN[1]
+                       and p["syn"] and not p["ack"]}
+        if len(local_ports) != 1:
+            raise RuntimeError("expected one FakeTCP source lease before approval")
+        return f"{LAN[1]}:{local_ports.pop()}"
     listeners = []
     for pid in command("ip", "netns", "pids", trial.names[1]).split():
         try:
@@ -745,7 +752,11 @@ def probe_foreign_source(trial, mode):
             listeners.append(args[args.index("--source") + 1])
     if len(listeners) != 1:
         raise RuntimeError("expected one round-scoped guest receiver before approval")
-    host, port = listeners[0].rsplit(":", 1)
+    return listeners[0]
+
+
+def probe_foreign_source(trial, mode, actual_port):
+    host, port = guest_reflexive_socket(trial, mode, actual_port).rsplit(":", 1)
     if host != LAN[1]:
         raise RuntimeError("round-scoped guest receiver used an unexpected address")
     probe = """
@@ -775,7 +786,7 @@ def run_peer_reflexive(release, run, mode, *, baseline):
     # Keep TCP STUN on the stepped pool and translate only peer traffic beyond it.
     port = 39091
     trial = Trial(f"hotspot-reflexive-{mode}", (4, 2), release, run, hotspot=2)
-    before_approval = None if baseline else lambda: probe_foreign_source(trial, mode)
+    before_approval = None if baseline else lambda: probe_foreign_source(trial, mode, port)
     row = run_first_pair(trial, "hotspot-4-2", mode, shifted_host_port=port, before_approval=before_approval)
     guest_rounds = first_rounds(trial.evidence / "guest-rounds.json")
     offered = sorted({port for trace in guest_rounds for attempt in trace["attempts"].values()
@@ -783,12 +794,13 @@ def run_peer_reflexive(release, run, mode, *, baseline):
     packets = list(captured_packets(trial.evidence / "guest-lan.jsonl"))
     delivered = [p for p in packets if p.get("source") == WAN[0] and p["sport"] == port
                  and p["syn"] and not p["ack"]]
-    replied = [p for p in packets if p.get("source") == LAN[1] and p["dport"] == port
-               and p["syn"] and p["ack"]]
+    sent = [p for p in packets if p.get("source") == LAN[1] and p.get("target") == WAN[0]
+            and p["dport"] == port and p["syn"]]
+    replied = [p for p in sent if p["ack"]]
     selected = [p for trace in guest_rounds for attempt in trace["attempts"].values()
                 for p in attempt["sockets"] if "reflexive_selected" in p["times_ms"]]
     evidence = {"actualHostPort": port, "offeredPorts": offered, "guestLanSyns": len(delivered),
-                "guestLanSynAcks": len(replied), "ticketSelected": selected}
+                "guestLanSynAcks": len(replied), "guestLanOutboundSyns": len(sent), "ticketSelected": selected}
     row["peerReflexive"] = evidence
     observed = row["namespacesCleaned"] and bool(offered and port not in offered and delivered)
     if baseline:
@@ -805,7 +817,7 @@ def run_peer_reflexive(release, run, mode, *, baseline):
         evidence.update(foreignSyns=foreign_syns, foreignSynAcks=foreign_replies)
         foreign_rejected = (foreign.get("outcome") == "closed" and foreign_replies > 0 if mode == "tcpraw"
                             else foreign.get("outcome") == "refused" and not foreign_replies)
-        row["passed"] = (observed and bool(replied) and row["milestoneCasePassed"]
+        row["passed"] = (observed and bool(sent if mode == "faketcp" else replied) and row["milestoneCasePassed"]
                          and any(p["remote"] == f"{WAN[0]}:{port}" for p in selected)
                          and row["first"]["paths"][1]["outerTarget"] == f"{WAN[0]}:{port}"
                          and foreign_rejected and foreign_syns > 0)
@@ -955,8 +967,7 @@ def run_tcp_behavior_case(run, release, identifier, outer_nat, hotspot=None):
 
 def main():
     reflexive_cases = {f"{mode}-reflexive{suffix}": (mode, bool(suffix))
-                       for mode in REFLEXIVE_WORKERS for suffix in ("", "-baseline")}
-    reflexive_cases["faketcp-reflexive-baseline"] = ("faketcp", True)
+                       for mode in RAW_MODES for suffix in ("", "-baseline")}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")

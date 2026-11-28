@@ -78,15 +78,18 @@ Linux 隔离入口为 `bash rust/lab/nat-first-pair.sh`，在具有 netns 和 nf
 2. **全六承载统一落实对端反射端口（Peer-Reflexive）即时学习**
    * 监听口一旦收到带合法协议特征或认证头的入站 SYN / 握手包，立刻锁定该包的真实源端口并反向回包，不死等预先下发的 `ordered_ports`。
    * 同步验收 WinDivert 和 Linux 抓包过滤器。使用同轮预期 IP、未预列源端口的合法握手，分别核对网卡可见、过滤器交付、用户态处理和最终成员认证，另测无关来源和迟到报文。
-   * 已核对客户端入口。Windows Mimic 在启用来源学习的轮次按对端 IP 接收，普通模式按精确五元组接收。Phantun 的 WinDivert 客户端和由 Phantun、Mimic、TCPRAW 共用的 Linux AF_PACKET 客户端过滤器都校验对端源端口。Linux FakeTCP 的附接层尚未实现运行中的对端端口更新。[WinDivert](../transport/phantun/conwu-raw/src/platform/windows.rs) · [Linux AF_PACKET](../transport/phantun/conwu-phantun/src/platform/linux.rs) · [Linux FakeTCP](../transport/udp2raw/linux_attach.cpp)
+   * 已核对客户端入口。Windows Mimic 在启用来源学习的轮次按对端 IP 接收，普通模式按精确五元组接收。Phantun 的 WinDivert 客户端和由 Phantun、Mimic、TCPRAW 共用的 Linux AF_PACKET 客户端过滤器都校验对端源端口。[WinDivert](../transport/phantun/conwu-raw/src/platform/windows.rs) · [Linux AF_PACKET](../transport/phantun/conwu-phantun/src/platform/linux.rs)
    * Mimic 和 Phantun 动态首配使用本轮临时接收器。AF_PACKET 与 WinDivert 按预期对端 IPv4、本机地址与本地端口交付握手。Linux 临时防火墙规则约束同一范围。候选计划就绪后，应用可以向同 IP 的偏口握手桥发出本次请求，并核对回包所在的桥、请求 ID 和主机承诺后选中端点。成员权限仍由后续的审批与认证决定。较早的承载组件可走原候选路径。
    * TCPRAW 动态首配复用同一票据校验。捕获层按预期对端 IPv4 观察实际握手，内核被动接收的连接在交给承载前再次比对来源 IP。陌生来源可以完成内核握手，随后立即关闭。临时接收器仅丢弃本地端口发往预期对端的低 TTL 内核数据阶段报文。
+   * FakeTCP 加入端在当前轮次监听来自预期 IPv4 的纯 SYN。收到候选计划后，每次尝试最多将一个未列端口加入同源建连队列，与已列候选共享并发上限。应用为该端点启动精确附接，取得本轮票据后才选中它。Windows 仅有一个已列端点时先由原生工作器学习，可校验与本地 SYN 匹配的 SYN-ACK。原工作器失败并退出后，可以接续已观测端点。新学习路径复用已有的 4 秒 FakeTCP 握手预算。[源端口观测](../rust/crates/conwu/src/native_map.rs) · [Windows 捕获](../rust/crates/conwu/src/capture.rs)
 
    使用 `bash rust/lab/nat-first-pair.sh --expect mimic-reflexive --archive <Linux候选包> --sha256 <候选包摘要>` 复跑。Phantun 与 TCPRAW 分别使用 `--expect phantun-reflexive` 和 `--expect tcpraw-reflexive`，修复前的候选使用对应的 `-baseline` 后缀。夹具让建网端的热点 NAT2 串联步长 3 NAT4，仅把发往加入端的 TCP 映射改到候选范围外，加入端 NAT2 允许同 IP 回包。验收核对偏口 SYN 到达、SYN-ACK 回到实际端口、票据选中、陌生来源的探测结果和通过该端点的认证数据。
 
-   FakeTCP 的固定失败样本使用 `--expect faketcp-reflexive-baseline`。验收条件为候选范围外的 SYN 已到达来宾且配对停在票据阶段。抓包另记实际端口的 SYN-ACK，便于追踪原生附接层与 RST 的影响。
+   FakeTCP 使用 `--expect faketcp-reflexive`。来宾向实际端口发送的 SYN 或 SYN-ACK 均可作为建连证据，还须验证本轮票据和双向认证数据。`--expect faketcp-reflexive-baseline` 固定修复前的失败，验证候选范围外的 SYN 已到达来宾且配对停在票据阶段。
 
    Windows 在 WSL 虚拟链路上验证 Mimic、Phantun 和 TCPRAW 的 WinDivert 交付。三个承载都应答实际源端口并完成双向回显。陌生来源的 SYN 均到达 Windows，Mimic 和 Phantun 不回复 SYN-ACK，TCPRAW 在内核握手后关闭连接。Windows 回环用例分别验证三个承载从未列端口选择本轮有效票据。双层热点下的完整审批和认证验收使用 Linux 隔离夹具。
+
+   FakeTCP 的 Windows／WSL 对照覆盖多候选、单候选收到 RST 后接续、单候选原生学习和陌生来源。三个正例均通过实际端口取得当前票据并回显，陌生来源的 SYN 到达 Windows 且未得到握手回应。IPv4 FakeTCP 在这条链路上的默认心跳为 1302 字节，测试使用 1500 字节外层 MTU。WSL 网卡在测试后恢复原有的 1280 字节 MTU。
 
 3. **画像器边界补齐与多池 / ECMP 护栏**
    * **负步长与微秒乱序翻转**：兼容递减分配及亚毫秒并发三连发在多核 CGNAT 里的微秒级乱序（`p2 < p1`），区间夹逼统一按 $[\min(p_1, p_2), \max(p_1, p_2)]$ 处理。

@@ -9,15 +9,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use tokio::sync::mpsc;
-use tokio::{net::UdpSocket, process::Command};
+use tokio::{net::UdpSocket, process::Command, sync::mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -44,6 +42,14 @@ pub struct Mapping {
 enum PortLease {
     Observed(TcpObservation),
     Reserved(socket2::Socket),
+}
+
+pub(crate) struct ReflexiveSyns {
+    pub(crate) incoming: mpsc::Receiver<SocketAddr>,
+    #[cfg(target_os = "linux")]
+    _stop: tokio_util::sync::DropGuard,
+    #[cfg(target_os = "linux")]
+    _firewall: crate::raw::Firewall,
 }
 
 fn component(components: &std::path::Path) -> PathBuf {
@@ -93,12 +99,12 @@ impl Mapping {
     pub async fn open(
         engine: &Engine,
         port: u16,
-        target: SocketAddr,
+        target: Option<SocketAddr>,
         stun: &[String],
         parent: &CancellationToken,
     ) -> Result<Arc<Self>> {
         let observed = discovery::observe_tcp(port, stun, engine, "faketcp").await?;
-        Self::from_lease(engine, PortLease::Observed(observed), Some(target), Arc::default(), None, parent)
+        Self::from_lease(engine, PortLease::Observed(observed), target, Arc::default(), None, parent)
     }
 
     pub(crate) async fn fresh_sender(&self, engine: &Engine) -> Result<Arc<Self>> {
@@ -173,9 +179,9 @@ impl Mapping {
             capture,
         });
         #[cfg(windows)]
-        let unknown = accept_unknown.then(|| mapping.capture.take_unknown()).flatten();
+        let unknown = accept_unknown.then(|| mapping.capture.watch_unknown(None)).transpose()?;
         #[cfg(target_os = "linux")]
-        let unknown = accept_unknown.then(|| linux_incoming(local, mapping.cancel.clone(), &mapping.workers_tracker)).transpose()?;
+        let unknown = accept_unknown.then(|| linux_incoming(local, None, mapping.cancel.clone(), &mapping.workers_tracker)).transpose()?;
         if let Some(mut unknown) = unknown {
             let weak = Arc::downgrade(&mapping);
             let stop = mapping.cancel.clone();
@@ -199,6 +205,25 @@ impl Mapping {
             });
         }
         Ok(mapping)
+    }
+
+    pub(crate) fn reflexive_syns(&self, peer: SocketAddr) -> Result<ReflexiveSyns> {
+        let IpAddr::V4(ip) = peer.ip() else { anyhow::bail!("FakeTCP 偏口观察需要 IPv4"); };
+        ensure!(self.target.is_none() && self.local.is_ipv4() && !self.cancel.is_cancelled(),
+            "FakeTCP 偏口观察需要有效的加入端接入");
+        #[cfg(windows)]
+        {
+            Ok(ReflexiveSyns { incoming: self.capture.watch_unknown(Some(IpAddr::V4(ip)))? })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let observer = self.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
+            let firewall = crate::raw::Firewall::open_for_peer("faketcp", false, self.local, peer, Some(ip))?;
+            firewall.protect(self.local, observer)?;
+            let stop = self.cancel.child_token();
+            let incoming = linux_incoming(self.local, Some(IpAddr::V4(ip)), stop.clone(), &self.workers_tracker)?;
+            Ok(ReflexiveSyns { incoming, _stop: stop.drop_guard(), _firewall: firewall })
+        }
     }
     pub fn mapped(&self) -> SocketAddr {
         self.mapped.lock().unwrap().endpoint
@@ -553,6 +578,22 @@ impl Mapping {
         socket.connect(bridge).await?;
         Ok(socket)
     }
+    pub(crate) async fn selected_candidate_peer(&self, announced: SocketAddr) -> SocketAddr {
+        #[cfg(windows)]
+        if let Some(worker) = self.workers.lock().await.get(&announced) {
+            worker.session.freeze();
+            return worker.session.peer();
+        }
+        announced
+    }
+    pub(crate) async fn retire_candidate(&self, peer: SocketAddr) -> Result<()> {
+        let worker = self.workers.lock().await.remove(&peer);
+        if let Some(worker) = worker {
+            worker.stop.cancel();
+            worker.attachment.close().await?;
+        }
+        Ok(())
+    }
     pub async fn freeze(&self, peer: SocketAddr) {
         #[cfg(windows)]
         for worker in self.workers.lock().await.values() {
@@ -604,6 +645,7 @@ impl Drop for Mapping {
 #[cfg(target_os = "linux")]
 fn linux_incoming(
     local: SocketAddr,
+    peer_ip: Option<IpAddr>,
     stop: CancellationToken,
     tracker: &TaskTracker,
 ) -> Result<mpsc::Receiver<SocketAddr>> {
@@ -671,6 +713,7 @@ fn linux_incoming(
                 || p.len() < at + header
                 || p[at + 13] != 2
                 || total != at + header
+                || peer_ip.is_some_and(|ip| origin != ip || p[at + 8..at + 12] != [0; 4])
             {
                 continue;
             }

@@ -49,7 +49,7 @@ const RAW_TAIL_DELAY: Duration = Duration::from_millis(4);
 const RAW_MEMBER_OFFER_WAIT: Duration = Duration::from_secs(6);
 const RAW_MEMBER_WINDOW: Duration = Duration::from_secs(8);
 const FAKETCP_MEMBER_WINDOW: Duration = Duration::from_secs(12);
-const FAKETCP_MESH_WAIT: Duration = Duration::from_secs(4);
+pub(super) const FAKETCP_MESH_WAIT: Duration = Duration::from_secs(4);
 const MIMIC_NO_PROGRESS: Duration = Duration::from_secs(7);
 
 struct RawMemberTiming {
@@ -929,7 +929,7 @@ impl Session<'_> {
         let last_mimic_candidate = Mutex::new(None);
         let last_mimic_start = &last_mimic_candidate;
         let candidates = ports.into_iter().map(|port| SocketAddrV4::new(*self.target.ip(), port).into());
-        let sweep = super::raw_candidate_attempts(candidates, |_, target| async move {
+        let sweep = super::raw_candidate_attempts(futures_util::stream::iter(candidates), |_, target| async move {
             if member_link_verified(running, Some(target)) { return true; }
             self.trace.socket(attempt, self.path.local.into(), target, "candidate_started", None);
             if mode == "mimic" && isolated.is_some() && final_attempt {
