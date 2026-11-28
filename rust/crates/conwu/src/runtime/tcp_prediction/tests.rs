@@ -8,6 +8,47 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn dual_forecast_confirms_the_stride_before_predicting_ports() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let public = Ipv4Addr::new(203, 0, 113, 5);
+    for (observed, expected_drift, expected_ports) in [
+        ([22000u16, 22006, 22012, 22015], Some([3, 6]), vec![]),
+        ([22000, 21994, 21988, 21985], Some([-3, -6]), vec![]),
+        ([22000, 22003, 22006, 22009], None, vec![22012, 22015, 22018]),
+    ] {
+        let observer = TcpListener::bind((LOCAL, 0)).await?;
+        let path = ObservedPath::new((LOCAL, 0).into(), (public, 22000).into(), observer.local_addr()?)
+            .context("IPv4 forecast fixture requires IPv4 endpoints")?;
+        let stop = CancellationToken::new();
+        let reflect = async move {
+            for port in observed {
+                let (mut stream, _) = observer.accept().await?;
+                let mut request = [0; 20];
+                stream.read_exact(&mut request).await?;
+                let mut reply = request.to_vec();
+                reply[..4].copy_from_slice(&[1, 1, 0, 12]);
+                reply.extend_from_slice(&[0, 1, 0, 8, 0, 1]);
+                reply.extend_from_slice(&port.to_be_bytes());
+                reply.extend_from_slice(&public.octets());
+                stream.write_all(&reply).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let verify = async {
+            let forecast = forecast_ports(path, &stop).await.context("missing forecast")?;
+            assert_eq!(forecast.drift, expected_drift);
+            assert_eq!(forecast.ports, expected_ports);
+            let retained_leases = if expected_drift.is_some() { 0 } else { observed.len() };
+            assert_eq!(forecast.leases.len(), retained_leases);
+            Ok::<_, anyhow::Error>(())
+        };
+        time::timeout(TEST_WAIT, async { tokio::try_join!(reflect, verify) }).await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_pair_burst_guest_keeps_the_bridge_that_returned_the_bound_ticket() -> Result<()> {
     use conwu_core::pairing::{Reply, Request, Ticket, decode, encode};
     let app = crate::tests::app().await?;

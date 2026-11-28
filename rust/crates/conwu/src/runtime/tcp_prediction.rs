@@ -621,34 +621,50 @@ struct PortForecast {
 async fn forecast_ports(path: ObservedPath, stop: &CancellationToken) -> Option<PortForecast> {
     let route = Egress::read(path).await.ok()?;
     let source = SocketAddrV4::new(*path.local.ip(), 0);
-    let mut leases = Vec::new();
-    for index in 0..3 {
-        let sample = async {
-            if index == 2 { time::sleep(DUAL_DRIFT_INTERVAL).await; }
-            discovery::observe_tcp_from(source.into(), path.observer.into()).await
-        };
+    let observe = || async {
         let lease = tokio::select! {
             _ = stop.cancelled() => return None,
-            sample = sample => sample.ok()?,
+            sample = discovery::observe_tcp_from(source.into(), path.observer.into()) => sample.ok()?,
         };
-        if lease.mapped.ip() != IpAddr::V4(*path.mapped.ip()) || lease.local.port() == lease.mapped.port() {
+        (lease.mapped.ip() == IpAddr::V4(*path.mapped.ip()) && lease.local.port() != lease.mapped.port())
+            .then_some(lease)
+    };
+    let mut leases = vec![observe().await?, observe().await?];
+    tokio::select! {
+        _ = stop.cancelled() => return None,
+        _ = time::sleep(DUAL_DRIFT_INTERVAL) => {},
+    }
+    leases.push(observe().await?);
+
+    let mapped_port = |lease: &TcpObservation| i32::from(lease.mapped.port());
+    let step = mapped_port(&leases[1]) - mapped_port(&leases[0]);
+    let delayed = mapped_port(&leases[2]) - mapped_port(&leases[1]);
+    let drift = if DualForecast::has_drift([step, delayed]) {
+        Some([step, delayed])
+    } else {
+        if !(1..=16).contains(&step.abs()) || delayed != step {
             return None;
         }
-        leases.push(lease);
-    }
+        // Background allocations can enlarge both gaps by the same amount.
+        let confirmation = observe().await?;
+        let trailing = mapped_port(&confirmation) - mapped_port(&leases[2]);
+        let drift = [[step, trailing], [trailing, step]]
+            .into_iter()
+            .find(|&gaps| DualForecast::has_drift(gaps));
+        if trailing != step && drift.is_none() {
+            return None;
+        }
+        leases.push(confirmation);
+        drift
+    };
     if Egress::read(path).await.ok()? != route {
         return None;
     }
-    let port = |index: usize| i32::from(leases[index].mapped.port());
-    let step = port(1) - port(0);
-    let delayed = port(2) - port(1);
-    if DualForecast::has_drift([step, delayed]) {
-        return Some(PortForecast { drift: Some([step, delayed]), ..Default::default() });
+    if drift.is_some() {
+        return Some(PortForecast { drift, ..Default::default() });
     }
-    if !(1..=16).contains(&step.abs()) || delayed != step {
-        return None;
-    }
-    let ports: Vec<_> = (1..=3).map(|offset| u16::try_from(port(2) + step * offset).ok().filter(|&port| port >= 1024))
+    let latest = mapped_port(leases.last()?);
+    let ports: Vec<_> = (1..=3).map(|offset| u16::try_from(latest + step * offset).ok().filter(|&port| port >= 1024))
         .collect::<Option<_>>()?;
     Some(PortForecast { ports, leases, drift: None })
 }
