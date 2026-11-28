@@ -22,20 +22,21 @@ pub struct Device {
 impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
         let mimic = config.carrier == Carrier::Mimic;
-        let peer_scope = config.peer_ip.map(|ip| format!(" and ip.SrcAddr == {ip}")).unwrap_or_default();
+        let family = if config.source.is_ipv6() { "ipv6" } else { "ip" };
+        let peer_scope = config.peer_ip.map(|ip| format!(" and {family}.SrcAddr == {ip}")).unwrap_or_default();
         let filter = if config.server {
             format!(
-                "inbound and ip and tcp and tcp.DstPort == {}{}{peer_scope}",
+                "inbound and {family} and tcp and tcp.DstPort == {}{}{peer_scope}",
                 config.source.port(),
                 if config.source.ip().is_unspecified() {
                     String::new()
                 } else {
-                    format!(" and ip.DstAddr == {}", config.source.ip())
+                    format!(" and {family}.DstAddr == {}", config.source.ip())
                 }
             )
         } else {
             format!(
-                "inbound and ip and tcp and ip.SrcAddr == {} and ip.DstAddr == {}{} and tcp.DstPort == {}",
+                "inbound and {family} and tcp and {family}.SrcAddr == {} and {family}.DstAddr == {}{} and tcp.DstPort == {}",
                 config.remote.ip(),
                 config.source.ip(),
                 if config.peer_reflexive { String::new() } else { format!(" and tcp.SrcPort == {}",config.remote.port()) },
@@ -47,7 +48,7 @@ impl Device {
             format!("tcp.SrcPort == {}", config.source.port())
         } else {
             format!(
-                "ip.SrcAddr == {} and ip.DstAddr == {} and tcp.SrcPort == {} and tcp.DstPort == {}",
+                "{family}.SrcAddr == {} and {family}.DstAddr == {} and tcp.SrcPort == {} and tcp.DstPort == {}",
                 config.source.ip(),
                 config.remote.ip(),
                 config.source.port(),
@@ -65,12 +66,12 @@ impl Device {
             // kernel RST for this owned local port, preserving protected STUN
             // packets in the worker instead of dropping their control flow.
             let reset_scope = if config.server { format!("tcp.SrcPort == {}{}{}", config.source.port(),
-                if config.source.ip().is_unspecified() { String::new() } else { format!(" and ip.SrcAddr == {}", config.source.ip()) },
-                config.peer_ip.map(|ip| format!(" and ip.DstAddr == {ip}")).unwrap_or_default())
-            } else if config.peer_reflexive { format!("ip.SrcAddr == {} and ip.DstAddr == {} and tcp.SrcPort == {}",
+                if config.source.ip().is_unspecified() { String::new() } else { format!(" and {family}.SrcAddr == {}", config.source.ip()) },
+                config.peer_ip.map(|ip| format!(" and {family}.DstAddr == {ip}")).unwrap_or_default())
+            } else if config.peer_reflexive { format!("{family}.SrcAddr == {} and {family}.DstAddr == {} and tcp.SrcPort == {}",
                 config.source.ip(), config.remote.ip(), config.source.port())
             } else { exact };
-            format!("({filter}) or (outbound and ip and tcp and tcp.Rst and {reset_scope})")
+            format!("({filter}) or (outbound and {family} and tcp and tcp.Rst and {reset_scope})")
         } else { filter };
         let handle = Arc::new(
             WinDivert::network(&filter, 0, flags)
@@ -150,6 +151,9 @@ impl Device {
         }
         let mut packet = unsafe { WinDivertPacket::<NetworkLayer>::new(bytes.to_vec()) };
         packet.address.set_outbound(true);
+        if bytes.first().is_some_and(|byte| byte >> 4 == 6) {
+            packet.address.as_mut().set_ipv6(true);
+        }
         let injected = self.handle.send(&packet).map_err(io::Error::other)? as usize;
         if injected != bytes.len() {
             return Err(io::Error::new(

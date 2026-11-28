@@ -1,6 +1,9 @@
-//! IPv4 wire boundary. Mimic's zero-padding format rotates the first twelve
+//! Raw IP wire boundary. Mimic's zero-padding format rotates the first twelve
 //! UDP payload octets to the tail; TCPRAW puts each datagram in a PSH segment.
-use std::net::{Ipv4Addr, SocketAddrV4};
+use fake_tcp::packet::MAX_PACKET_LEN;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(target_os = "windows")]
+use std::net::SocketAddrV4;
 
 pub const FIN: u8 = 1;
 pub const SYN: u8 = 2;
@@ -13,8 +16,8 @@ pub const MIMIC_SCALE: u8 = 12;
 
 #[derive(Debug)]
 pub struct Segment<'a> {
-    pub local: SocketAddrV4,
-    pub remote: SocketAddrV4,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
     pub seq: u32,
     pub ack: u32,
     pub flags: u8,
@@ -29,6 +32,7 @@ fn word(data: &[u8], offset: usize) -> u16 {
 fn dword(data: &[u8], offset: usize) -> u32 {
     u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap())
 }
+#[cfg(target_os = "windows")]
 pub fn tcp_remote(bytes: &[u8]) -> Option<SocketAddrV4> {
     if bytes.len() < 40 || bytes[0] >> 4 != 4 || bytes[9] != 6 { return None; }
     let start = (bytes[0] & 15) as usize * 4;
@@ -42,12 +46,22 @@ pub fn tcp_destination(bytes: &[u8]) -> Option<SocketAddrV4> {
     Some(SocketAddrV4::new(Ipv4Addr::new(bytes[16],bytes[17],bytes[18],bytes[19]),word(bytes,start+2)))
 }
 pub fn parse(bytes: &[u8]) -> Option<Segment<'_>> {
-    if bytes.len() < 40 || bytes[0] >> 4 != 4 || bytes[9] != 6 || word(bytes, 6) & 0x3fff != 0 {
-        return None;
-    }
-    let start = (bytes[0] & 15) as usize * 4;
-    let end = word(bytes, 2) as usize;
-    if start < 20 || end > bytes.len() || end > 1500 || end < start + 20 {
+    let (source, destination, start, end) = match bytes.first()? >> 4 {
+        4 if bytes.len() >= 40 && bytes[9] == 6 && word(bytes, 6) & 0x3fff == 0 => (
+            Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]).into(),
+            Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]).into(),
+            (bytes[0] & 15) as usize * 4,
+            word(bytes, 2) as usize,
+        ),
+        6 if bytes.len() >= 60 && bytes[6] == 6 => (
+            Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[8..24]).ok()?).into(),
+            Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[24..40]).ok()?).into(),
+            40,
+            40 + word(bytes, 4) as usize,
+        ),
+        _ => return None,
+    };
+    if start < 20 || end > bytes.len() || end > MAX_PACKET_LEN || end < start + 20 {
         return None;
     }
     let tcp = &bytes[start..end];
@@ -82,14 +96,8 @@ pub fn parse(bytes: &[u8]) -> Option<Segment<'_>> {
         offset += len;
     }
     Some(Segment {
-        local: SocketAddrV4::new(
-            Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]),
-            word(tcp, 2),
-        ),
-        remote: SocketAddrV4::new(
-            Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]),
-            word(tcp, 0),
-        ),
+        local: SocketAddr::new(destination, word(tcp, 2)),
+        remote: SocketAddr::new(source, word(tcp, 0)),
         seq: dword(tcp, 4),
         ack: dword(tcp, 8),
         flags: tcp[13],
@@ -114,8 +122,8 @@ fn checksum(mut value: u32) -> u16 {
     !(value as u16)
 }
 pub fn build(
-    local: SocketAddrV4,
-    remote: SocketAddrV4,
+    local: SocketAddr,
+    remote: SocketAddr,
     seq: u32,
     ack: u32,
     flags: u8,
@@ -123,19 +131,36 @@ pub fn build(
     options: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
-    assert!(options.len() <= 40 && options.len() % 4 == 0 && payload.len() + options.len() <= 1460);
-    let mut packet = vec![0u8; 40 + options.len() + payload.len()];
-    let total = packet.len() as u16;
-    packet[0] = 0x45;
-    packet[2..4].copy_from_slice(&total.to_be_bytes());
-    packet[6] = 0x40;
-    packet[8] = 64;
-    packet[9] = 6;
-    packet[12..16].copy_from_slice(&local.ip().octets());
-    packet[16..20].copy_from_slice(&remote.ip().octets());
-    let ip_sum = checksum(sum(&packet[..20]));
-    packet[10..12].copy_from_slice(&ip_sum.to_be_bytes());
-    let tcp = &mut packet[20..];
+    let ip_len = if local.is_ipv6() { 40 } else { 20 };
+    let tcp_len = 20 + options.len() + payload.len();
+    let total = ip_len + tcp_len;
+    assert!(options.len() <= 40 && options.len() % 4 == 0 && total <= MAX_PACKET_LEN);
+    let mut packet = vec![0u8; total];
+    let (ip, tcp) = packet.split_at_mut(ip_len);
+    let address_sum = match (local, remote) {
+        (SocketAddr::V4(local), SocketAddr::V4(remote)) => {
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            ip[6] = 0x40;
+            ip[8] = 64;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&local.ip().octets());
+            ip[16..20].copy_from_slice(&remote.ip().octets());
+            let ip_sum = checksum(sum(ip));
+            ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+            sum(&ip[12..20])
+        }
+        (SocketAddr::V6(local), SocketAddr::V6(remote)) => {
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+            ip[6] = 6;
+            ip[7] = 64;
+            ip[8..24].copy_from_slice(&local.ip().octets());
+            ip[24..40].copy_from_slice(&remote.ip().octets());
+            sum(&ip[8..40])
+        }
+        _ => unreachable!("raw carrier endpoints must use the same address family"),
+    };
     tcp[0..2].copy_from_slice(&local.port().to_be_bytes());
     tcp[2..4].copy_from_slice(&remote.port().to_be_bytes());
     tcp[4..8].copy_from_slice(&seq.to_be_bytes());
@@ -145,9 +170,7 @@ pub fn build(
     tcp[14..16].copy_from_slice(&window.to_be_bytes());
     tcp[20..20 + options.len()].copy_from_slice(options);
     tcp[20 + options.len()..].copy_from_slice(payload);
-    let check = checksum(
-        sum(&local.ip().octets()) + sum(&remote.ip().octets()) + 6 + tcp.len() as u32 + sum(tcp),
-    );
+    let check = checksum(address_sum + 6 + tcp_len as u32 + sum(tcp));
     tcp[16..18].copy_from_slice(&check.to_be_bytes());
     packet
 }
@@ -159,8 +182,14 @@ pub fn mimic_decode(data: &[u8]) -> Vec<u8> {
     let n = data.len().min(12);
     [&data[data.len() - n..], &data[..data.len() - n]].concat()
 }
-pub fn syn_options() -> [u8; 8] {
-    [2, 4, 5, 180, 1, 3, 3, MIMIC_SCALE]
+pub fn max_datagram(local: SocketAddr) -> usize {
+    if local.is_ipv6() { MAX_PACKET_LEN - 60 } else { MAX_DATAGRAM }
+}
+
+pub fn syn_options(local: SocketAddr) -> [u8; 8] {
+    let mss = MAX_PACKET_LEN - if local.is_ipv6() { 60 } else { 40 };
+    let [high, low] = (mss as u16).to_be_bytes();
+    [2, 4, high, low, 1, 3, 3, MIMIC_SCALE]
 }
 
 #[cfg(test)]
@@ -195,10 +224,28 @@ mod tests {
         );
     }
     #[test]
+    fn ipv6_packet_and_checksum() {
+        let a = "[2001:db8::1]:41420".parse().unwrap();
+        let b = "[2001:db8::2]:41421".parse().unwrap();
+        let data = [1, 2, 3, 4, 5];
+        let packet = build(a, b, 30, 40, ACK | PSH, 2048, &[], &data);
+        let parsed = parse(&packet).unwrap();
+        assert_eq!((parsed.local, parsed.remote), (b, a));
+        assert_eq!((parsed.seq, parsed.ack, parsed.window), (30, 40, 2048));
+        assert_eq!(parsed.payload, &data);
+        assert_eq!(word(&packet, 4) as usize, 20 + data.len());
+        assert_eq!(checksum(sum(&packet[8..40]) + 6 + word(&packet, 4) as u32 + sum(&packet[40..])), 0);
+        assert_eq!(word(&syn_options(a), 2), 1440);
+        assert!(parse(&packet[..packet.len() - 1]).is_none());
+        let mut non_tcp = packet;
+        non_tcp[6] = 44;
+        assert!(parse(&non_tcp).is_none());
+    }
+    #[test]
     fn malformed() {
         let a = "198.18.0.1:41420".parse().unwrap();
         let b = "198.18.0.2:41421".parse().unwrap();
-        let valid = build(a, b, 0, 0, SYN, 65535, &syn_options(), &[]);
+        let valid = build(a, b, 0, 0, SYN, 65535, &syn_options(a), &[]);
         for n in 0..valid.len() {
             assert!(parse(&valid[..n]).is_none());
         }

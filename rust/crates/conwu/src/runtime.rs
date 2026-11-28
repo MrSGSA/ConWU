@@ -869,7 +869,7 @@ impl Engine {
         let finished = CancellationToken::new();
         if !stream_mode(mode) {
             let stop = self.cancel.child_token();
-            let ipv6_listener = if mode == "phantun" || policy.direct_service.is_some() {
+            let ipv6_listener = if matches!(mode, "phantun" | "mimic") || policy.direct_service.is_some() {
                 let preferred = if let Some(service) = &policy.direct_service {
                     direct_paths::coordinator_ipv6_route(service).await
                 } else { None };

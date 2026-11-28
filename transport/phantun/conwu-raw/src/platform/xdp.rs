@@ -4,7 +4,7 @@ use fake_tcp::tun::TunDevice;
 use std::{
     ffi::{CStr, c_char, c_void},
     io,
-    net::SocketAddrV4,
+    net::{SocketAddr, SocketAddrV4},
     ptr::NonNull,
     sync::{Arc, RwLock},
 };
@@ -95,6 +95,9 @@ fn ip(endpoint: SocketAddrV4) -> u32 {
 }
 impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
+        let (SocketAddr::V4(source), SocketAddr::V4(remote)) = (config.source, config.remote) else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Mimic XDP requires IPv4"));
+        };
         let (sender, received) = flume::bounded(512);
         let state = Arc::new(Callbacks {
             sender,
@@ -102,8 +105,8 @@ impl Device {
             failed: Notify::new(),
         });
         let native_config = NativeConfig {
-            local_ip: ip(config.source),
-            remote_ip: ip(config.remote),
+            local_ip: ip(source),
+            remote_ip: ip(remote),
             local_port: config.source.port(),
             remote_port: config.remote.port(),
             server: u32::from(config.server),

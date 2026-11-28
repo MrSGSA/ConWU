@@ -4,7 +4,7 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     io,
-    net::{SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,8 +26,8 @@ enum Phase {
 }
 struct Flow {
     generation:u64,
-    local: SocketAddrV4,
-    remote: SocketAddrV4,
+    local: SocketAddr,
+    remote: SocketAddr,
     phase: Phase,
     seq: u32,
     ack: u32,
@@ -184,8 +184,9 @@ mod tests {
         assert_eq!(flow.generation,current);assert!(flow.writer.is_none());
     }
     #[tokio::test]
-    async fn mtu_or_capacity_failure_does_not_retire_the_shared_carrier() {
-        for code in [90, 105, 10040, 10055] {
+    async fn packet_send_rejection_does_not_retire_the_shared_carrier() {
+        let access_denied = if cfg!(windows) { 5 } else { 1 };
+        for code in [access_denied, 90, 105, 10040, 10055] {
             let (mut engine, _) = fixture(true, "127.0.0.1:12345".parse().unwrap());
             engine.device = Arc::new(ErrorOnce {
                 code,
@@ -203,7 +204,7 @@ mod tests {
             assert!(flow.phase == Phase::Established);
         }
     }
-    fn fixture(server: bool, target: SocketAddrV4) -> (Engine, Arc<Wire>) {
+    fn fixture(server: bool, target: SocketAddr) -> (Engine, Arc<Wire>) {
         let config = Config {
             server,
             source: if server {
@@ -256,11 +257,11 @@ mod tests {
     #[tokio::test]
     async fn mimic_scoped_listener_accepts_the_hosts_first_syn_on_a_new_port() {
         let target = udp_endpoint().unwrap();
-        let (mut guest, wire) = fixture(true, v4(target.local_addr().unwrap()).unwrap());
-        let expected: SocketAddrV4 = "198.18.0.2:41421".parse().unwrap();
-        let actual = SocketAddrV4::new(*expected.ip(), expected.port() + 1);
-        let unrelated: SocketAddrV4 = "198.18.0.3:41422".parse().unwrap();
-        guest.config.peer_ip = Some(*expected.ip());
+        let (mut guest, wire) = fixture(true, target.local_addr().unwrap());
+        let expected: SocketAddr = "198.18.0.2:41421".parse().unwrap();
+        let actual = SocketAddr::new(expected.ip(), expected.port() + 1);
+        let unrelated = "198.18.0.3:41422".parse().unwrap();
+        guest.config.peer_ip = Some("198.18.0.2".parse().unwrap());
         let local = guest.config.source;
 
         let wrong_syn = build(unrelated, local, 41, 0, SYN, 65535, &[], &[]);
@@ -303,7 +304,7 @@ mod tests {
     #[tokio::test]
     async fn retiring_mimic_round_stops_its_retries_and_preserves_other_sessions() {
         let target = udp_endpoint().unwrap();
-        let (mut host, wire) = fixture(true, v4(target.local_addr().unwrap()).unwrap());
+        let (mut host, wire) = fixture(true, target.local_addr().unwrap());
         let stale = "198.18.0.2:45431".parse().unwrap();
         let healthy = "198.18.0.2:45432".parse().unwrap();
         host.message(Message::PairProbe(stale, "old".into(), "receipt-1".into())).await.unwrap();
@@ -331,7 +332,7 @@ mod tests {
     #[tokio::test]
     async fn confirmed_mimic_probe_keeps_only_its_pending_tuple_alive() {
         let target = udp_endpoint().unwrap();
-        let (mut host, wire) = fixture(true, v4(target.local_addr().unwrap()).unwrap());
+        let (mut host, wire) = fixture(true, target.local_addr().unwrap());
         let peer = "198.18.0.2:49401".parse().unwrap();
         let ordinary = "198.18.0.2:49402".parse().unwrap();
         host.punch(peer, vec![], None).unwrap();
@@ -359,8 +360,8 @@ mod tests {
         let target = udp_endpoint().unwrap();
         let application = Arc::new(udp_endpoint().unwrap());
         let bridge = Arc::new(udp_endpoint().unwrap());
-        let (mut host, hostwire) = fixture(true, v4(target.local_addr().unwrap()).unwrap());
-        let (mut guest, guestwire) = fixture(false, v4(target.local_addr().unwrap()).unwrap());
+        let (mut host, hostwire) = fixture(true, target.local_addr().unwrap());
+        let (mut guest, guestwire) = fixture(false, target.local_addr().unwrap());
         guest.udp = Some(bridge);
         guest
             .message(Message::Client(
@@ -415,8 +416,8 @@ mod tests {
     async fn mimic_simultaneous_open_preserves_both_sequence_spaces() {
         let target = udp_endpoint().unwrap();
         let application = Arc::new(udp_endpoint().unwrap());
-        let (mut host, hostwire) = fixture(true, v4(target.local_addr().unwrap()).unwrap());
-        let (mut guest, guestwire) = fixture(false, v4(target.local_addr().unwrap()).unwrap());
+        let (mut host, hostwire) = fixture(true, target.local_addr().unwrap());
+        let (mut guest, guestwire) = fixture(false, target.local_addr().unwrap());
         guest.udp = Some(Arc::new(udp_endpoint().unwrap()));
         host.message(Message::Punch(guest.config.source, vec![])).await.unwrap();
         let host_syn = hostwire.packets().pop().unwrap();
@@ -441,9 +442,10 @@ mod tests {
     #[tokio::test]
     async fn punch_does_not_replace_established_or_protected_flows() {
         let target = udp_endpoint().unwrap();
-        let (mut host, wire) = fixture(true, v4(target.local_addr().unwrap()).unwrap());
-        let peer = "198.18.0.2:41421".parse().unwrap();
-        *host.config.control_peer.write().unwrap() = Some(peer);
+        let (mut host, wire) = fixture(true, target.local_addr().unwrap());
+        let observer: SocketAddrV4 = "198.18.0.2:41421".parse().unwrap();
+        let peer = SocketAddr::V4(observer);
+        *host.config.control_peer.write().unwrap() = Some(observer);
         host.message(Message::Punch(peer, vec![])).await.unwrap();
         assert!(host.flows.is_empty() && wire.packets().is_empty());
         *host.config.control_peer.write().unwrap() = None;
@@ -455,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn mimic_rebuilds_a_stale_tuple_after_peer_restart() {
         let target = udp_endpoint().unwrap();
-        let target_addr = v4(target.local_addr().unwrap()).unwrap();
+        let target_addr = target.local_addr().unwrap();
         for simultaneous in [false, true] {
             let (mut host, host_wire) = fixture(true, target_addr);
             let (mut guest, guest_wire) = fixture(true, target_addr);
@@ -491,8 +493,8 @@ mod tests {
     async fn assisted_two_listeners_send_greetings_only_after_handshake() {
         let target_a=udp_endpoint().unwrap();
         let target_b=udp_endpoint().unwrap();
-        let (mut a,wire_a)=fixture(true,v4(target_a.local_addr().unwrap()).unwrap());
-        let (mut b,wire_b)=fixture(true,v4(target_b.local_addr().unwrap()).unwrap());
+        let (mut a,wire_a)=fixture(true,target_a.local_addr().unwrap());
+        let (mut b,wire_b)=fixture(true,target_b.local_addr().unwrap());
         b.config.source="198.18.0.2:41421".parse().unwrap();
         a.message(Message::Punch(b.config.source,vec![31;84])).await.unwrap();
         b.message(Message::Punch(a.config.source,vec![47;84])).await.unwrap();
@@ -525,7 +527,7 @@ mod tests {
         let refused = build(guest.config.remote,guest.config.source,0,expected_ack,RST|ACK,0,&[],&[]);
         guest.incoming(parse(&refused).unwrap()).await.unwrap();
         assert!(guest.flows.contains_key(&guest.config.remote));
-        let alternate = SocketAddrV4::new(*guest.config.remote.ip(), 49921);
+        let alternate = SocketAddr::new(guest.config.remote.ip(), 49921);
         let invalid = build(alternate,guest.config.source,77,expected_ack.wrapping_add(1),SYN|ACK,65535,&[],&[]);
         guest.incoming(parse(&invalid).unwrap()).await.unwrap();
         assert_eq!(guest.flows.len(),1);
@@ -551,7 +553,7 @@ mod tests {
         assert_eq!(guest.config.remote,alternate);
         assert_eq!(guest.flows.len(),1,"obsolete candidates are removed");
         assert!(guest.flows[&alternate].phase == Phase::Established);
-        let other = SocketAddrV4::new(*alternate.ip(),49922);
+        let other = SocketAddr::new(alternate.ip(),49922);
         let late = build(other,guest.config.source,91,0,SYN,65535,&[],&[]);
         guest.incoming(parse(&late).unwrap()).await.unwrap();
         assert_eq!(guest.config.remote,alternate);
@@ -561,7 +563,7 @@ mod tests {
     async fn pending_admission_and_unowned_packets() {
         let (mut host, wire) = fixture(true, "127.0.0.1:12345".parse().unwrap());
         for index in 0..200 {
-            let remote = SocketAddrV4::new("198.18.0.2".parse().unwrap(), 42000 + index);
+            let remote = SocketAddr::new("198.18.0.2".parse().unwrap(), 42000 + index);
             let syn = build(
                 remote,
                 host.config.source,
@@ -569,7 +571,7 @@ mod tests {
                 0,
                 SYN,
                 65535,
-                &syn_options(),
+                &syn_options(remote),
                 &[],
             );
             host.incoming(parse(&syn).unwrap()).await.unwrap();
@@ -597,7 +599,7 @@ mod tests {
     }
 }
 impl Flow {
-    fn new(local: SocketAddrV4, remote: SocketAddrV4, phase: Phase) -> Self {
+    fn new(local: SocketAddr, remote: SocketAddr, phase: Phase) -> Self {
         let now = Instant::now();
         let isn = rand::random();
         Self {
@@ -657,22 +659,22 @@ struct Observation {
     at: Option<Instant>,
 }
 enum Message {
-    Punch(SocketAddrV4, Vec<u8>),
-    Probe(SocketAddrV4, String),
-    PairProbe(SocketAddrV4, String, String),
-    DiscardPairProbe(SocketAddrV4, String, String),
+    Punch(SocketAddr, Vec<u8>),
+    Probe(SocketAddr, String),
+    PairProbe(SocketAddr, String, String),
+    DiscardPairProbe(SocketAddr, String, String),
     Protect(SocketAddrV4, String),
     Client(SocketAddr, Vec<u8>),
-    Output(SocketAddrV4, u64, Vec<u8>),
-    Connected(SocketAddrV4, Option<u64>, TcpStream),
-    ConnectFailed(SocketAddrV4,u64,String),
-    Closed(SocketAddrV4,u64),
+    Output(SocketAddr, u64, Vec<u8>),
+    Connected(SocketAddr, Option<u64>, TcpStream),
+    ConnectFailed(SocketAddr,u64,String),
+    Closed(SocketAddr,u64),
 }
 struct Engine {
     config: Config,
     device: Arc<dyn TunDevice>,
-    flows: HashMap<SocketAddrV4, Flow>,
-    observations: HashMap<SocketAddrV4, Observation>,
+    flows: HashMap<SocketAddr, Flow>,
+    observations: HashMap<SocketAddr, Observation>,
     tx: mpsc::Sender<Message>,
     rx: mpsc::Receiver<Message>,
     udp: Option<Arc<UdpSocket>>,
@@ -680,7 +682,7 @@ struct Engine {
     tasks: Vec<JoinHandle<()>>,
     admission_at: Instant,
     admissions: u8,
-    handshake_stages: HashMap<SocketAddrV4, (Instant, u16)>,
+    handshake_stages: HashMap<SocketAddr, (Instant, u16)>,
     dropped: u64,
     send_warning_at: Option<Instant>,
 }
@@ -706,13 +708,6 @@ impl Drop for Engine {
         }
     }
 }
-fn v4(endpoint: SocketAddr) -> io::Result<SocketAddrV4> {
-    match endpoint {
-        SocketAddr::V4(value) => Ok(value),
-        _ => Err(io::Error::other("IPv4 carrier required")),
-    }
-}
-
 fn tcp_socket(assisted: bool) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(cfg!(target_os = "linux") || assisted)?;
@@ -748,7 +743,7 @@ pub async fn run(config: Config) -> io::Result<()> {
     };
     if config.server && config.carrier == Carrier::TcpRaw {
         let socket = tcp_socket(config.protected_tcp_peer.is_some())?;
-        socket.bind(config.source.into())?;
+        socket.bind(config.source)?;
         let listener = socket.listen(128)?;
         engine
             .tasks
@@ -757,11 +752,12 @@ pub async fn run(config: Config) -> io::Result<()> {
     if !config.server {
         let udp = Arc::new(udp_endpoint()?);
         let pump = udp.clone();
+        let limit = max_datagram(config.source);
         engine.udp = Some(udp.clone());
         engine.tasks.push(tokio::spawn(async move {
             let mut bytes = [0u8; 2048];
             while let Ok((size, source)) = pump.recv_from(&mut bytes).await {
-                if source.ip().is_loopback() && size > 0 && size <= MAX_DATAGRAM {
+                if source.ip().is_loopback() && size > 0 && size <= limit {
                     let _ = tx.try_send(Message::Client(source, bytes[..size].to_vec()));
                 }
             }
@@ -814,14 +810,14 @@ fn input_commands() -> io::Result<(mpsc::Receiver<Message>, tokio::sync::oneshot
                     let Some(text)=command["hello"].as_str().filter(|s| !s.is_empty()&&s.len()<=256&&s.len()%2==0&&s.bytes().all(|b| b.is_ascii_hexdigit())) else {break;};
                     (0..text.len()).step_by(2).map(|i|u8::from_str_radix(&text[i..i+2],16).unwrap()).collect()
                 }else{vec![]};
-                Message::Punch(peer,hello)
+                Message::Punch(peer.into(),hello)
             } else {
                 let Some(id) = command["id"].as_str().filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) else {break;};
                 if matches!(kind, Some("discard-pair-probe" | "pair-probe")) {
                     let Some(round) = command["round"].as_str().filter(|s| s.len()==32 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {break;};
-                    if kind == Some("pair-probe") { Message::PairProbe(peer, round.into(), id.into()) }
-                    else { Message::DiscardPairProbe(peer, round.into(), id.into()) }
-                } else if kind == Some("probe") { Message::Probe(peer, id.to_owned()) }
+                    if kind == Some("pair-probe") { Message::PairProbe(peer.into(), round.into(), id.into()) }
+                    else { Message::DiscardPairProbe(peer.into(), round.into(), id.into()) }
+                } else if kind == Some("probe") { Message::Probe(peer.into(), id.to_owned()) }
                 else { Message::Protect(peer, id.to_owned()) }
             };
             if tx.blocking_send(message).is_err() { break; }
@@ -834,9 +830,6 @@ async fn accept(listener: TcpListener, tx: mpsc::Sender<Message>) {
     loop {
         match listener.accept().await {
             Ok((stream, remote)) => {
-                let Ok(remote) = v4(remote) else {
-                    continue;
-                };
                 // Kernel packets only get TTL=1 after its complete three-way handshake.
                 // The parent's owned output rule prevents them from reaching the wire.
                 if prepare_system(&stream).is_err() {
@@ -859,7 +852,7 @@ fn prepare_system(stream: &TcpStream) -> io::Result<()> {
 impl Engine {
     // Only the short-lived, peer-scoped pairing receiver reports these transitions.
     // Emit each observation once across candidates, never per received packet.
-    fn report_handshake(&mut self, peer: SocketAddrV4, bit: u16, name: &'static str, injected: Option<usize>) {
+    fn report_handshake(&mut self, peer: SocketAddr, bit: u16, name: &'static str, injected: Option<usize>) {
         if self.config.peer_ip.is_some() && self.handshake_stages.len() < 32 {
             self.handshake_stages.entry(peer).or_insert_with(|| (Instant::now(), 0));
         }
@@ -873,7 +866,7 @@ impl Engine {
         }
     }
 
-    fn stale_mimic_flow(&self, peer: SocketAddrV4) -> bool {
+    fn stale_mimic_flow(&self, peer: SocketAddr) -> bool {
         self.config.carrier == Carrier::Mimic
             && self.flows.get(&peer).is_some_and(|flow| {
                 flow.phase == Phase::Established
@@ -925,7 +918,7 @@ impl Engine {
         let receipt = match send {
             Ok(bytes) => (true, bytes),
             Err(ex)
-                if ex.kind() == io::ErrorKind::WouldBlock
+                if matches!(ex.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::PermissionDenied)
                     || matches!(
                         ex.raw_os_error(),
                         Some(90 | 105 | 101 | 113 | 10040 | 10055 | 10050 | 10051 | 10052 | 10065)
@@ -937,9 +930,8 @@ impl Engine {
                     .is_none_or(|at| at.elapsed() > Duration::from_secs(30))
                 {
                     eprintln!(
-                        "Raw packet not sent: {} ({} bytes); check route MTU/capacity; shared listener retained",
-                        ex,
-                        packet.len()
+                        "Failed to send a {}-byte raw packet ({ex}). Keeping the shared listener active.",
+                        packet.len(),
                     );
                     self.send_warning_at = Some(Instant::now());
                 }
@@ -952,7 +944,7 @@ impl Engine {
     }
     fn control(&mut self, flow: &mut Flow, flags: u8, seq: u32) -> io::Result<bool> {
         let options = if flags & SYN != 0 {
-            syn_options().to_vec()
+            syn_options(flow.local).to_vec()
         } else {
             vec![]
         };
@@ -965,7 +957,7 @@ impl Engine {
         Ok(sent)
     }
     fn output(&mut self, flow: &mut Flow, data: &[u8]) -> io::Result<()> {
-        if data.is_empty() || data.len() > MAX_DATAGRAM {
+        if data.is_empty() || data.len() > max_datagram(flow.local) {
             return Ok(());
         }
         if flow.phase != Phase::Established {
@@ -1025,10 +1017,11 @@ impl Engine {
             let tx = self.tx.clone();
             let remote = flow.remote;
             let generation = flow.generation;
+            let limit = max_datagram(flow.local);
             flow.pump = Some(tokio::spawn(async move {
                 let mut bytes = [0u8; 2048];
                 while let Ok(size) = pump.recv(&mut bytes).await {
-                    if size > 0 && size <= MAX_DATAGRAM {
+                    if size > 0 && size <= limit {
                         let _ = tx.try_send(Message::Output(remote, generation, bytes[..size].to_vec()));
                     }
                 }
@@ -1043,8 +1036,9 @@ impl Engine {
         Ok(())
     }
     async fn incoming(&mut self, segment: Segment<'_>) -> io::Result<()> {
-        if *self.config.control_peer.read().unwrap() == Some(segment.remote) { return Ok(()); }
-        if self.config.peer_ip.is_some_and(|ip| segment.remote.ip() != &ip)
+        if self.config.control_peer.read().unwrap().map(SocketAddr::V4) == Some(segment.remote) { return Ok(()); }
+        if segment.local.is_ipv4() != self.config.source.is_ipv4()
+            || self.config.peer_ip.is_some_and(|ip| segment.remote.ip() != IpAddr::V4(ip))
             || segment.local.port() != self.config.source.port()
             || (!self.config.source.ip().is_unspecified()
                 && segment.local.ip() != self.config.source.ip())
@@ -1293,11 +1287,12 @@ impl Engine {
         self.flows.insert(key, flow);
         Ok(())
     }
-    fn punch(&mut self, peer: SocketAddrV4, hello: Vec<u8>, probe: Option<String>) -> io::Result<()> {
+    fn punch(&mut self, peer: SocketAddr, hello: Vec<u8>, probe: Option<String>) -> io::Result<()> {
         if !self.config.server
+            || peer.is_ipv4() != self.config.source.is_ipv4()
             || self.config.source.ip().is_unspecified()
-            || self.config.peer_ip.is_some_and(|ip| peer.ip() != &ip)
-            || *self.config.control_peer.read().unwrap() == Some(peer)
+            || self.config.peer_ip.is_some_and(|ip| peer.ip() != IpAddr::V4(ip))
+            || self.config.control_peer.read().unwrap().map(SocketAddr::V4) == Some(peer)
             || hello.len() > 128
         {
             reject_probe(peer, probe, "invalid_or_protected_target", None);
@@ -1448,7 +1443,7 @@ impl Engine {
                 if self.config.server && !self.flows.contains_key(&key) && !self.admit() {
                     return Ok(());
                 }
-                let local = v4(stream.local_addr()?)?;
+                let local = stream.local_addr()?;
                 let mut flow = self
                     .flows
                     .remove(&key)
@@ -1491,15 +1486,15 @@ impl Engine {
         }
         Ok(())
     }
-    fn kernel_connect(&mut self,key:SocketAddrV4,generation:u64,mut probe:Option<String>) {
+    fn kernel_connect(&mut self,key:SocketAddr,generation:u64,mut probe:Option<String>) {
         let tx=self.tx.clone();let local=self.config.source;
         let assisted=self.config.protected_tcp_peer.is_some();
         self.tasks.push(tokio::spawn(async move{
             let result=async {
-                let socket=tcp_socket(assisted)?;socket.bind(local.into())?;
+                let socket=tcp_socket(assisted)?;socket.bind(local)?;
                 // Tokio calls the nonblocking system connect on the first poll.
                 // Report that submission only when the kernel accepted the open.
-                let mut connect = std::pin::pin!(socket.connect(key.into()));
+                let mut connect = std::pin::pin!(socket.connect(key));
                 let connect = std::future::poll_fn(|cx| {
                     let result = std::future::Future::poll(connect.as_mut(), cx);
                     if !matches!(&result, std::task::Poll::Ready(Err(_)))
@@ -1581,13 +1576,13 @@ impl Engine {
     }
 }
 
-fn reject_probe(peer: SocketAddrV4, id: Option<String>, reason: &str, errno: Option<i32>) {
+fn reject_probe(peer: SocketAddr, id: Option<String>, reason: &str, errno: Option<i32>) {
     if let Some(id) = id {
         event(json!({"event":"probe-rejected","abi":1,"peer":peer,"id":id,"reason":reason,"errno":errno}));
     }
 }
 
-fn report_syn(peer: SocketAddrV4, id: String) {
+fn report_syn(peer: SocketAddr, id: String) {
     let submitted = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
     event(json!({"event":"syn-sent","abi":1,"peer":peer,"id":id,"submittedUs":submitted}));
 }

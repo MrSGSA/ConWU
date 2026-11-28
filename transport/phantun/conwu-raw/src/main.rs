@@ -9,7 +9,7 @@ mod platform;
 
 pub use packet::MAX_DATAGRAM;
 use serde_json::json;
-use std::{io, net::{Ipv4Addr, SocketAddrV4}};
+use std::{io, net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Carrier {
@@ -27,8 +27,8 @@ impl Carrier {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub server: bool,
-    pub source: SocketAddrV4,
-    pub remote: SocketAddrV4,
+    pub source: SocketAddr,
+    pub remote: SocketAddr,
     pub parent: u32,
     pub carrier: Carrier,
     /// A kernel TCP control connection sharing this local port. Its exact
@@ -42,6 +42,14 @@ pub struct Config {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
+
+fn unsupported_ip(ip: IpAddr) -> bool {
+    ip.is_multicast() || match ip {
+        IpAddr::V4(ip) => ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some(),
+    }
+}
+
 fn arguments() -> io::Result<Config> {
     let mut flags = std::collections::HashMap::new();
     let mut args = std::env::args().skip(1);
@@ -107,30 +115,31 @@ fn arguments() -> io::Result<Config> {
     if config.parent == 0
         || config.parent == std::process::id()
         || config.source.port() < 1024
-        || config.source.ip().is_multicast()
-        || config.source.ip().is_broadcast()
+        || unsupported_ip(config.source.ip())
         || config.remote.port() == 0
         || config.remote.ip().is_unspecified()
-        || config.remote.ip().is_multicast()
-        || config.remote.ip().is_broadcast()
-        || config.server && !config.remote.ip().is_loopback()
+        || unsupported_ip(config.remote.ip())
+        || config.source.is_ipv6() && config.carrier != Carrier::Mimic
+        || config.server && !(config.remote.is_ipv4() && config.remote.ip().is_loopback())
         || !config.server
-            && (config.source.ip().is_unspecified() || config.source.ip().is_loopback())
+            && (config.source.is_ipv4() != config.remote.is_ipv4()
+                || config.source.ip().is_unspecified() || config.source.ip().is_loopback())
     {
         return Err(invalid("invalid owned carrier endpoint"));
     }
-    if config.peer_reflexive && (!cfg!(target_os = "windows") || config.server || config.carrier != Carrier::Mimic) {
+    if config.peer_reflexive && (!cfg!(target_os = "windows") || config.server
+        || config.carrier != Carrier::Mimic || config.source.is_ipv6()) {
         return Err(invalid("peer-reflexive learning requires a Windows Mimic client"));
     }
     if config.peer_ip.is_some_and(|ip| {
         !cfg!(target_os = "windows") || !config.server || config.carrier != Carrier::Mimic
-            || config.source.ip().is_unspecified() || ip.is_unspecified() || ip.is_loopback()
+            || config.source.is_ipv6() || config.source.ip().is_unspecified() || ip.is_unspecified() || ip.is_loopback()
             || ip.is_multicast() || ip.is_broadcast()
     }) {
         return Err(invalid("peer IP scope requires a Windows Mimic listener"));
     }
     if config.protected_tcp_peer.is_some_and(|peer| {
-        config.source.ip().is_unspecified() || peer.port() == 0
+        config.source.is_ipv6() || config.source.ip().is_unspecified() || peer.port() == 0
             || peer.ip().is_unspecified() || peer.ip().is_multicast() || peer.ip().is_broadcast()
     }) {
         return Err(invalid("protected TCP peer requires an explicit source"));
@@ -178,7 +187,7 @@ fn main() {
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--conwu-info"] {
         println!(
             "{}",
-            json!({"component":"ConWU.RawCarriers","abi":1,"platform":std::env::consts::OS,"carriers":["mimic-v1-zero-padding","tcpraw-v1-kernel-handshake"],"maxDatagram":MAX_DATAGRAM,"fixedSourcePort":true,"boundedConnections":true,"parentWatchdog":true,"inputStop":true,"routeCloseEvents":true,"routeOpenEvents":true,"samePortMimic":true,"samePortTcpraw":true,"tcpControlGuard":1,"assistedPunch":1,"windowsMimicBackend":"xdp-afxdp-generic","windowsTcprawBackend":"windivert-tcpraw","mimicBackendFallback":false,"xdpRuntimeVersion":"1.4.0"})
+            json!({"component":"ConWU.RawCarriers","abi":1,"platform":std::env::consts::OS,"carriers":["mimic-v1-zero-padding","tcpraw-v1-kernel-handshake"],"mimicIpv6":true,"maxDatagram":MAX_DATAGRAM,"fixedSourcePort":true,"boundedConnections":true,"parentWatchdog":true,"inputStop":true,"routeCloseEvents":true,"routeOpenEvents":true,"samePortMimic":true,"samePortTcpraw":true,"tcpControlGuard":1,"assistedPunch":1,"windowsMimicBackend":"xdp-afxdp-generic","windowsTcprawBackend":"windivert-tcpraw","mimicBackendFallback":false,"xdpRuntimeVersion":"1.4.0"})
         );
         return;
     }

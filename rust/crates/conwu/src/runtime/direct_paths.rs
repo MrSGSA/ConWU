@@ -82,7 +82,7 @@ impl Engine {
             .and_then(|profile| profile.local_ip().ok())
             .map(IpAddr::from);
         let mut paths = DirectPaths::local(port, preferred, virtual_ip);
-        if matches!(mode, "phantun" | "faketcp") {
+        if matches!(mode, "phantun" | "faketcp" | "mimic") {
             let ipv4_source = if mode == "faketcp" {
                 self.fake_mappings.read().unwrap().get(&port)
                     .filter(|mapping| !mapping.cancel.is_cancelled())

@@ -19,7 +19,7 @@ pub fn stream_mode(mode: &str) -> bool {
     matches!(mode, "tcp" | "https")
 }
 pub fn supports_coordinated_direct_paths(mode: &str) -> bool {
-    stream_mode(mode) || matches!(mode, "phantun" | "faketcp")
+    stream_mode(mode) || matches!(mode, "phantun" | "faketcp" | "mimic")
 }
 pub fn raw_tcp_mode(mode: &str) -> bool {
     matches!(mode, "faketcp" | "phantun" | "mimic" | "tcpraw")
@@ -277,14 +277,14 @@ mod tests {
 
     #[test]
     fn locator_only_room_keeps_sixteen_symbols() -> Result<()> {
-        for mode in ["tcp", "https", "phantun", "faketcp"] {
+        for mode in ["tcp", "https", "phantun", "faketcp", "mimic"] {
             let code = DirectCode { endpoint: "0.0.0.0:1145".parse()?, mode: mode.into(),
                 room: "123456".into(), punch: false, coordinator: true };
             let text = code.issue()?;
             assert_eq!(text.bytes().filter(|&byte| byte != b'-').count(), 16);
             assert_eq!(DirectCode::import(&text)?, code);
             assert!(DirectCode { coordinator: false, ..code.clone() }.issue().is_err());
-            assert!(DirectCode { mode: "mimic".into(), ..code }.issue().is_err());
+            assert!(DirectCode { mode: "tcpraw".into(), ..code }.issue().is_err());
         }
         Ok(())
     }

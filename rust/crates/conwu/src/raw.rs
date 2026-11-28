@@ -655,7 +655,7 @@ async fn connect_from(
     parent: &CancellationToken,
     purpose: &'static str,
 ) -> Result<Pipe> {
-    ensure!(remote.is_ipv4() || mode == "phantun", "此原始承载当前只支持 IPv4");
+    ensure!(remote.is_ipv4() || matches!(mode, "phantun" | "mimic"), "此原始承载当前只支持 IPv4");
     ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
     if source.port() == 0 {
         let port = if source.is_ipv4() {
@@ -684,7 +684,7 @@ pub(crate) struct Ipv6Listener {
 }
 
 enum Ipv6Backend {
-    Phantun { child: Helper, control: Control, firewall: Firewall, reservation: socket2::Socket },
+    Worker { child: Helper, control: Control, firewall: Firewall, reservation: socket2::Socket },
     FakeTcp(Arc<crate::native_map::Mapping>),
 }
 
@@ -714,12 +714,12 @@ impl Ipv6Listener {
             engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收",
         ).await?;
         let control = control.context("IPv6 承载组件未提供会话状态")?;
-        Ok(Self { socket, backend: Ipv6Backend::Phantun { child, control, firewall, reservation } })
+        Ok(Self { socket, backend: Ipv6Backend::Worker { child, control, firewall, reservation } })
     }
 
     pub(crate) fn address(&self) -> IpAddr {
         match &self.backend {
-            Ipv6Backend::Phantun { .. } => Ipv6Addr::UNSPECIFIED.into(),
+            Ipv6Backend::Worker { .. } => Ipv6Addr::UNSPECIFIED.into(),
             Ipv6Backend::FakeTcp(mapping) => mapping.local.ip(),
         }
     }
@@ -727,7 +727,7 @@ impl Ipv6Listener {
     pub(crate) async fn serve(self, engine: &Arc<Engine>, mode: &str, stop: &CancellationToken) {
         let Self { socket, backend } = self;
         match backend {
-            Ipv6Backend::Phantun { child, control, firewall: _firewall, reservation: _reservation } => {
+            Ipv6Backend::Worker { child, control, firewall: _firewall, reservation: _reservation } => {
                 let mut child = Some(child);
                 serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
                     &CancellationToken::new(), &engine.tracker).await;
