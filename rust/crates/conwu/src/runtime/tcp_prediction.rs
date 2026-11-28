@@ -1,4 +1,5 @@
 pub(crate) mod diagnostics;
+mod hops;
 pub(super) mod wire;
 mod raw_member;
 mod raw_first_pair;
@@ -7,7 +8,7 @@ pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
 use super::{Engine, Running, remote_member};
 use crate::{
-    assistance::{Client, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply},
+    assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply},
     discovery::{self, StunLease, StunLeaseLost, TcpAddresses, TcpObservation},
     transport,
 };
@@ -17,7 +18,7 @@ use conwu_core::{
     nat_tcp_punch::{
         burst::{AnchorSockets, Burst, BurstOptions, ConnectAttempt, PreparedAnchor, PreparedBurst},
         estimator::{
-            BurstTiming, MappingObservation, NatPortEstimator, NatRegime, PortDomain, bracket_stride_span,
+            BurstTiming, LocalPortPools, MappingObservation, NatPortEstimator, NatRegime, PortDomain, bracket_stride_span,
             has_anchor_phase_shift, rank_candidates_with_timing, short_bracket_candidates,
         },
         handover::{DialOptions, dial_candidates_observed, handover},
@@ -45,12 +46,15 @@ const SIGNAL_POLL: Duration = Duration::from_millis(250);
 const PUBLISH_WAIT: Duration = Duration::from_millis(1500);
 const RAW_SAMPLE_WAIT: Duration = Duration::from_secs(20);
 const ANCHOR_REUSE_DELAY: Duration = Duration::from_secs(120);
+const TARGET_POOL_RECHECK: Duration = Duration::from_secs(120);
 const RAW_TAIL_DELAY: Duration = Duration::from_millis(4);
 const RAW_MEMBER_OFFER_WAIT: Duration = Duration::from_secs(6);
 const RAW_MEMBER_WINDOW: Duration = Duration::from_secs(8);
 const FAKETCP_MEMBER_WINDOW: Duration = Duration::from_secs(12);
 pub(super) const FAKETCP_MESH_WAIT: Duration = Duration::from_secs(4);
 const MIMIC_NO_PROGRESS: Duration = Duration::from_secs(7);
+const DUAL_FORECAST_WAIT: Duration = Duration::from_millis(3500);
+const DUAL_DRIFT_INTERVAL: Duration = Duration::from_millis(150);
 
 struct RawMemberTiming {
     round: Duration,
@@ -159,9 +163,20 @@ struct Estimate {
     domain: PortDomain,
     alternate_domain: Option<PortDomain>,
     regime: NatRegime,
+    pools: Option<LocalPortPools>,
+    rechecked_random: bool,
 }
 
 impl Estimate {
+    fn supports_dual(&self) -> bool {
+        use conwu_core::nat_tcp_punch::estimator::PortCoupling;
+        !self.preserves_ports && self.pools.is_none() && match &self.regime {
+            NatRegime::Sequential { beta: PortCoupling::Independent } => true,
+            NatRegime::Strided { beta: PortCoupling::Independent, stride, residuals } => *stride <= 16 && residuals == &[0],
+            _ => false,
+        }
+    }
+
     fn raw_pair_sender(&self, path: ObservedPath) -> bool {
         self.budget().is_some() && !(self.preserves_ports && path.local.port() == path.mapped.port())
     }
@@ -239,7 +254,16 @@ struct CachedEgress {
     key: Egress,
     profile: tokio::sync::Mutex<Option<Estimate>>,
     raw_anchor_ports: Mutex<HashMap<u16, time::Instant>>,
+    target_pools: tokio::sync::Mutex<Option<TargetPools>>,
     retired: CancellationToken,
+}
+
+#[derive(Clone, Copy)]
+struct TargetPools {
+    alternate: SocketAddrV4,
+    measured: time::Instant,
+    classification: &'static str,
+    samples: usize,
 }
 
 impl Cache {
@@ -270,6 +294,7 @@ impl Cache {
             key,
             profile: Default::default(),
             raw_anchor_ports: Default::default(),
+            target_pools: Default::default(),
             retired: CancellationToken::new(),
         });
         entries.insert(observer, entry.clone());
@@ -289,11 +314,13 @@ impl Cache {
 }
 
 impl CachedEgress {
-    fn reserve_raw_anchors(&self, middle: SocketAddrV4) -> std::io::Result<[PreparedAnchor; 2]> {
+    fn reserve_raw_anchors(&self, middle: SocketAddrV4, pools: Option<LocalPortPools>) -> std::io::Result<[PreparedAnchor; 2]> {
         let now = time::Instant::now();
         let mut recent = self.raw_anchor_ports.lock().unwrap();
         recent.retain(|_, used| now.duration_since(*used) < ANCHOR_REUSE_DELAY);
-        let anchors = PreparedAnchor::around(middle, |port| !recent.contains_key(&port))?;
+        let anchors = PreparedAnchor::around(middle, |port| {
+            !recent.contains_key(&port) && pools.is_none_or(|pools| pools.group(port) == pools.group(middle.port()))
+        })?;
         for anchor in &anchors {
             recent.insert(anchor.port(), now);
         }
@@ -305,6 +332,7 @@ impl CachedEgress {
         path: ObservedPath,
         stop: &CancellationToken,
         trace: Option<&Trace>,
+        alternate: Option<SocketAddrV4>,
     ) -> Result<Option<Estimate>> {
         // A directly addressable source can participate as the active dialer.
         if path.local == path.mapped {
@@ -312,14 +340,67 @@ impl CachedEgress {
             return Ok(None);
         }
         let deadline = time::Instant::now() + WARMUP_WAIT;
+        if let Some(alternate) = alternate {
+            let check = async {
+                let mut cache = self.target_pools.lock().await;
+                if let Some(saved) = *cache
+                    && saved.alternate == alternate && saved.measured.elapsed() < TARGET_POOL_RECHECK
+                {
+                    return saved;
+                }
+                let (classification, samples) = discovery::tcp_nat::target_pool_classification(path.observer, alternate).await;
+                let measured = TargetPools { alternate, measured: time::Instant::now(), classification, samples };
+                *cache = Some(measured);
+                measured
+            };
+            let result = tokio::select! {
+                _ = stop.cancelled() => return Ok(None),
+                result = time::timeout_at(deadline, check) => result,
+            };
+            if let Ok(pools) = result
+                && pools.classification != "unknown"
+            {
+                if let Some(trace) = trace {
+                    trace.block_prediction(pools.classification, pools.samples);
+                }
+                return Ok(None);
+            }
+        }
         let Ok(mut profile) = time::timeout_at(deadline, self.profile.lock()).await else {
             if let Some(t) = trace { t.profile(None, 0, "profile_lock_timeout"); }
             return Ok(None);
         };
+        let mut source = if profile.is_none() { "warmup" } else { "cached" };
         if profile.is_none() {
             *profile = warmup(path, deadline, stop, trace).await?;
-        } else if let (Some(t), Some(e)) = (trace, profile.as_ref()) {
-            t.profile(Some(e), e.samples, "cached");
+        }
+        if let (Some(trace), Some(current)) = (trace, profile.as_ref()) {
+            if matches!(current.regime, NatRegime::Random) && !current.rechecked_random {
+                let samples = current.samples;
+                let check = async {
+                    time::sleep(DUAL_DRIFT_INTERVAL).await;
+                    warmup(path, deadline, stop, None).await
+                };
+                let repeated = tokio::select! {
+                    _ = stop.cancelled() => return Ok(None),
+                    result = time::timeout_at(deadline, check) => result.unwrap_or(Ok(None)),
+                };
+                match repeated {
+                    Ok(Some(mut observed)) => {
+                        if matches!(observed.regime, NatRegime::Random) {
+                            observed.rechecked_random = true;
+                            observed.samples += samples;
+                        }
+                        *profile = Some(observed);
+                        source = "warmup";
+                    }
+                    Err(error) if error.is::<ExitChanged>() => return Err(error),
+                    _ => {}
+                }
+            }
+            if let Some(value) = profile.as_ref() {
+                trace.profile(Some(value), value.samples, if value.rechecked_random { "rechecked_random" } else { source });
+            }
         }
         Ok(profile.clone())
     }
@@ -339,17 +420,16 @@ impl std::error::Error for ExitChanged {}
 async fn start_burst(
     path: ObservedPath,
     peer: SocketAddrV4,
-    warmup: bool,
+    options: BurstOptions,
+    initial_ttl: Option<u8>,
     watch: Option<(std::path::PathBuf, Trace, usize)>,
     stop: &CancellationToken,
 ) -> Result<(Burst, Option<wire::Watch>)> {
     let stop = stop.clone();
     let burst = tokio::task::spawn_blocking(move || {
         ensure!(!stop.is_cancelled(), "TCP 预测已取消");
-        let prepared = PreparedBurst::bind(BurstOptions {
-            local_ip: *path.local.ip(),
-            prefer_wide_delta_l: warmup,
-        }).inspect_err(|_| {
+        let warmup = watch.is_none();
+        let prepared = PreparedBurst::bind(options).inspect_err(|_| {
             if let Some((_, trace, _)) = &watch {
                 trace.stage("adjacent_ports_unavailable");
             }
@@ -364,7 +444,7 @@ async fn start_burst(
             trace.socket(attempt, source.into(), peer.into(), "connect", None);
             watch
         });
-        let burst = prepared.connect([path.observer, peer, path.observer]);
+        let burst = prepared.connect_initial_ttl([path.observer, peer, path.observer], initial_ttl);
         if warmup {
             // The middle open also goes to the observer during warmup.
             // Its tuple must be reusable if it becomes a formal anchor.
@@ -373,7 +453,7 @@ async fn start_burst(
         Ok::<_, anyhow::Error>((burst, watch))
     })
     .await??;
-    tracing::debug!(elapsed = ?burst.0.connect_elapsed, warmup, "TCP 预测三连发");
+    tracing::debug!(elapsed = ?burst.0.connect_elapsed, "TCP 预测三连发");
     Ok(burst)
 }
 
@@ -442,6 +522,21 @@ impl std::fmt::Display for MissingFirstAnchor {
 
 impl std::error::Error for MissingFirstAnchor {}
 
+fn fit_local_pools(samples: &[(u16, u16)]) -> Option<(LocalPortPools, NatPortEstimator)> {
+    let pools = LocalPortPools::infer(samples)?;
+    let mut previous = [None; 2];
+    let mut estimator = NatPortEstimator::default();
+    for &(local, mapped) in samples {
+        if let Some((l1, p1)) = previous[pools.group(local)].replace((local, mapped))
+            && l1 != local
+        {
+            estimator.observe(MappingObservation { l1, l_mid: l1, l2: local, p1, p2: Some(mapped) });
+        }
+    }
+    matches!(estimator.regime(), Some(NatRegime::Sequential { .. } | NatRegime::Strided { .. }))
+        .then_some((pools, estimator))
+}
+
 async fn warmup(
     path: ObservedPath,
     deadline: time::Instant,
@@ -452,54 +547,123 @@ async fn warmup(
     let mut estimator = NatPortEstimator::default();
     let mut pairs = 0;
     let mut preserves_ports = true;
-    for _ in 0..MAX_WARMUP_ROUNDS {
+    let mut mappings = Vec::with_capacity(3 * MAX_WARMUP_ROUNDS);
+    mappings.push((path.local.port(), path.mapped.port()));
+    let mut confirming_pools = false;
+    let mut fitted_pools = None;
+    for index in 0..MAX_WARMUP_ROUNDS {
         let sample = async {
-            let (burst, _) = start_burst(path, path.observer, true, None, stop).await?;
-            let observation = observe_anchors(
-                burst.anchors,
-                burst.local_ports,
-                *path.mapped.ip(),
-                stop,
-            ).await;
-            Ok::<_, anyhow::Error>(observation)
+            let options = BurstOptions {
+                local_ip: *path.local.ip(), prefer_wide_delta_l: !confirming_pools && index % 3 != 2,
+                excluded_ports: [Some(path.local.port()), None], ..Default::default()
+            };
+            let (burst, _) = start_burst(path, path.observer, options, None, None, stop).await?;
+            let anchors = observe_anchors(burst.anchors, burst.local_ports, *path.mapped.ip(), stop);
+            if confirming_pools {
+                let (observation, middle) = tokio::join!(anchors, reflect(burst.middle, stop));
+                Ok::<_, anyhow::Error>((observation, middle.ok()))
+            } else {
+                Ok((anchors.await, None))
+            }
         };
         let Ok(sample) = time::timeout_at(deadline, sample).await else { break };
-        let sample = sample?;
-        match sample {
+        let (anchors, middle) = sample?;
+        if middle.is_some_and(|value| value.ip() != *path.mapped.ip()) {
+            return Err(ExitChanged.into());
+        }
+        match anchors {
             Ok(observation) => {
                 samples += 1;
                 preserves_ports &= observation.p1 == observation.l1
                     && observation.p2.is_none_or(|port| port == observation.l2);
                 pairs += usize::from(observation.p2.is_some());
                 estimator.observe(observation);
+                mappings.push((observation.l1, observation.p1));
+                if let Some(value) = middle { mappings.push((observation.l_mid, value.port())); }
+                if let Some(p2) = observation.p2 { mappings.push((observation.l2, p2)); }
             }
             Err(error) if error.is::<ExitChanged>() => return Err(error),
             Err(_) => continue,
         }
-        if pairs >= STABLE_WARMUP_PAIRS && estimator.regime().is_some() {
-            break;
+        if pairs >= STABLE_WARMUP_PAIRS {
+            if confirming_pools {
+                fitted_pools = fit_local_pools(&mappings);
+                if fitted_pools.is_some() { break; }
+            } else if LocalPortPools::needs_confirmation(&mappings) {
+                confirming_pools = true;
+            } else if estimator.regime().is_some() {
+                break;
+            }
         }
     }
     tracing::debug!(complete_pairs = pairs, "TCP STUN 热身结束");
+    let (pools, estimator) = fitted_pools.map_or((None, estimator), |(pools, fitted)| (Some(pools), fitted));
     let profile = estimator.regime().cloned().map(|regime| Estimate {
         samples,
         preserves_ports: pairs >= 2 && preserves_ports,
         domain: estimator.domain(),
         alternate_domain: estimator.alternate_domain(),
         regime,
+        pools,
+        rechecked_random: false,
     });
     if let Some(t) = trace { t.profile(profile.as_ref(), samples, "warmup"); }
     Ok(profile)
 }
 
+#[derive(Default)]
+struct PortForecast {
+    ports: Vec<u16>,
+    leases: Vec<TcpObservation>,
+    drift: Option<[i32; 2]>,
+}
+
+async fn forecast_ports(path: ObservedPath, stop: &CancellationToken) -> Option<PortForecast> {
+    let route = Egress::read(path).await.ok()?;
+    let source = SocketAddrV4::new(*path.local.ip(), 0);
+    let mut leases = Vec::new();
+    for index in 0..3 {
+        let sample = async {
+            if index == 2 { time::sleep(DUAL_DRIFT_INTERVAL).await; }
+            discovery::observe_tcp_from(source.into(), path.observer.into()).await
+        };
+        let lease = tokio::select! {
+            _ = stop.cancelled() => return None,
+            sample = sample => sample.ok()?,
+        };
+        if lease.mapped.ip() != IpAddr::V4(*path.mapped.ip()) || lease.local.port() == lease.mapped.port() {
+            return None;
+        }
+        leases.push(lease);
+    }
+    if Egress::read(path).await.ok()? != route {
+        return None;
+    }
+    let port = |index: usize| i32::from(leases[index].mapped.port());
+    let step = port(1) - port(0);
+    let delayed = port(2) - port(1);
+    if DualForecast::has_drift([step, delayed]) {
+        return Some(PortForecast { drift: Some([step, delayed]), ..Default::default() });
+    }
+    if !(1..=16).contains(&step.abs()) || delayed != step {
+        return None;
+    }
+    let ports: Vec<_> = (1..=3).map(|offset| u16::try_from(port(2) + step * offset).ok().filter(|&port| port >= 1024))
+        .collect::<Option<_>>()?;
+    Some(PortForecast { ports, leases, drift: None })
+}
+
+#[derive(Clone, Copy)]
 enum Signal<'a> {
-    Member { profile: &'a Profile, peer: &'a Member, boot: Uuid },
-    Room { state: &'a serde_json::Value, slot: u8 },
+    Member { profile: &'a Profile, peer: &'a Member, boot: Uuid, supports_dual: bool },
+    Room { state: &'a serde_json::Value, slot: u8, supports_dual: bool },
 }
 
 struct Feedback {
     senders: Option<Vec<u8>>,
     offer: Option<PredictionOffer>,
+    dual: bool,
+    forecast: Option<DualForecast>,
 }
 
 struct SenderPlan {
@@ -507,6 +671,14 @@ struct SenderPlan {
     local_slot: u8,
     can_burst: bool,
     role_hint: Option<PredictionRole>,
+    dual: bool,
+}
+
+enum DualAttempt {
+    Normal,
+    Deferred,
+    Dial { _leases: Vec<TcpObservation> },
+    Burst(SocketAddrV4),
 }
 
 pub(super) fn member_link_verified(running: &Running, endpoint: Option<SocketAddr>) -> bool {
@@ -529,6 +701,7 @@ async fn wait_for_member_link(running: &Running, deadline: time::Instant, endpoi
     }
 }
 
+#[derive(Clone)]
 struct Session<'a> {
     trace: Trace,
     components: &'a std::path::Path,
@@ -543,6 +716,15 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    fn enable_dual(mut self, estimate: Option<&Estimate>) -> Self {
+        let eligible = self.plan_hash.is_some() && estimate.is_some_and(Estimate::supports_dual);
+        match &mut self.signal {
+            Signal::Room { supports_dual, .. } => *supports_dual = eligible,
+            Signal::Member { supports_dual, .. } => *supports_dual &= eligible,
+        }
+        self
+    }
+
     async fn signal(
         &self,
         can_burst: bool,
@@ -550,9 +732,19 @@ impl Session<'_> {
         offer: Option<PredictionOffer>,
         peer_attempt: Option<usize>,
     ) -> Result<Feedback> {
-        let update = PredictionUpdate { round: self.round, can_burst, offer, role_hint, plan_hash: self.plan_hash.clone() };
+        self.signal_update(can_burst, role_hint, offer, peer_attempt, None).await
+    }
+
+    async fn signal_update(
+        &self, can_burst: bool, role_hint: Option<PredictionRole>, offer: Option<PredictionOffer>,
+        peer_attempt: Option<usize>, forecast: Option<DualForecast>,
+    ) -> Result<Feedback> {
+        let supports_dual = can_burst && matches!(self.signal,
+            Signal::Room { supports_dual: true, .. } | Signal::Member { supports_dual: true, .. });
+        let update = PredictionUpdate { round: self.round, can_burst, offer, role_hint, plan_hash: self.plan_hash.clone(),
+            dual: supports_dual.then_some(DualPrediction { forecast }) };
         match &self.signal {
-            Signal::Member { profile, peer, boot } => {
+            Signal::Member { profile, peer, boot, .. } => {
                 let reply = self.client.prediction(profile, *boot, self.path.mapped.into(), update).await?;
                 let offer = if let Some(attempt) = peer_attempt {
                     reply.peer_offer(&profile.pair.network, peer, self.target.into(), &profile.pair.mode, attempt)?
@@ -560,14 +752,19 @@ impl Session<'_> {
                 } else {
                     None
                 };
-                Ok(Feedback { senders: reply.senders, offer })
+                let forecast = if let Some(attempt) = peer_attempt {
+                    reply.peer_forecast(&profile.pair.network, peer, self.target.into(), &profile.pair.mode, attempt)?.cloned()
+                } else { None };
+                let dual = supports_dual && reply.supports_dual();
+                Ok(Feedback { senders: reply.senders, offer, dual, forecast })
             }
-            Signal::Room { state, slot } => {
+            Signal::Room { state, slot, .. } => {
                 let room = state["Room"].as_str().context("配对房间编号缺失")?;
                 let response = self.client.room(room, &update.room_message(state)).await?;
                 let reply = RoomPredictionReply::read(state, &response, self.round, *slot)?;
                 let offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
-                Ok(Feedback { senders: reply.senders, offer })
+                let forecast = peer_attempt.and_then(|attempt| reply.forecasts.as_ref()?.get(attempt)?.clone());
+                Ok(Feedback { senders: reply.senders, offer, dual: supports_dual && reply.forecasts.is_some(), forecast })
             }
         }
     }
@@ -597,8 +794,8 @@ impl Session<'_> {
         let can_burst = estimate.is_some_and(|e| e.budget().is_some());
         let role_hint = estimate.and_then(Estimate::role_hint);
         self.trace.stage(if can_burst { "offer_sender_role" } else { "offer_dial_only" });
-        let Some(senders) = self
-            .poll(can_burst, role_hint, PLAN_WAIT, None, |reply| reply.senders)
+        let Some((senders, dual)) = self
+            .poll(can_burst, role_hint, PLAN_WAIT, None, |reply| reply.senders.map(|senders| (senders, reply.dual)))
             .await?
         else {
             self.trace.close("plan_timeout");
@@ -620,23 +817,87 @@ impl Session<'_> {
         ensure!(can_burst || !senders.contains(&local_slot), "协调器分配了本端无法执行的发送角色");
         self.trace.stage("plan_confirmed");
         if senders.is_empty() {
+            if estimate.is_some_and(|estimate| matches!(estimate.regime, NatRegime::Random | NatRegime::BoundedRandom { .. })) {
+                self.trace.ipv4_guidance();
+            }
             self.trace.close("neither_can_burst");
         }
-        Ok(Some(SenderPlan { senders, local_slot, can_burst, role_hint }))
+        Ok(Some(SenderPlan { senders, local_slot, can_burst, role_hint, dual }))
+    }
+
+    async fn prepare_dual(&self, plan: &SenderPlan, sender: bool, attempt: usize) -> Result<DualAttempt> {
+        if !plan.dual {
+            return Ok(DualAttempt::Normal);
+        }
+        if sender {
+            let forecast = self.poll(plan.can_burst, plan.role_hint, DUAL_FORECAST_WAIT, Some(attempt), |reply| reply.forecast)
+                .await?.context("等待对端双端预测预报超时")?;
+            if let Some(drift) = forecast.drift {
+                self.trace.dual_drift(attempt, drift);
+                return Ok(DualAttempt::Deferred);
+            }
+            let Some(port) = forecast.ports.first().copied() else {
+                self.trace.stage("dual_forecast_declined");
+                return Ok(DualAttempt::Normal);
+            };
+            self.trace.stage("dual_forecast_used");
+            return Ok(DualAttempt::Burst(SocketAddrV4::new(*self.target.ip(), port)));
+        }
+        let PortForecast { ports, leases, drift } = time::timeout(DUAL_FORECAST_WAIT / 2, forecast_ports(self.path, self.stop))
+            .await.ok().flatten().unwrap_or_default();
+        let enabled = !ports.is_empty();
+        self.signal_update(plan.can_burst, plan.role_hint, None, None,
+                           Some(DualForecast { attempt: attempt as u8, ports, drift })).await?;
+        if let Some(drift) = drift {
+            self.trace.dual_drift(attempt, drift);
+            Ok(DualAttempt::Deferred)
+        } else if enabled {
+            self.trace.stage("dual_forecast_sent");
+            Ok(DualAttempt::Dial { _leases: leases })
+        } else {
+            self.trace.stage("dual_forecast_declined");
+            Ok(DualAttempt::Normal)
+        }
     }
 
     async fn run(&self, estimate: Option<Estimate>) -> Result<Option<TcpStream>> {
-        let Some(SenderPlan { senders, local_slot, can_burst, role_hint }) = self.plan(estimate.as_ref()).await? else { return Ok(None); };
+        let Some(plan) = self.plan(estimate.as_ref()).await? else { return Ok(None); };
+        if plan.senders.is_empty() && self.trace.random_rechecked() && matches!(self.signal, Signal::Room { .. }) {
+            // Native first contact already tried the coordinated registered endpoints before prediction.
+            self.trace.stage("ipv4_no_reliable_model");
+            anyhow::bail!("重复观测的 IPv4 端口映射没有可用预测候选。可启用双方公网 IPv6 或在一端配置端口转发");
+        }
         let mut last_error = None;
-        let attempts = senders.len();
-        for (attempt, sender) in senders.into_iter().enumerate() {
+        let mut previous_middle = None;
+        let attempts = plan.senders.len();
+        let mut deferred = 0;
+        for (attempt, &sender) in plan.senders.iter().enumerate() {
             let next = time::Instant::now() + ATTEMPT_WINDOW;
-            self.trace.attempt(attempt, if sender == local_slot { "burst" } else { "dial" });
-            let result = if sender == local_slot {
-                let estimate = estimate.as_ref().context("TCP 预测没有本机画像")?;
-                self.burst(estimate, attempt as u8).await
+            let sending = sender == plan.local_slot;
+            self.trace.attempt(attempt, if sending { "burst" } else { "dial" });
+            let operation = async {
+                let dual = self.prepare_dual(&plan, sending, attempt).await?;
+                if matches!(&dual, DualAttempt::Deferred) {
+                    deferred += 1;
+                    return Ok(None);
+                }
+                if sending {
+                    let estimate = estimate.as_ref().context("TCP 预测没有本机画像")?;
+                    if let DualAttempt::Burst(target) = dual {
+                        let scoped = Self { target, ..self.clone() };
+                        scoped.burst(estimate, attempt as u8, &mut previous_middle, true).await
+                    } else {
+                        self.burst(estimate, attempt as u8, &mut previous_middle, false).await
+                    }
+                } else {
+                    let aligned = matches!(&dual, DualAttempt::Dial { .. });
+                    self.dial(plan.can_burst, plan.role_hint, attempt, aligned).await
+                }
+            };
+            let result = if plan.dual {
+                time::timeout_at(next, operation).await.unwrap_or_else(|_| Err(anyhow::anyhow!("双端预测尝试超时")))
             } else {
-                self.dial(can_burst, role_hint, attempt).await
+                operation.await
             };
             match result {
                 Ok(Some(stream)) => return Ok(Some(stream)),
@@ -652,8 +913,14 @@ impl Session<'_> {
                     }
                 }
             }
-            if attempt + 1 < attempts {
+            if attempt + 1 < attempts && !self.trace.dual_attempt_deferred(attempt) {
                 time::sleep_until(next).await;
+            }
+        }
+        if deferred != 0 && deferred == attempts {
+            self.trace.stop_dual_prediction();
+            if matches!(self.signal, Signal::Room { .. }) {
+                anyhow::bail!("双端 IPv4 出口端口分配漂移，已停止本轮候选探测。可启用双方公网 IPv6 或在一端配置端口转发");
             }
         }
         if let Some(error) = last_error { return Err(error); }
@@ -669,21 +936,33 @@ impl Session<'_> {
             _ = self.stop.cancelled() => return Ok(false),
             plan = self.plan(estimate) => plan?,
         };
-        let Some(SenderPlan { senders, local_slot, can_burst, role_hint }) = plan else { return Ok(false); };
+        let Some(plan) = plan else { return Ok(false); };
+        let (can_burst, role_hint) = (plan.can_burst, plan.role_hint);
         let timing = RawMemberTiming::for_mode(mode);
-        if senders.is_empty() {
+        if plan.senders.is_empty() {
             return self.dial_registered_peer(engine, running, n, timing.round, isolated).await;
         }
         let mut result = Ok(false);
-        let attempts = senders.len();
-        for (attempt, sender) in senders.into_iter().enumerate() {
+        let attempts = plan.senders.len();
+        let mut deferred = 0;
+        for (attempt, &sender) in plan.senders.iter().enumerate() {
             let next = time::Instant::now() + timing.round;
-            self.trace.attempt(attempt, if sender == local_slot { "burst" } else { "dial" });
+            let sending = sender == plan.local_slot;
+            self.trace.attempt(attempt, if sending { "burst" } else { "dial" });
             let _mimic_events = isolated.filter(|_| mode == "mimic").map(|receiver| raw_member::AttemptLog::new(
                 &receiver.control, self.target.into(), &self.trace, attempt,
             ));
             let mut fresh = None;
-            let operation = async { if sender == local_slot {
+            let mut target = self.target;
+            let operation = async {
+                let dual = self.prepare_dual(&plan, sending, attempt).await?;
+                if matches!(&dual, DualAttempt::Deferred) {
+                    deferred += 1;
+                    return Ok(false);
+                }
+                let aligned = !matches!(&dual, DualAttempt::Normal);
+                if let DualAttempt::Burst(anticipated) = &dual { target = *anticipated; }
+                if sending {
                 // The router may retain the previous member tuple even after the
                 // local receiver and helper have been replaced. Use a distinct
                 // STUN-bound sender port so the middle SYN allocates a new mapping.
@@ -695,7 +974,7 @@ impl Session<'_> {
                     running.raw_sender_recovery.replacement(self.path, self.target.into()).await? {
                     self.trace.stage("prepare_fresh_sender");
                     let path = ObservedPath::new(observed.local, observed.mapped, observed.observer).context("无有效的恢复发送端映射")?;
-                    let receiver = observed.recovery_receiver(engine, mode, self.target.into()).await?;
+                    let receiver = observed.recovery_receiver(engine, mode, target.into()).await?;
                     Some((path, observed, receiver))
                 } else { None };
                 let (replacement, receiver) = match &mut recovery {
@@ -717,20 +996,20 @@ impl Session<'_> {
                 }
                 let _capture = (mode == "faketcp").then(|| wire::Watch::open(
                     self.components, path.local, *self.target.ip(),
-                    wire::PeerPorts::Burst(self.target.port()), &self.trace, attempt,
+                    wire::PeerPorts::Burst(target.port()), &self.trace, attempt,
                 )).flatten();
-                let punch = RawPunch { mode, path, peer: self.target.into(), client: false, fake: fresh.as_deref(),
-                    control: control.as_ref(), member: true, trace: &self.trace, attempt, stop: self.stop };
+                let punch = RawPunch { mode, path, peer: target.into(), client: false, fake: fresh.as_deref(),
+                    control: control.as_ref(), member: true, dual: aligned, trace: &self.trace, attempt, stop: self.stop };
                 StunLease::during(observation, path.addresses(), next,
                     |status| self.trace.stun_lease(status), async { Ok(()) }, |_| async {
                         let sample = async {
                             let registered = path.mapped.port();
                             let worker = match &fresh {
-                                Some(mapping) => Some(mapping.prepare_temporary_sender(self.target.into()).await?),
+                                Some(mapping) => Some(mapping.prepare_temporary_sender(target.into()).await?),
                                 None => None,
                             };
                             let first = punch.candidates_on(engine, entry, estimate, registered, worker).await;
-                            if mode == "tcpraw" && (matches!(&first, Ok((_, false)))
+                            if !aligned && mode == "tcpraw" && (matches!(&first, Ok((_, false)))
                                 || first.as_ref().is_err_and(|error| error.is::<MissingFirstAnchor>()))
                             {
                                 self.trace.stage("resample_anchors");
@@ -739,7 +1018,7 @@ impl Session<'_> {
                             first
                         };
                         let sampled = time::timeout(RAW_MEMBER_OFFER_WAIT, sample).await;
-                        let ports = match sampled {
+                        let mut ports = match sampled {
                             Ok(Ok((ports, true))) => ports,
                             Ok(Ok((_, false))) => { self.trace.stage("anchors_incomplete"); Vec::new() },
                             Ok(Err(error)) if error.is::<ExitChanged>() => return Err(error),
@@ -754,6 +1033,7 @@ impl Session<'_> {
                             Ok(Err(error)) => { self.trace.stage("anchors_failed"); self.trace.error(&error); Vec::new() },
                             Err(_) => { self.trace.stage("anchor_sample_timeout"); Vec::new() },
                         };
+                        if aligned { ports.truncate(1); }
                         let sampled = !ports.is_empty();
                         self.trace.ports(attempt, &ports);
                         let offer = PredictionOffer { attempt: attempt as u8, ports };
@@ -781,7 +1061,7 @@ impl Session<'_> {
                         // FakeTCP's burst worker is already the server for this round.
                         // A normal dial could replace it with a worker in another role.
                         if let Some(receiver) = isolated {
-                            receiver.control.punch(self.target.into(), &running.member_greeting(n.profile.as_ref().unwrap())?).await?;
+                            receiver.control.punch(target.into(), &running.member_greeting(n.profile.as_ref().unwrap())?).await?;
                             if mode == "mimic" && attempt + 1 == attempts {
                                 return Ok(tokio::select! {
                                     result = wait_for_member_link(running, next, None) => result,
@@ -792,7 +1072,7 @@ impl Session<'_> {
                                 });
                             }
                         } else if mode != "faketcp" {
-                            let _ = engine.dial_reserved(&n.id, self.target.into(), running).await;
+                            let _ = engine.dial_reserved(&n.id, target.into(), running).await;
                         }
                         Ok(wait_for_member_link(running, next, None).await)
                     }).await
@@ -808,8 +1088,12 @@ impl Session<'_> {
                 };
                 StunLease::during(self.observation, self.path.addresses(), next,
                     |status| self.trace.stun_lease(status), offer, |ports| async {
-                        let Some(ports) = ports else { self.trace.close("offer_timeout"); return Ok(false); };
+                        let Some(mut ports) = ports else { self.trace.close("offer_timeout"); return Ok(false); };
                         if ports.is_empty() { self.trace.close("empty_offer"); return Ok(false); }
+                        if aligned {
+                            ports.truncate(1);
+                            if attempt > 0 { time::sleep(Duration::from_millis(45)).await; }
+                        }
                         self.trace.ports(attempt, &ports);
                         self.trace.stage("candidate_connect");
                         self.dial_raw(engine, running, n, attempt, ports, next, timing.mesh, isolated, attempt + 1 == attempts).await
@@ -825,7 +1109,7 @@ impl Session<'_> {
             };
             if let Some(mapping) = fresh {
                 let route = if matches!(outcome, Ok(true)) && !self.stop.is_cancelled() {
-                    let target = SocketAddr::V4(self.target);
+                    let target = SocketAddr::V4(target);
                     running.peer.lock().unwrap().as_ref().and_then(|peer| {
                         peer.routes.values().find(|route| {
                             route.verified && route.endpoint == target && !route.cancel.is_cancelled()
@@ -849,13 +1133,14 @@ impl Session<'_> {
                 Err(error) => { self.trace.error(&error); result = Err(error); },
                 Ok(false) => {},
             }
-            if attempt + 1 < attempts {
+            if attempt + 1 < attempts && !self.trace.dual_attempt_deferred(attempt) {
                 tokio::select! {
                     _ = self.stop.cancelled() => return Ok(false),
                     linked = wait_for_member_link(running, next, None) => if linked { return Ok(true); },
                 }
             }
         }
+        if deferred != 0 && deferred == attempts { self.trace.stop_dual_prediction(); }
         result
     }
 
@@ -1013,14 +1298,23 @@ impl Session<'_> {
         Ok(false)
     }
 
-    async fn burst(&self, estimate: &Estimate, attempt: u8) -> Result<Option<TcpStream>> {
+    async fn burst(&self, estimate: &Estimate, attempt: u8, previous_middle: &mut Option<u16>, dual: bool) -> Result<Option<TcpStream>> {
         let n = usize::from(attempt);
         let publish = |ports| async move {
             time::timeout(PUBLISH_WAIT, self.signal(true, estimate.role_hint(), Some(PredictionOffer { attempt, ports }), None)).await??;
             Ok::<_, anyhow::Error>(())
         };
         self.trace.stage("burst");
-        let (burst, _watch) = match start_burst(self.path, self.target, false,
+        let options = BurstOptions {
+            local_ip: *self.path.local.ip(), align_pool: estimate.pools,
+            excluded_ports: [Some(self.path.local.port()), *previous_middle], ..Default::default()
+        };
+        let retry_preopen = attempt > 0 && !dual && !self.target.ip().is_loopback();
+        let exit_hint = if retry_preopen {
+            hops::estimate(*self.path.local.ip(), *self.path.observer.ip(), self.stop).await
+        } else { None };
+        let initial_ttl = retry_preopen.then_some(exit_hint.unwrap_or(hops::UNKNOWN_HOPS_TTL));
+        let (burst, _watch) = match start_burst(self.path, self.target, options, initial_ttl,
             Some((self.components.to_owned(), self.trace.clone(), n)), self.stop).await {
             Ok(burst) => burst,
             Err(error) => {
@@ -1030,6 +1324,8 @@ impl Session<'_> {
                 return Err(error);
             }
         };
+        if let Some(initial) = burst.initial_middle_ttl { self.trace.preopen(n, exit_hint, initial); }
+        *previous_middle = Some(burst.local_ports.1);
         let local = SocketAddrV4::new(*self.path.local.ip(), burst.local_ports.1).into();
         let mut handoff = std::pin::pin!(Some(async {
             let result = async { handover(burst.middle.into_socket()?, OPEN_WAIT, self.stop).await }.await;
@@ -1055,7 +1351,7 @@ impl Session<'_> {
             observation = &mut anchors => observation,
         };
         let mut failed_member_anchors = false;
-        let ports = match observation {
+        let mut ports = match observation {
             Ok(o) => {
                 self.trace.anchors(n, o);
                 if matches!(self.signal, Signal::Member { .. }) && o.p2.is_none() {
@@ -1074,6 +1370,7 @@ impl Session<'_> {
                 Vec::new()
             }
         };
+        if dual { ports.truncate(1); }
         self.trace.ports(n, &ports);
         if let Some(stream) = connected {
             self.trace.stage(if publish(ports).await.is_ok() { "offer_published" } else { "offer_signal_failed" });
@@ -1103,7 +1400,7 @@ impl Session<'_> {
         finish_native_offer(handoff, failed_member_anchors, &self.trace, publish(ports)).await
     }
 
-    async fn dial(&self, can_burst: bool, role_hint: Option<PredictionRole>, attempt: usize) -> Result<Option<TcpStream>> {
+    async fn dial(&self, can_burst: bool, role_hint: Option<PredictionRole>, attempt: usize, dual: bool) -> Result<Option<TcpStream>> {
         self.trace.stage("await_candidates");
         let ready_by = time::Instant::now() + OFFER_WAIT;
         let offer = self.poll(can_burst, role_hint, OFFER_WAIT, Some(attempt), |r| r.offer.map(|o| o.ports));
@@ -1113,12 +1410,12 @@ impl Session<'_> {
             ready_by,
             |status| self.trace.stun_lease(status),
             offer,
-            |ports| self.dial_offer(attempt, ports),
+            |ports| self.dial_offer(attempt, ports, dual),
         ).await
     }
 
     async fn dial_offer(
-        &self, attempt: usize, ports: Option<Vec<u16>>,
+        &self, attempt: usize, ports: Option<Vec<u16>>, dual: bool,
     ) -> Result<Option<TcpStream>> {
         let Some(ports) = ports else {
             self.trace.close("offer_timeout");
@@ -1130,16 +1427,20 @@ impl Session<'_> {
             return Ok(None);
         }
         self.trace.stage("candidate_connect");
-        for &port in &ports {
-            self.trace.socket(attempt, self.path.local.into(), SocketAddrV4::new(*self.target.ip(), port).into(), "listed", None);
+        let local = if dual { SocketAddrV4::new(*self.path.local.ip(), 0) } else { self.path.local };
+        let ports = if dual { &ports[..1] } else { &ports };
+        for &port in ports {
+            self.trace.socket(attempt, local.into(), SocketAddrV4::new(*self.target.ip(), port).into(), "listed", None);
         }
-        let _watch = wire::Watch::open(
-            self.components, self.path.local, *self.target.ip(),
-            wire::PeerPorts::Candidates(&ports), &self.trace, attempt,
-        );
+        let _watch = if dual { None } else { wire::Watch::open(
+            self.components, local, *self.target.ip(),
+            wire::PeerPorts::Candidates(ports), &self.trace, attempt,
+        ) };
         let trace = self.trace.clone();
-        let stream = dial_candidates_observed(&ports, (*self.target.ip()).into(), self.path.local.into(),
-            DialOptions { reuse_address: true, ..Default::default() }, self.stop,
+        let mut options = DialOptions { reuse_address: !dual, ..Default::default() };
+        if dual && attempt > 0 { options.initial_delay += Duration::from_millis(45); }
+        let stream = dial_candidates_observed(ports, (*self.target.ip()).into(), local.into(),
+            options, self.stop,
             move |src, dst, stage, err| trace.socket(attempt, src, dst, stage, err)).await?;
         Ok(Some(stream))
     }
@@ -1172,7 +1473,7 @@ impl Engine {
         let result = tokio::select! {
             _ = stop.cancelled() => return,
             _ = entry.retired.cancelled() => return,
-            result = entry.estimate(path, stop, None) => result,
+            result = entry.estimate(path, stop, None, None) => result,
         };
         if result.is_err_and(|error| error.is::<ExitChanged>()) {
             self.tcp_prediction.retire(&entry);
@@ -1247,7 +1548,7 @@ impl Engine {
                     let observation = mapping.as_ref().map_or(&running.tcp_observation, |mapping| mapping.observation());
                     StunLease::during(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
                         |status| trace.stun_lease(status), async { Ok(()) }, |_| self.raw_host_candidates(RawPunch {
-                            mode, path, peer, client: false, fake: None, control: None, member: false, trace, attempt: 0, stop,
+                            mode, path, peer, client: false, fake: None, control: None, member: false, dual: false, trace, attempt: 0, stop,
                         }, report.port())).await
                 }
                 None => Err(anyhow::anyhow!("当前监听端口缺少同源 TCP STUN 观测")),
@@ -1344,7 +1645,7 @@ impl Engine {
         let RawPunch { path, stop, trace, .. } = punch;
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let sample = async {
-            let estimate = entry.estimate(path, stop, Some(trace)).await?;
+            let estimate = entry.estimate(path, stop, Some(trace), None).await?;
             let (ports, tail) = punch.candidates(self, &entry, estimate.as_ref(), registered).await?;
             ensure!(!ports.is_empty(), "{}", if estimate.is_none() {
                 "TCP STUN 热身缺少足够的有效锚点样本"
@@ -1372,7 +1673,7 @@ impl Engine {
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let sample = async {
             if path.local == path.mapped { return Ok(None); }
-            let estimate = entry.estimate(path, stop, None).await?;
+            let estimate = entry.estimate(path, stop, None, None).await?;
             // Only the head observation is ordered with respect to the native SYN.
             // The helper's control acknowledgement alone cannot timestamp a tail anchor.
             let local = SocketAddrV4::new(*path.local.ip(), 0);
@@ -1436,11 +1737,13 @@ impl Engine {
             trace.close("egress_failed");
         })?;
         let entry = self.tcp_prediction.entry(egress);
+        let alternate = self.current(id).and_then(|network|
+            network.config.read().unwrap().settings.tcp_nat_alternate(path.observer, *target.ip()));
         let session = Session {
             trace: trace.clone(),
             components: &self.components,
             client,
-            signal: Signal::Room { state, slot: if owner { 0 } else { 1 } },
+            signal: Signal::Room { state, slot: if owner { 0 } else { 1 }, supports_dual: false },
             round,
             plan_hash: state["ProbeHash"].as_str().map(str::to_owned),
             path,
@@ -1453,7 +1756,8 @@ impl Engine {
             _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(None); },
             result = async {
                 trace.stage("warmup");
-                session.run(entry.estimate(path, stop, Some(&trace)).await?).await
+                let estimate = entry.estimate(path, stop, Some(&trace), alternate).await?;
+                session.enable_dual(estimate.as_ref()).run(estimate).await
             } => result,
         };
         if result.as_ref().is_err_and(|error| error.is::<ExitChanged>()) {
@@ -1482,6 +1786,7 @@ impl Engine {
         path: ObservedPath,
         target: SocketAddr,
         trace: &Trace,
+        supports_dual: bool,
         request: &CancellationToken,
     ) -> Result<bool> {
         let network = running.config.read().unwrap().clone();
@@ -1515,7 +1820,7 @@ impl Engine {
             trace: trace.clone(),
             components: &self.components,
             client,
-            signal: Signal::Member { profile, peer: &peer, boot: running.boot },
+            signal: Signal::Member { profile, peer: &peer, boot: running.boot, supports_dual },
             round,
             plan_hash: (network.settings.tcp_stun.len() == 1).then(|| ProbePlan::new(&profile.pair.mode, path.observer.into()).hash()).transpose()?,
             path,
@@ -1527,14 +1832,16 @@ impl Engine {
             trace.stage("warmup");
             let estimate = tokio::select! {
                 _ = stop.cancelled() => return Ok(false),
-                result = entry.estimate(path, &stop, Some(trace)) => result?,
+                result = entry.estimate(path, &stop, Some(trace), network.settings.tcp_nat_alternate(path.observer, *target.ip())) => result?,
             };
+            let session = session.enable_dual(estimate.as_ref());
             if conwu_core::code::raw_tcp_mode(mode) {
                 let connected = session.run_raw(self, running, &network, &entry, estimate.as_ref(), None).await?;
                 if connected {
                     trace.stage("mesh_authenticated");
                     trace.close("success");
                 } else {
+                    if trace.used_candidates() { trace.stream_fallback_guidance(); }
                     trace.close(if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
                         else if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
                 }
@@ -1659,6 +1966,7 @@ struct RawPunch<'a> {
     fake: Option<&'a crate::native_map::Mapping>,
     control: Option<&'a crate::raw::Control>,
     member: bool,
+    dual: bool,
     trace: &'a Trace,
     attempt: usize,
     stop: &'a CancellationToken,
@@ -1699,7 +2007,8 @@ impl RawPunch<'_> {
             RawProbe::Carrier(control)
         };
         trace.stage("anchor_burst");
-        let [first, last] = egress.reserve_raw_anchors(path.local).inspect_err(|_| trace.stage("adjacent_ports_unavailable"))?;
+        let [first, last] = egress.reserve_raw_anchors(path.local, estimate.and_then(|estimate| estimate.pools))
+            .inspect_err(|_| trace.stage("adjacent_ports_unavailable"))?;
         let ports = (first.port(), path.local.port(), last.port());
         trace.local_ports(attempt, ports);
         ensure!(!stop.is_cancelled(), "原始 TCP 三连发已取消");
@@ -1755,7 +2064,13 @@ impl RawPunch<'_> {
         trace.anchors(attempt, observation);
         trace.burst_timing(attempt, timing, span);
         trace.socket(attempt, path.local.into(), peer, "syn_confirmed_by_helper", None);
-        let ports = rank_raw_candidates(path, observation, estimate, registered, timing);
+        let ports = if self.dual && observation.p2.is_some()
+            && timing.alpha().is_some_and(|alpha| (0.0..=1.0).contains(&alpha))
+        {
+            estimate.map(|estimate| estimate.candidates(observation)).unwrap_or_default()
+        } else {
+            rank_raw_candidates(path, observation, estimate, registered, timing)
+        };
         Ok((ports, observation.p2.is_some()))
     }
 }

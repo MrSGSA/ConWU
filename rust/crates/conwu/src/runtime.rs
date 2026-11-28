@@ -2403,6 +2403,7 @@ impl Engine {
         let peer_boot = state["PeerBoot"].as_str().and_then(|id| id.parse().ok());
         if !running.reconnect.lock().unwrap().begin(round, peer_boot, &request) { return true; }
         let predicts = state["TcpPrediction"] == true;
+        let supports_dual = state["TcpDual"].as_u64() == Some(1);
         let path = prediction.filter(|_| predicts);
         let private = (isolated_raw && prediction.is_some()).then(|| raw_reconnect.take()).flatten();
         let engine = self.clone();
@@ -2424,11 +2425,14 @@ impl Engine {
                 if running.metrics.read().unwrap().connected { return RoundOutcome::Connected; }
                 if let Some(path) = path {
                     let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
-                    match engine.predict_member_path(&running, &client, path, peer, &trace, &request).await {
+                    match engine.predict_member_path(&running, &client, path, peer, &trace, supports_dual, &request).await {
                         Ok(true) => return RoundOutcome::Connected,
                         Ok(false) => {},
                         Err(error) => tracing::debug!(%round, reason = %crate::logging::redact(&error.to_string()), "成员预测未完成"),
                     }
+                    if trace.dual_prediction_stopped() || trace.repeated_resets()
+                        || trace.random_rechecked() && trace.dialed_registered_endpoint()
+                    { return RoundOutcome::Cooldown; }
                     if trace.native_sampling_failed() { return RoundOutcome::NativeResample; }
                     let registered = trace.dialed_registered_endpoint();
                     if matches!(mode.as_str(), "phantun" | "tcpraw") && (trace.raw_reconnect_timed_out() || registered) {
@@ -2448,13 +2452,16 @@ impl Engine {
                     _ = request.cancelled() => None,
                     _ = tokio::time::sleep(delay) => {
                         let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
-                        Some(match engine.predict_private_raw_member(&running, &client, private, &mode, peer, &trace, predicts, &request).await {
+                        Some(match engine.predict_private_raw_member(&running, &client, private, &mode, peer, &trace, predicts, supports_dual, &request).await {
                             Ok(true) => RoundOutcome::Connected,
                             result => {
                                 if let Err(error) = result {
                                     tracing::debug!(%round, reason = %crate::logging::redact(&error.to_string()), "独立接收器成员重连未完成");
                                 }
-                                if trace.used_candidates() || trace.dialed_registered_endpoint() { RoundOutcome::CandidatesTried }
+                                if trace.dual_prediction_stopped() || trace.repeated_resets()
+                                    || trace.random_rechecked() && trace.dialed_registered_endpoint()
+                                { RoundOutcome::Cooldown }
+                                else if trace.used_candidates() || trace.dialed_registered_endpoint() { RoundOutcome::CandidatesTried }
                                 else { RoundOutcome::Resample }
                             }
                         })

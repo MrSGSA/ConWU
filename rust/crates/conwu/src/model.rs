@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use conwu_core::{crypto as c, identity::Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -136,6 +136,9 @@ impl Settings {
         for server in &self.tcp_stun {
             crate::discovery::validate_endpoint(server)?;
         }
+        if let Some(observer) = self.extra.get("tcpNatAlternateObserver").filter(|value| !value.is_null()) {
+            crate::discovery::tcp_nat::validate_alternate(observer.as_str().context("TCP NAT 对照观察器需要 IPv4:端口")?)?;
+        }
         for gateway in &self.pkarr_gateways {
             let url = url::Url::parse(gateway)?;
             ensure!(
@@ -176,6 +179,12 @@ impl Settings {
     }
     pub fn existing_only(&self) -> bool {
         self.connection_source == "existing" || !self.manual_endpoint.is_empty()
+    }
+    pub(crate) fn tcp_nat_alternate(&self, primary: std::net::SocketAddrV4, peer: std::net::Ipv4Addr) -> Option<std::net::SocketAddrV4> {
+        let text = self.extra.get("tcpNatAlternateObserver")?.as_str()?;
+        let alternate = crate::discovery::tcp_nat::validate_alternate(text).ok()?;
+        // Only stop prediction if the controlled observation covers the actual destination IP.
+        (*alternate.ip() == peer && primary.ip() != alternate.ip() && primary.port() == alternate.port()).then_some(alternate)
     }
     pub fn approved(&self, profile: &Profile, name: &str, entries: &[Entry]) -> Value {
         json!({"PathSelection":self.path_selection,"ConnectionSource":self.connection_source,"Entries":entries.iter().map(|e|json!({"PeerSlot":profile.member.slot,"Source":e.source})).collect::<Vec<_>>(),"EntryRefreshSeconds":self.entry_refresh_seconds,

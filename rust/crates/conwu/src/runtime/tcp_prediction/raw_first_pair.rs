@@ -54,12 +54,14 @@ impl Engine {
         let SocketAddr::V4(target) = peer else { anyhow::bail!("首配角色协商需要 IPv4 对端"); };
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
         let id = match side { Participant::Host(id) | Participant::Guest(id, ..) => id };
+        let alternate = self.current(id).and_then(|network|
+            network.config.read().unwrap().settings.tcp_nat_alternate(path.observer, *target.ip()));
         let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode).for_network(id);
         let mut log = RoundLog::new(trace.clone(), &self.events);
         if mode == "mimic" { log.watch_mimic(&self.components, path.local.into(), peer); }
         let session = Session {
             trace: trace.clone(), components: &self.components, client,
-            signal: Signal::Room { state, slot: u8::from(guest) }, round,
+            signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
             plan_hash: Some(plan.hash()?), path, observation, target, stop,
         };
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
@@ -86,7 +88,7 @@ impl Engine {
                     Participant::Host(_) => None,
                 };
                 trace.stage("warmup");
-                let estimate = entry.estimate(path, stop, Some(&trace)).await?;
+                let estimate = entry.estimate(path, stop, Some(&trace), alternate).await?;
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
                     Participant::Guest(_, observed, _) if mode != "faketcp" => {
@@ -107,11 +109,13 @@ impl Engine {
                     Participant::Host(_) => self.raw_controls.lock().unwrap().get(&(mode.into(), path.local.port()))
                         .is_some_and(|c| c.source == SocketAddr::V4(path.local) && c.confirms_syn),
                 };
-                let selection = session.plan(estimate.as_ref().filter(|_| sender_ready)).await?;
+                let prediction = estimate.as_ref().filter(|_| sender_ready);
+                let session = session.enable_dual(prediction);
+                let selection = session.plan(prediction).await?;
                 let Some(plan) = selection.filter(|plan| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
-                    return match (side, receiver.as_mut()) {
+                    let registered = match (side, receiver.as_mut()) {
                         (Participant::Host(id), _) => self.punch_unpaired(id, peer, None).await.map(|()| None),
                         (Participant::Guest(_, _, request), Some(prepared)) => {
                             self.join_receiver_candidates(prepared, &trace, &mut None, state,
@@ -120,13 +124,30 @@ impl Engine {
                         (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
                             vec![peer], request, stop, &trace, 0, reflexive.as_mut()).await.map(Some),
                     };
+                    if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
+                        trace.stage("ipv4_no_reliable_model");
+                        anyhow::bail!("登记端点未完成配对，重复观测也未得到可用的 IPv4 预测候选。可启用双方公网 IPv6 或在一端配置端口转发");
+                    }
+                    return registered;
                 };
+                let mut deferred = 0;
                 for (attempt, &sender) in plan.senders.iter().enumerate() {
                     let burst = sender == plan.local_slot;
                     trace.attempt(attempt, if burst { "burst" } else { "dial" });
                     let deadline = time::Instant::now() + Duration::from_secs(12);
-                    let step = session.first_pair_attempt(self, side, state, mode, &entry,
-                        estimate.as_ref(), &plan, burst, attempt, receiver.as_mut(), reflexive.as_mut());
+                    let step = async {
+                        let dual = session.prepare_dual(&plan, burst, attempt).await?;
+                        if matches!(&dual, DualAttempt::Deferred) {
+                            deferred += 1;
+                            return Ok(None);
+                        }
+                        let scoped = if let DualAttempt::Burst(target) = &dual {
+                            Some(Session { target: *target, ..session.clone() })
+                        } else { None };
+                        scoped.as_ref().unwrap_or(&session).first_pair_attempt(self, side, state, mode, &entry,
+                            estimate.as_ref(), &plan, burst, !matches!(&dual, DualAttempt::Normal),
+                            attempt, receiver.as_mut(), reflexive.as_mut()).await
+                    };
                     match time::timeout_at(deadline, step).await {
                         Ok(Ok(joined @ Some(_))) => return Ok(joined),
                         Ok(Ok(None)) => {}
@@ -134,7 +155,13 @@ impl Engine {
                         Ok(Err(error)) => return Err(error),
                         Err(_) => trace.close("attempt_deadline"),
                     }
-                    if attempt + 1 < plan.senders.len() { time::sleep_until(deadline).await; }
+                    if attempt + 1 < plan.senders.len() && !trace.dual_attempt_deferred(attempt) {
+                        time::sleep_until(deadline).await;
+                    }
+                }
+                if deferred != 0 && deferred == plan.senders.len() {
+                    trace.stop_dual_prediction();
+                    anyhow::bail!("双端 IPv4 出口端口分配漂移，已停止本轮候选探测。可启用双方公网 IPv6 或在一端配置端口转发");
                 }
                 Ok(None)
             });
@@ -157,7 +184,7 @@ impl Engine {
 impl Session<'_> {
     async fn first_pair_attempt(
         &self, engine: &Arc<Engine>, side: Participant<'_>, state: &Value, mode: &str,
-        entry: &CachedEgress, estimate: Option<&Estimate>, plan: &SenderPlan, burst: bool, attempt: usize,
+        entry: &CachedEgress, estimate: Option<&Estimate>, plan: &SenderPlan, burst: bool, dual: bool, attempt: usize,
         receiver: Option<&mut CandidateReceiver>,
         reflexive: Option<&mut ReflexiveSyns>,
     ) -> Result<Option<Joined>> {
@@ -176,16 +203,17 @@ impl Session<'_> {
             }
             let punch = RawPunch {
                 mode, path: self.path, peer, client: guest.is_some(), fake,
-                control: receiver.as_ref().map(|r| &r.control), member: false,
+                control: receiver.as_ref().map(|r| &r.control), member: false, dual,
                 trace, attempt, stop: self.stop,
             };
-            let ports = match punch.candidates_on(engine, entry, estimate, self.path.mapped.port(), attachment.clone()).await {
+            let mut ports = match punch.candidates_on(engine, entry, estimate, self.path.mapped.port(), attachment.clone()).await {
                 Ok((ports, _)) => ports,
                 Err(error) if error.is::<ExitChanged>() => return Err(error),
                 Err(error) => { trace.error(&error); trace.stage("anchors_failed"); Vec::new() }
             };
+            if dual { ports.truncate(1); }
             trace.ports(attempt, &ports);
-            punch_targets = ports.is_empty();
+            punch_targets = ports.is_empty() && !dual;
             self.signal(plan.can_burst, plan.role_hint,
                 Some(PredictionOffer { attempt: attempt as u8, ports }), None).await?;
             trace.stage("offer_published");
@@ -194,10 +222,15 @@ impl Session<'_> {
             }
             vec![peer]
         } else {
-            let offer = self.poll(plan.can_burst, plan.role_hint, RAW_MEMBER_OFFER_WAIT,
+            let mut offer = self.poll(plan.can_burst, plan.role_hint, RAW_MEMBER_OFFER_WAIT,
                 Some(attempt), |reply| reply.offer).await?.context(FirstContact::NoReply { mode: mode.into(), prediction: true })?;
             trace.ports(attempt, &offer.ports);
             trace.stage("offer_received");
+            if dual {
+                ensure!(!offer.ports.is_empty(), FirstContact::NoReply { mode: mode.into(), prediction: true });
+                offer.ports.truncate(1);
+                if attempt > 0 { time::sleep(Duration::from_millis(45)).await; }
+            }
             let mut targets: Vec<_> = offer.ports.into_iter().map(|port| SocketAddr::new(peer.ip(), port)).collect();
             if targets.is_empty() { targets.push(peer); }
             targets

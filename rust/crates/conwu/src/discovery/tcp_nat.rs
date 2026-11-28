@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use tokio::time::{Instant, timeout};
 
 pub(crate) mod filter;
+mod pools;
 
 #[derive(Clone, Copy)]
 struct Observers {
@@ -51,6 +52,15 @@ fn observer(text: &str) -> Result<SocketAddrV4> {
     let address = text.parse().context("TCP STUN 观测端点需要 IPv4:端口")?;
     ensure!(valid(address), "TCP STUN 观测端点无效");
     Ok(address)
+}
+
+pub(crate) fn validate_alternate(text: &str) -> Result<SocketAddrV4> {
+    observer(text)
+}
+
+pub(crate) async fn target_pool_classification(primary: SocketAddrV4, alternate: SocketAddrV4) -> (&'static str, usize) {
+    let evidence = pools::measure(primary, alternate).await;
+    (evidence.verdict(), evidence.sample_count())
 }
 
 fn valid(address: SocketAddrV4) -> bool {
@@ -251,17 +261,29 @@ async fn measure(targets: Observers) -> Report {
 }
 
 pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
+    let (args, check_pools) = match args.split_last() {
+        Some((flag, args)) if flag == "--ecmp" => (args, true),
+        _ => (args, false),
+    };
     let split = args.iter().position(|arg| arg == "--filter");
     let (mapping, filtering) = match split {
         Some(index) => (&args[..index], Some(filter::Settings::parse_args(&args[index + 1..])?)),
         None => (args, None),
     };
-    let report = measure(Observers::parse(mapping)?).await;
+    let observers = Observers::parse(mapping)?;
+    let report = measure(observers).await;
     let mut output = report.json();
     if let Some(settings) = filtering {
         let (results, details) = filter::diagnose(settings, report.local).await;
         output["filtering"] = results;
         output["filteringDetails"] = details;
+    }
+    if check_pools && output["mapping"]["differentIpSamePort"] == "different"
+        && let Some(alternate) = observers.different_ip
+    {
+        let evidence = pools::measure(observers.primary, alternate).await;
+        output["ecmp"] = json!(evidence.verdict());
+        output["ecmpDetails"] = serde_json::to_value(evidence)?;
     }
     Ok(output)
 }

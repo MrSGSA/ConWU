@@ -1,5 +1,6 @@
 //! Synchronous TCP socket preparation and consecutive nonblocking opens.
 
+use super::estimator::LocalPortPools;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
     io,
@@ -22,6 +23,8 @@ pub fn submission_micros() -> u64 {
 pub struct BurstOptions {
     pub local_ip: Ipv4Addr,
     pub prefer_wide_delta_l: bool,
+    pub align_pool: Option<LocalPortPools>,
+    pub excluded_ports: [Option<u16>; 2],
 }
 
 impl Default for BurstOptions {
@@ -29,6 +32,8 @@ impl Default for BurstOptions {
         Self {
             local_ip: Ipv4Addr::UNSPECIFIED,
             prefer_wide_delta_l: false,
+            align_pool: None,
+            excluded_ports: [None; 2],
         }
     }
 }
@@ -45,7 +50,7 @@ impl PreparedBurst {
     pub fn bind(options: BurstOptions) -> io::Result<Self> {
         let local = SocketAddrV4::new(options.local_ip, 0);
         if !options.prefer_wide_delta_l {
-            return Self::bind_adjacent(local);
+            return Self::bind_formal(local, options);
         }
         let mut reserved = Vec::with_capacity(3);
         for _ in 0..3 {
@@ -78,10 +83,10 @@ impl PreparedBurst {
         })
     }
 
-    fn bind_adjacent(local: SocketAddrV4) -> io::Result<Self> {
+    fn bind_formal(local: SocketAddrV4, options: BurstOptions) -> io::Result<Self> {
         let (port, socket) = reserve_port(local)?;
         let seed = SocketAddrV4::new(*local.ip(), port);
-        let mut last_error = match Self::bind_neighbors(seed, socket) {
+        let mut last_error = match Self::bind_neighbors(seed, socket, options) {
             Ok(burst) => return Ok(burst),
             Err(error) => error,
         };
@@ -90,7 +95,7 @@ impl PreparedBurst {
         for delta in (1..=ADJACENT_BLOCKS_PER_SIDE).flat_map(|step| [step * 3, -step * 3]) {
             let burst = PreparedAnchor::offset(seed, delta).and_then(|middle| {
                 let address = SocketAddrV4::new(*seed.ip(), middle.port);
-                Self::bind_neighbors(address, middle.socket)
+                Self::bind_neighbors(address, middle.socket, options)
             });
             match burst {
                 Ok(burst) => return Ok(burst),
@@ -100,9 +105,20 @@ impl PreparedBurst {
         Err(last_error)
     }
 
-    fn bind_neighbors(middle: SocketAddrV4, socket: Socket) -> io::Result<Self> {
-        let first = PreparedAnchor::offset(middle, -1)?;
-        let last = PreparedAnchor::offset(middle, 1)?;
+    fn bind_neighbors(middle: SocketAddrV4, socket: Socket, options: BurstOptions) -> io::Result<Self> {
+        let available = |port| !options.excluded_ports.contains(&Some(port));
+        let unavailable = || io::Error::new(io::ErrorKind::AddrInUse, "TCP 预测端口仍在使用或等待回收");
+        if !available(middle.port()) {
+            return Err(unavailable());
+        }
+        let [first, last] = if let Some(pools) = options.align_pool {
+            PreparedAnchor::around(middle, |port| available(port) && pools.group(port) == pools.group(middle.port()))?
+        } else {
+            if [-1, 1].into_iter().any(|offset| !middle.port().checked_add_signed(offset).is_some_and(available)) {
+                return Err(unavailable());
+            }
+            [PreparedAnchor::offset(middle, -1)?, PreparedAnchor::offset(middle, 1)?]
+        };
         Ok(Self {
             local_ports: (first.port, middle.port(), last.port),
             sockets: [first.socket, socket, last.socket],
@@ -116,12 +132,28 @@ impl PreparedBurst {
     /// Start the first anchor, peer, and last anchor connects in that order.
     /// Every call is attempted, with immediate failures recorded per socket.
     pub fn connect(self, targets: [SocketAddrV4; 3]) -> Burst {
+        self.connect_initial_ttl(targets, None)
+    }
+
+    pub fn connect_initial_ttl(self, targets: [SocketAddrV4; 3], ttl: Option<u8>) -> Burst {
         let addresses = targets.map(SockAddr::from);
+        let middle = &self.sockets[1];
+        let original_ttl = ttl.and_then(|ttl| {
+            let original = middle.ttl_v4().ok()?;
+            middle.set_ttl_v4(u32::from(ttl)).ok()?;
+            Some(original)
+        });
         let started = Instant::now();
-        let results = std::array::from_fn(|idx| {
+        let mut results: [_; 3] = std::array::from_fn(|idx| {
             let error = start_connect(&self.sockets[idx], &addresses[idx]).err();
             (error, submission_micros())
         });
+        // Retransmissions on this socket use its original TTL.
+        if let Some(original) = original_ttl
+            && let Err(error) = middle.set_ttl_v4(original)
+        {
+            results[1].0 = Some(error);
+        }
         let sent_at = Instant::now();
 
         let [(first_error, first_us), (middle_error, middle_us), (last_error, last_us)] = results;
@@ -147,6 +179,7 @@ impl PreparedBurst {
             },
             local_ports: self.local_ports,
             connect_elapsed: sent_at.duration_since(started),
+            initial_middle_ttl: ttl.filter(|_| original_ttl.is_some()),
         }
     }
 }
@@ -239,6 +272,7 @@ pub struct Burst {
     pub local_ports: (u16, u16, u16),
     /// Wall-clock span of the three nonblocking connect calls.
     pub connect_elapsed: Duration,
+    pub initial_middle_ttl: Option<u8>,
 }
 
 fn reserve_port(local: SocketAddrV4) -> io::Result<(u16, Socket)> {
@@ -291,10 +325,36 @@ fn occupied_neighbor_moves_the_formal_burst_to_another_block() -> io::Result<()>
     let [_occupied, middle, last] = burst.sockets;
     drop((middle, last));
 
-    let replacement = PreparedBurst::bind_adjacent(SocketAddrV4::new(ip, port))?;
+    let replacement = PreparedBurst::bind_formal(SocketAddrV4::new(ip, port), BurstOptions::default())?;
     let (l1, l_mid, l2) = replacement.local_ports();
     assert!(l_mid.abs_diff(port) >= 3);
     assert_eq!((l1 + 1, l_mid + 1), (l_mid, l2));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_retry_avoids_the_previous_middle_and_restores_the_socket_ttl() -> io::Result<()> {
+    let ip = Ipv4Addr::LOCALHOST;
+    let previous = PreparedBurst::bind(BurstOptions { local_ip: ip, ..Default::default() })?;
+    let port = previous.local_ports().1;
+    drop(previous);
+    let options = BurstOptions {
+        local_ip: ip,
+        align_pool: Some(LocalPortPools::Parity),
+        excluded_ports: [Some(port), None],
+        ..Default::default()
+    };
+    let prepared = PreparedBurst::bind_formal(SocketAddrV4::new(ip, port), options)?;
+    let (first, middle, last) = prepared.local_ports();
+    assert!(![first, middle, last].contains(&port));
+    assert!(first % 2 == middle % 2 && middle % 2 == last % 2);
+    let original = prepared.sockets[1].ttl_v4()?;
+    let listener = std::net::TcpListener::bind((ip, 0))?;
+    let target = SocketAddrV4::new(ip, listener.local_addr()?.port());
+    let burst = prepared.connect_initial_ttl([target; 3], Some(5));
+    assert_eq!(burst.initial_middle_ttl, Some(5));
+    assert_eq!(burst.middle.socket.ttl_v4()?, original);
     Ok(())
 }
 

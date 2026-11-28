@@ -526,3 +526,25 @@ fn pba_block_ranking_handles_the_domain_boundary() {
         (65528..=65535).filter(|&port| port != 65531).collect()
     );
 }
+#[test]
+fn only_well_separated_translated_ranges_select_a_local_pool_rule() {
+    for rule in [LocalPortPools::Parity, LocalPortPools::ByteXorParity] {
+        let samples: Vec<_> = (0..5).flat_map(|step| {
+            let first = (156 + step) << 8;
+            [first, first + 1].map(|port| (port, 42000 + 9000 * rule.group(port) as u16 + 3 * step))
+        }).collect();
+        assert_eq!(LocalPortPools::infer(&samples), Some(rule));
+        assert_eq!(LocalPortPools::infer(&samples[..6]), None);
+        let preserving: Vec<_> = samples.iter().map(|&(port, _)| (port, port)).collect();
+        assert_eq!(LocalPortPools::infer(&preserving), None);
+    }
+}
+
+#[test]
+fn decreasing_anchor_order_keeps_the_middle_of_the_stride_bracket() {
+    let observation = MappingObservation {
+        l1: 43000, l_mid: 43002, l2: 43004, p1: 42012, p2: Some(42000),
+    };
+    let regime = NatRegime::Strided { beta: PortCoupling::Independent, stride: 3, residuals: vec![0] };
+    assert_eq!(rank_candidates(PortDomain::default(), observation, &regime, 1), [42006]);
+}

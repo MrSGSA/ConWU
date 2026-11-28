@@ -102,6 +102,56 @@ pub struct MappingObservation {
     pub p2: Option<u16>,
 }
 
+/// Source-port partitions learned from two well separated, translated pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalPortPools {
+    Parity,
+    ByteXorParity,
+}
+
+impl LocalPortPools {
+    pub fn group(self, port: u16) -> usize {
+        let key = match self {
+            Self::Parity => port,
+            Self::ByteXorParity => port ^ (port >> 8),
+        };
+        usize::from(key & 1)
+    }
+
+    fn separated(self, samples: &[(u16, u16)], min_members: usize) -> bool {
+        if !samples.iter().any(|&(local, mapped)| local != mapped) {
+            return false;
+        }
+        let mut members = [BTreeSet::new(), BTreeSet::new()];
+        let mut ranges = [(u16::MAX, 0u16); 2];
+        for &(local, mapped) in samples {
+            let group = self.group(local);
+            members[group].insert(local);
+            ranges[group].0 = ranges[group].0.min(mapped);
+            ranges[group].1 = ranges[group].1.max(mapped);
+        }
+        if members.iter().any(|ports| ports.len() < min_members) {
+            return false;
+        }
+        ranges.sort_unstable();
+        let [(lower_min, lower_max), (upper_min, upper_max)] = ranges;
+        let width = (lower_max - lower_min).max(upper_max - upper_min);
+        upper_min.saturating_sub(lower_max) >= width.max(128)
+    }
+
+    pub fn needs_confirmation(samples: &[(u16, u16)]) -> bool {
+        [Self::Parity, Self::ByteXorParity].into_iter().any(|rule| rule.separated(samples, 1))
+    }
+
+    pub fn infer(samples: &[(u16, u16)]) -> Option<Self> {
+        match (Self::Parity.separated(samples, 4), Self::ByteXorParity.separated(samples, 4)) {
+            (true, false) => Some(Self::Parity),
+            (false, true) => Some(Self::ByteXorParity),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NatRegime {
     /// Short consistent spans with a unit step.

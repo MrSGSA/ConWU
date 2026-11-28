@@ -31,6 +31,10 @@ pub(crate) struct Attempt {
     p1: Option<u16>,
     p2: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_preopen: Option<TtlPreopen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    egress_drift: Option<[i32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     burst_times_us: Option<[i64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     burst_alpha: Option<f64>,
@@ -41,6 +45,12 @@ pub(crate) struct Attempt {
     #[serde(skip_serializing_if = "Option::is_none")]
     network_capture: Option<NetworkCapture>,
     pub(super) sockets: Vec<Tuple>,
+}
+
+#[derive(Serialize)]
+struct TtlPreopen {
+    exit_hint: Option<u8>,
+    initial_syn: u8,
 }
 
 #[derive(Serialize)]
@@ -86,6 +96,10 @@ pub(crate) struct Summary {
     regime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     preserves_ports: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_port_pools: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ipv4_recommendation: Option<&'static str>,
     valid_samples: usize,
     profile_source: &'static str,
     start_unix_ms: i64,
@@ -119,6 +133,8 @@ impl Trace {
                 transport: mode.to_owned(),
                 regime: None,
                 preserves_ports: None,
+                local_port_pools: None,
+                ipv4_recommendation: None,
                 valid_samples: 0,
                 profile_source: "not_sampled",
                 start_unix_ms: unix_ms(),
@@ -190,8 +206,45 @@ impl Trace {
         let mut data = self.inner.lock().unwrap();
         data.regime = estimate.map(|e| format!("{:?}", e.regime));
         data.preserves_ports = estimate.map(|e| e.preserves_ports);
+        data.local_port_pools = estimate.and_then(|e| e.pools).map(|pools| format!("{pools:?}"));
         data.valid_samples = samples;
         data.profile_source = source;
+    }
+    pub(super) fn block_prediction(&self, classification: &'static str, samples: usize) {
+        self.profile(None, samples, classification);
+        self.ipv4_guidance();
+        self.stage("target_pool_prediction_stopped");
+    }
+    pub(super) fn ipv4_guidance(&self) {
+        self.inner.lock().unwrap().ipv4_recommendation = Some("启用双方公网 IPv6，或在一端使用 UPnP 或静态端口转发");
+    }
+    pub(super) fn stream_fallback_guidance(&self) {
+        self.inner.lock().unwrap().ipv4_recommendation
+            .get_or_insert("原始承载未完成连接，可用 TCP 或 HTTPS 配置复测相同入口");
+    }
+    pub(super) fn dual_drift(&self, attempt: usize, gaps: [i32; 2]) {
+        self.inner.lock().unwrap().attempts.entry(attempt).or_default().egress_drift = Some(gaps);
+        self.stage("dual_attempt_drift");
+    }
+    pub(super) fn dual_attempt_deferred(&self, attempt: usize) -> bool {
+        self.inner.lock().unwrap().attempts.get(&attempt).is_some_and(|entry| entry.egress_drift.is_some())
+    }
+    pub(super) fn stop_dual_prediction(&self) {
+        self.ipv4_guidance();
+        self.stage("both_egresses_drifted");
+        self.close("both_egresses_drifted");
+    }
+    pub(in crate::runtime) fn dual_prediction_stopped(&self) -> bool {
+        self.inner.lock().unwrap().stages_ms.contains_key("both_egresses_drifted")
+    }
+    pub(in crate::runtime) fn repeated_resets(&self) -> bool {
+        self.inner.lock().unwrap().attempts.values().flat_map(|attempt| &attempt.sockets)
+            .filter(|socket| socket.times_ms.contains_key("rx_rst")
+                || socket.error_kind.as_deref() == Some("ConnectionRefused"))
+            .take(3).count() == 3
+    }
+    pub(in crate::runtime) fn random_rechecked(&self) -> bool {
+        self.inner.lock().unwrap().profile_source == "rechecked_random"
     }
     pub(crate) fn attempt(&self, n: usize, role: &'static str) {
         self.inner
@@ -207,6 +260,9 @@ impl Trace {
         let a = data.attempts.entry(n).or_default();
         a.p1 = Some(o.p1);
         a.p2 = o.p2;
+    }
+    pub(super) fn preopen(&self, n: usize, exit_hint: Option<u8>, initial_syn: u8) {
+        self.inner.lock().unwrap().attempts.entry(n).or_default().ttl_preopen = Some(TtlPreopen { exit_hint, initial_syn });
     }
     pub(super) fn burst_timing(&self, n: usize, timing: BurstTiming, span: Option<usize>) {
         let mut data = self.inner.lock().unwrap();

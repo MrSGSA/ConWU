@@ -35,6 +35,7 @@ pub(super) enum RoundOutcome {
     Resample,
     NativeResample,
     RawTimedOut,
+    Cooldown,
 }
 
 #[derive(PartialEq, Eq)]
@@ -214,6 +215,10 @@ impl Reconnect {
                 self.fast_native_poll = delay <= 4;
                 delay
             }
+            RoundOutcome::Cooldown => {
+                self.failures = RETRY_DELAYS.len();
+                BACKGROUND_RETRY_DELAY
+            }
             RoundOutcome::CandidatesTried | RoundOutcome::RawTimedOut if self.failures < RETRY_DELAYS.len() => {
                 let delay = RETRY_DELAYS[self.failures];
                 self.failures += 1;
@@ -227,7 +232,7 @@ impl Reconnect {
         let long_failure = now.duration_since(*self.failure_started.get_or_insert(now)) >= LONG_OUTAGE;
         let delay = if long_failure { LONG_RETRY_DELAY } else { Duration::from_secs(delay) };
         self.due = now + delay;
-        self.presence_only = long_failure;
+        self.presence_only = long_failure || matches!(outcome, RoundOutcome::Cooldown);
         self.fast_native_poll &= !long_failure;
         tracing::debug!(%round, ?outcome, effective_rounds = self.failures, delay = delay.as_secs(), "成员重连轮次结束");
     }
@@ -334,6 +339,22 @@ mod tests {
         assert_eq!(reconnect.update_peer(presence(2, Uuid::new_v4(), 41000)), (true, true));
         assert_eq!(reconnect.delay(), Duration::ZERO);
         assert!(reconnect.failure_started.is_none());
+    }
+
+    #[test]
+    fn cooldown_waits_for_the_deadline_and_wakes_on_a_changed_endpoint() {
+        let mut reconnect = Reconnect::default();
+        let boot = Uuid::new_v4();
+        reconnect.update_peer(presence(1, boot, 41000));
+        let (request, _) = reconnect.report();
+        let round = Uuid::new_v4();
+        assert!(reconnect.begin(round, Some(boot), &request));
+        reconnect.complete(round, &request, RoundOutcome::Cooldown);
+        assert!(reconnect.delay() > Duration::from_secs(14));
+        assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
+        assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41001)), (true, false));
+        assert!(request.is_cancelled() && reconnect.delay().is_zero());
     }
 
     #[tokio::test]

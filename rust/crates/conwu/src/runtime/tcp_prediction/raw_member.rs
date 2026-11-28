@@ -96,7 +96,7 @@ fn verified_route(running: &Running, receiver: &MemberReceiver) -> Option<Cancel
 impl Engine {
     pub(in crate::runtime) async fn predict_private_raw_member(
         self: &Arc<Self>, running: &Arc<Running>, client: &Client, prepared: RawMemberObservation,
-        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, request: &CancellationToken,
+        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, supports_dual: bool, request: &CancellationToken,
     ) -> Result<bool> {
         let mut log = RoundLog::new(trace.clone(), &self.events);
         let network = running.config.read().unwrap().clone();
@@ -153,7 +153,7 @@ impl Engine {
                 trace: trace.clone(),
                 components: &self.components,
                 client,
-                signal: Signal::Member { profile, peer: &peer, boot: running.boot },
+                signal: Signal::Member { profile, peer: &peer, boot: running.boot, supports_dual },
                 round: trace.round(),
                 plan_hash: (network.settings.tcp_stun.len() == 1)
                     .then(|| ProbePlan::new(mode, path.observer.into()).hash()).transpose()?,
@@ -166,8 +166,9 @@ impl Engine {
                 _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(false); },
                 result = async {
                     trace.stage("warmup");
-                    let estimate = entry.estimate(path, &stop, Some(trace)).await?;
-                    session.run_raw(self, running, &network, &entry, estimate.as_ref(), Some(receiver)).await
+                    let alternate = network.settings.tcp_nat_alternate(path.observer, *target.ip());
+                    let estimate = entry.estimate(path, &stop, Some(trace), alternate).await?;
+                    session.enable_dual(estimate.as_ref()).run_raw(self, running, &network, &entry, estimate.as_ref(), Some(receiver)).await
                 } => result,
             };
             if result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
@@ -204,6 +205,7 @@ impl Engine {
             trace.error(error);
             trace.close(if error.is::<StunLeaseLost>() { "stun_lease_lost" } else { "prediction_failed" });
         } else {
+                if trace.used_candidates() { trace.stream_fallback_guidance(); }
             trace.close(if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
                 else if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
         }
@@ -278,7 +280,7 @@ mod tests {
             {
                 let _events = AttemptLog::new(&control, peer, &trace, 0);
                 let punch = RawPunch { mode: "mimic", path, peer, client: false, fake: None,
-                    control: Some(&control), member: true, trace: &trace, attempt: 0, stop: &stop };
+                    control: Some(&control), member: true, dual: false, trace: &trace, attempt: 0, stop: &stop };
                 let (ports, complete) = punch.candidates(&app.engine, &entry, None, path.mapped.port()).await?;
                 assert!(complete && ports.contains(&path.mapped.port()));
             }

@@ -84,6 +84,18 @@ with socket.socket() as client:
     except OSError:
         print(False)
 """
+MAPPING_NOISE = """
+import socket,sys,time
+from contextlib import suppress
+
+host,port=sys.argv[1].rsplit(':',1)
+print('ready', flush=True)
+while True:
+    with suppress(OSError):
+        with socket.create_connection((host,int(port)), timeout=0.2):
+            pass
+    time.sleep(0.08)
+"""
 ECHO = """
 import socket, sys
 with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
@@ -195,6 +207,15 @@ def nat_rules(kind, local, public, lan, wan, stride):
     elif kind == 5:
         snat = (f'ip saddr {local} oifname "{wan}" meta l4proto tcp counter '
                 f'snat to {public}:30000-59999 fully-random\n {snat}')
+    elif kind in (6, 7):
+        pools = []
+        for group, base in enumerate((42000, 51000)):
+            ports = ", ".join(f"{index} : {base + index * stride}" for index in range(512))
+            selector = (f"tcp sport & 1 == {group}" if kind == 6 else
+                        f"ip daddr {'==' if group else '!='} 203.0.113.10")
+            pools.append(f'ip saddr {local} oifname "{wan}" meta l4proto tcp {selector} counter '
+                         f'snat to {public} : numgen inc mod 512 map {{ {ports} }}')
+        snat = "\n ".join((*pools, snat))
     else:
         if kind == 1:
             types, outbound, inbound = "inet_service", "tcp sport", "tcp dport"
@@ -358,8 +379,11 @@ class Trial:
                        "observedPorts": observed, "sameIPDifferentPortAccepted": same_ip,
                        "unseenIPAccepted": unknown_ip}
                 records.append(row)
-                if kind == 4:
+                if kind in (4, 6):
                     ports_ok = observed[1] - observed[0] == self.stride
+                    if kind == 6:
+                        base = 42000 if port % 2 == 0 else 51000
+                        ports_ok &= all(base <= external < base + 512 * self.stride for external in observed)
                 elif kind == 5:
                     ports_ok = all(30000 <= external < 60000 for external in observed)
                 else:
@@ -536,6 +560,47 @@ class Trial:
                      paths=[self.view(state) for state in states])
         return ids, identity
 
+    def verify_recovery(self, mode, ids, identity, result):
+        begin = time.monotonic()
+        self.network(1, ids[1], "pause-network")
+        wait("both peers paused", lambda: all(self.view(row)["phase"] == "Paused" and row["directPeers"] == 0
+                                              for row in self.states(ids)), 20)
+        self.network(1, ids[1], "reconnect")
+        live = wait("ordinary recovery", lambda: self.direct(ids, mode), 35)
+        self.check_data(live)
+        if any(row["networkId"] != identity for row in live):
+            raise RuntimeError("ordinary recovery changed identity")
+        result["ordinary"] = {"passed": True, "seconds": elapsed(begin)}
+
+        for side, name in enumerate(("host", "guest")):
+            phase = result[name] = {"passed": False, "stage": "cold_stop"}
+            begin = time.monotonic()
+            prior_address = self.row(side, ids[side])["virtualIp"]
+            self.network(side, ids[side], "pause-network", cold=True)
+
+            def released():
+                rows = self.states(ids)
+                view = self.view(rows[side])
+                if view["enabled"] is not False or view["adapter"] or view["receiver"] or rows[1 - side]["directPeers"]:
+                    return False
+                interfaces = json.loads(self.ip(side, "-j", "address"))
+                return not any(addr["local"] == prior_address for device in interfaces for addr in device.get("addr_info", []))
+
+            wait(f"{name} released its adapter and listener", released, 35)
+            if mode in RAW_MODES:
+                rules = json.loads(command(*self.ns(side, "nft", "-j", "list", "tables")))
+                if any(item.get("table", {}).get("name", "").startswith("conwu_rust_") for item in rules["nftables"]):
+                    raise RuntimeError("cold stop left a scoped carrier firewall table")
+            phase["offlineSeconds"] = elapsed(begin)
+            phase["stage"] = "cold_recovery"
+            started = time.monotonic()
+            self.network(side, ids[side], "reconnect")
+            live = wait(f"{name} cold recovery", lambda: self.direct(ids, mode), RECOVERY)
+            self.check_data(live)
+            if any(row["networkId"] != identity for row in live):
+                raise RuntimeError("cold recovery changed identity")
+            phase.update(passed=True, stage="complete", seconds=elapsed(started))
+
     def collect(self, mode, result):
         for side, name in enumerate(("host", "guest")):
             path = self.data / str(side) / "conwu.log.jsonl"
@@ -603,7 +668,7 @@ def summarize(trial, result):
     negotiated = True
     result["rounds"] = {}
     for index, rows in enumerate(sides):
-        role = "burst" if trial.kinds[index] == 4 else "dial"
+        role = "burst" if trial.kinds[index] in (4, 6) else "dial"
         attempts = sorted({row["attempts"]["0"]["role"] for row in rows if "0" in row["attempts"]})
         result["rounds"][hosts[index]] = {
             "ids": sorted(rounds[index]),
@@ -626,7 +691,8 @@ def run_case(topology, mode, release, run, *, coordinator_release=None, stride=S
     return run_first_pair(trial, topology, mode)
 
 
-def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_approval=None, explicit_entry=False):
+def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_approval=None, explicit_entry=False,
+                   recovery=False, noise_sides=()):
     result = {"topology": topology, "mode": mode, "fixtureVerified": False,
               "first": {"stage": "not_run", "passed": False}}
     try:
@@ -646,10 +712,23 @@ def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_appr
             trial.capture(1, f"n{trial.token}2a", (WAN[0], LAN[1], GUEST_GATEWAY), "guest-lan.jsonl")
         pin = trial.launch()
         result["fixtureVerified"] = True
-        trial.pair(mode, pin, result["first"], before_approval=before_approval, explicit_entry=explicit_entry)
+        with ExitStack() as workers:
+            for side in noise_sides:
+                if trial.ready(trial.python_process(workers, side, MAPPING_NOISE, STUN)) != "ready":
+                    raise RuntimeError("mapping noise was not ready")
+            ids, identity = trial.pair(mode, pin, result["first"], before_approval=before_approval, explicit_entry=explicit_entry)
+        if recovery:
+            result["recovery"] = {"passed": False}
+            trial.verify_recovery(mode, ids, identity, result["recovery"])
+            result["recovery"]["passed"] = True
     except Exception as error:
-        if result["fixtureVerified"]:
+        if result["first"]["passed"] and recovery:
+            result["recovery"]["error"] = explain(error)
+        elif result["fixtureVerified"]:
             result["first"]["error"] = explain(error)
+            if len(noise_sides) == 2:
+                # Keep capturing during the quiet interval after a terminal diagnostic.
+                time.sleep(1.2)
         else:
             result["fixtureErrorDetail"] = explain(error)
     finally:
@@ -793,7 +872,7 @@ def captured_mapping(path, source, targets=TCP_MAPPING_TARGETS):
 def check_filtering(trial, captures, report, targets):
     details = report["filteringDetails"]
     sources = dict(zip(targets[1:], TCP_MAPPING_KEYS))
-    allowed = {1: set(TCP_MAPPING_KEYS), 2: {TCP_MAPPING_KEYS[0]}, 3: set(), 4: set()}
+    allowed = {1: set(TCP_MAPPING_KEYS), 2: {TCP_MAPPING_KEYS[0]}, 3: set(), 4: set(), 7: set()}
     requested = set(sources.values())
     upstream = allowed[trial.kinds[0]] & requested
     expected = {"outer": requested, "client": upstream}
@@ -859,12 +938,22 @@ def run_tcp_behavior_case(run, release, identifier, outer_nat, hotspot=None, sin
             raise RuntimeError("reflected TCP endpoints or the probe source differ from the wire")
         if observations["primaryCheck"]["mapped"] != observations["primary"]["mapped"]:
             raise RuntimeError("the original TCP lease changed during observation")
-        expected = "different" if outer_nat == 4 else "same"
+        expected = "different" if outer_nat in (4, 7) else "same"
         expected_mapping = {key: expected if key in measured_keys else "unknown" for key in TCP_MAPPING_KEYS}
         if report["mapping"] != expected_mapping:
             raise RuntimeError("TCP mapping comparison differs from the configured outer NAT")
         if report["ecmp"] != "unknown":
             raise RuntimeError("the probe inferred ECMP from a single mapping comparison")
+        if outer_nat in (4, 7) and hotspot is None:
+            partition = measure(*TCP_MAPPING_TARGETS, "--ecmp")
+            result["targetPools"] = partition
+            expected_pools = "independent_pools" if outer_nat == 7 else "unknown"
+            evidence = partition.get("ecmpDetails", {})
+            if (partition["ecmp"] != expected_pools or not evidence.get("route_confirmed")
+                    or len(evidence.get("samples", [])) != 12):
+                raise RuntimeError("interleaved target observations classified the wrong port pool")
+            if measure(*TCP_MAPPING_TARGETS[:2], "--ecmp")["ecmp"] != "unknown":
+                raise RuntimeError("one observer IP classified target port pools")
         if hotspot is not None:
             hotspot_ports = {endpoint.rsplit(":", 1)[1] for endpoint in by_layer["hotspot"].values()}
             outer_ports = [int(by_layer["outer"][target].rsplit(":", 1)[1]) for target in TCP_MAPPING_TARGETS]
@@ -916,9 +1005,11 @@ def main():
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
-    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior", "explicit-entry-random",
+    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior", "explicit-entry-random", "random-stop", "local-port-pools", "dual-first-pair", "dual-recovery", "dual-noise",
                                              *reflexive_cases), default="baseline")
     parser.add_argument("--stride", type=int, choices=(-STRIDE, STRIDE), default=STRIDE)
+    parser.add_argument("--mode", choices=MODES, action="append", help="only run these matrix modes")
+    parser.add_argument("--noise-side", choices=("guest", "both"), default="guest")
     args = parser.parse_args()
     run = args.run.resolve(strict=True)
     live = run / "live"
@@ -931,6 +1022,8 @@ def main():
         parser.error("TCP mapping diagnostics requires a candidate archive and its SHA-256")
     if args.stride != STRIDE and args.expect != "milestone":
         parser.error("--stride is available for the first-pair milestone")
+    if args.mode and args.expect not in ("milestone", "local-port-pools", "explicit-entry-random", "random-stop", "dual-first-pair", "dual-recovery", "dual-noise"):
+        parser.error("--mode is available for candidate pairing matrices")
     release, build = release_build(args.archive, args.sha256, live)
     if args.expect in reflexive_cases:
         mode, baseline = reflexive_cases[args.expect]
@@ -944,6 +1037,7 @@ def main():
                  run_tcp_behavior_case(run, release, "nat2-single-ip", 2, single_ip=True),
                  run_tcp_behavior_case(run, release, "nat3", 3),
                  run_tcp_behavior_case(run, release, "nat4-step-3", 4),
+                 run_tcp_behavior_case(run, release, "nat4-target-pools", 7),
                  run_tcp_behavior_case(run, release, "hotspot-nat2-upstream-nat4", 4, hotspot=2),
                  run_tcp_behavior_case(run, release, "hotspot-nat3-upstream-nat2", 2, hotspot=3)]
         passed = all(row["passed"] for row in cases)
@@ -952,7 +1046,7 @@ def main():
         return 0 if passed else 1
     if args.expect == "explicit-entry-random":
         rows = []
-        for mode in MODES:
+        for mode in args.mode or MODES:
             trial = Trial(f"explicit-random-{mode}", (3, 5), release, run)
             row = run_first_pair(trial, "explicit-random", mode, explicit_entry=True)
             guest_syns = (p for p in captured_packets(trial.evidence / "wan-1.jsonl") if p.get("syn") and not p["ack"])
@@ -960,6 +1054,101 @@ def main():
                                            and 30000 <= p["sport"] < 60000 for p in guest_syns)
             row["passed"] = (row["first"]["passed"] and row["usedExplicitEntry"] and row["namespacesCleaned"]
                              and not any(count["first_pair"] or count["reconnect"] for count in row["roundCounts"].values()))
+            write_json(trial.evidence / "result.json", row)
+            rows.append(row)
+        passed = all(row["passed"] for row in rows)
+        write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
+                   "archiveSHA256": args.sha256, "cases": rows})
+        return 0 if passed else 1
+    if args.expect == "random-stop":
+        rows = []
+        for mode in args.mode or MODES:
+            trial = Trial(f"random-stop-{mode}", (5, 5), release, run)
+            row = run_first_pair(trial, "random-stop", mode)
+            selected_targets = [{p["dport"] for p in captured_packets(trial.evidence / f"wan-{side}.jsonl")
+                                 if p.get("source") == address and p.get("syn") and not p["ack"]}
+                                for side, address in enumerate(WAN)]
+            row["wireTargets"] = [sorted(ports) for ports in selected_targets]
+            observed = first_rounds(trial.evidence / "guest-rounds.json")
+            row["passed"] = (row["namespacesCleaned"] and not row["first"]["passed"]
+                             and "重复观测" in row["first"].get("error", "") and row["singleSharedRound"]
+                             and all(len(ports) <= 1 for ports in selected_targets)
+                             and any(log["profile_source"] == "rechecked_random" and log["valid_samples"] >= 16
+                                     and "ipv4_no_reliable_model" in log["stages_ms"] for log in observed))
+            write_json(trial.evidence / "result.json", row)
+            rows.append(row)
+        passed = all(row["passed"] for row in rows)
+        write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
+                   "archiveSHA256": args.sha256, "cases": rows})
+        return 0 if passed else 1
+    if args.expect == "local-port-pools":
+        rows = []
+        for pools_side, kinds in (("host", (6, 3)), ("guest", (3, 6))):
+            for mode in args.mode or MODES:
+                topology = f"pools-{pools_side}"
+                trial = Trial(f"{topology}-{mode}", kinds, release, run)
+                row = run_first_pair(trial, topology, mode)
+                port_sets = []
+                for log in first_rounds(trial.evidence / f"{pools_side}-rounds.json"):
+                    if log.get("local_port_pools") != "Parity":
+                        continue
+                    for attempt in log["attempts"].values():
+                        ports = [attempt.get(field) for field in ("l1", "l_mid", "l2")]
+                        if attempt["role"] == "burst" and all(ports):
+                            port_sets.append(ports)
+                row["localPortSets"] = port_sets
+                row["passed"] = row["milestoneCasePassed"] and bool(port_sets) and all(
+                    len(set(port % 2 for port in ports)) == 1 for ports in port_sets)
+                write_json(trial.evidence / "result.json", row)
+                rows.append(row)
+        passed = all(row["passed"] for row in rows)
+        write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
+                   "archiveSHA256": args.sha256, "cases": rows})
+        return 0 if passed else 1
+    if args.expect in ("dual-first-pair", "dual-recovery", "dual-noise"):
+        recovery = args.expect == "dual-recovery"
+        noise = (0, 1) if args.noise_side == "both" else (1,)
+        noise = noise if args.expect == "dual-noise" else ()
+        rows = []
+        for mode in args.mode or MODES:
+            trial = Trial(f"dual-nat4-{mode}", (4, 4), release, run)
+            row = run_first_pair(trial, "dual-nat4", mode, recovery=recovery, noise_sides=noise)
+            forecasts = []
+            deferred = []
+            stopped_at = {}
+            for side in ("host", "guest"):
+                for log in first_rounds(trial.evidence / f"{side}-rounds.json"):
+                    if "both_egresses_drifted" in log["stages_ms"]:
+                        stopped_at[side] = log["start_unix_ms"] + log["stages_ms"]["both_egresses_drifted"]
+                    for attempt_index, attempt in log["attempts"].items():
+                        stages = attempt["stages_ms"]
+                        if "dual_forecast_used" in stages or "dual_forecast_sent" in stages:
+                            forecasts.append((side, log["round"], attempt_index, attempt["role"], attempt["ordered_ports"]))
+                        if "dual_attempt_drift" in stages:
+                            deferred.append((side, log["round"], attempt_index, attempt["egress_drift"], log["ipv4_recommendation"]
+                                             if "both_egresses_drifted" in log["stages_ms"] else None))
+            row["forecasts"] = forecasts
+            if noise:
+                row["deferred"] = deferred
+            paired = any(a[1:3] == b[1:3] and a[3] == "burst" and b[3] == "dial" for a in forecasts for b in forecasts)
+            row["passed"] = (row["first"]["passed"] and row["singleSharedRound"] and row["namespacesCleaned"]
+                             and paired and all(len(offer[-1]) <= 1 for offer in forecasts))
+            if recovery:
+                row["passed"] = row["passed"] and row.get("recovery", {}).get("passed", False)
+                print(f"{mode} recovery: passed={row['passed']} {row.get('recovery', {}).get('error', '')}", flush=True)
+            if noise == (1,):
+                row["passed"] = row["passed"] and any(trace[2] == "0" for trace in deferred) and any(item[2] == "1" for item in forecasts)
+            elif noise == (0, 1):
+                after = []
+                for index, side in enumerate(("host", "guest")):
+                    cutoff = stopped_at.get(side)
+                    packets = captured_packets(trial.evidence / f"wan-{index}.jsonl")
+                    after.append(None if cutoff is None else sum(p.get("syn") and p.get("source") == WAN[index]
+                                 and p["unixNs"] // 1_000_000 > cutoff + 1 for p in packets if "source" in p))
+                row["outboundAfterStop"] = after
+                row["passed"] = (not row["first"]["passed"] and row["namespacesCleaned"] and after == [0, 0]
+                                 and all(count <= 3 for count in row["outboundSyns"])
+                                 and {item[0] for item in deferred if item[-1]} == {"host", "guest"})
             write_json(trial.evidence / "result.json", row)
             rows.append(row)
         passed = all(row["passed"] for row in rows)
@@ -983,7 +1172,7 @@ def main():
 
     results = []
     for topology in TOPOLOGIES:
-        for mode in MODES:
+        for mode in args.mode or MODES:
             results.append(run_case(topology, mode, release, run, stride=args.stride))
     if args.expect == "baseline":
         def expected(row):

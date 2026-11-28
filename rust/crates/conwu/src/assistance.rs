@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod port_prediction;
-pub(crate) use port_prediction::{MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, RoomPredictionReply, raw_pair_roles};
+pub(crate) use port_prediction::{DualForecast, DualPrediction, MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, RoomPredictionReply, raw_pair_roles};
 pub(crate) const NATIVE_OFFER_WAIT: Duration = Duration::from_secs(4);
 pub(crate) const NATIVE_OPEN_WAIT: Duration = Duration::from_millis(6500);
 pub(crate) const NATIVE_ATTEMPT_WINDOW: Duration = Duration::from_secs(7);
@@ -360,7 +360,7 @@ impl MemberReply {
                 (row.round, endpoint, delay.max(-30000), false, row.prediction, Some(boot), window)
             }
         };
-        json!({
+        let mut response = json!({
             "Version": 1,
             "PeerEndpoint": endpoint,
             "Round": round,
@@ -370,7 +370,9 @@ impl MemberReply {
             "TcpPrediction": prediction,
             "PeerBoot": boot,
             "PredictionWindowMilliseconds": window,
-        })
+        });
+        if prediction && window.is_some() { response["TcpDual"] = json!(1); }
+        response
     }
 }
 struct MemberReport {

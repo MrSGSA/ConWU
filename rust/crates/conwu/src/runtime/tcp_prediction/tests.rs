@@ -167,7 +167,7 @@ async fn tcpraw_missing_receipt_keeps_anchors_and_recovers_on_a_new_sender() -> 
     assert!(policy.replacement(original, peer).await?.is_none());
     let old_control = crate::raw::Control::test_probe_control(local.into(), false);
     let punch = RawPunch { mode: "tcpraw", path: original, peer, client: false, fake: None,
-        control: Some(&old_control), member: true, trace: &trace, attempt: 0, stop: &stop };
+        control: Some(&old_control), member: true, dual: false, trace: &trace, attempt: 0, stop: &stop };
     let failure = punch.candidates(&app.engine, &entry, None, local.port()).await.unwrap_err();
     assert!(failure.is::<MissingSynReceipt>());
     let data = trace.snapshot();
@@ -288,8 +288,8 @@ fn raw_anchor_rounds_keep_the_middle_and_change_both_neighbors() -> Result<()> {
         local: LOCAL,
         public: LOCAL,
     });
-    let first = egress.reserve_raw_anchors(middle)?.map(|a| a.port());
-    let second = egress.reserve_raw_anchors(middle)?.map(|a| a.port());
+    let first = egress.reserve_raw_anchors(middle, None)?.map(|a| a.port());
+    let second = egress.reserve_raw_anchors(middle, None)?.map(|a| a.port());
     assert!(second.iter().all(|p| !first.contains(p) && p.abs_diff(middle.port()) <= 16));
     Ok(())
 }
@@ -475,7 +475,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     let cache = Cache::default();
     let egress = cache.entry(Egress::read(a_path).await?);
     let estimate = egress
-        .estimate(a_path, &stop, None)
+        .estimate(a_path, &stop, None, None)
         .await?
         .context("回环热身未识别画像")?;
     assert_eq!(
@@ -496,6 +496,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
             profile: &owner,
             peer: &guest.member,
             boot: a.boot,
+            supports_dual: false,
         },
         round,
         plan_hash: None,
@@ -511,6 +512,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
             profile: &guest,
             peer: &owner.member,
             boot: b.boot,
+            supports_dual: false,
         },
         round,
         plan_hash: None,
@@ -522,6 +524,8 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
 
     let dial_only = Estimate {
         preserves_ports: false,
+        pools: None,
+        rechecked_random: false,
         samples: 6, domain: PortDomain::default(), alternate_domain: None,
         regime: if mode == "tcp" { NatRegime::Random }
             else { NatRegime::BoundedRandom { min: 30080, max: 30208 } },
@@ -588,7 +592,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     let trace = Trace::new(round, "reconnect", "burst", mode);
     trace.attempt(1, "burst");
     let dead = Session { target: SocketAddrV4::new(LOCAL, center), trace: trace.clone(), ..sender };
-    match dead.burst(&estimate, 1).await {
+    match dead.burst(&estimate, 1, &mut None, false).await {
         Err(error) => {
             let refused = error.downcast_ref::<std::io::Error>().context("s_mid lost its OS error")?;
             assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
@@ -623,6 +627,8 @@ async fn egress_changes_discard_the_cached_nat_profile() -> Result<()> {
     let original = cache.entry(first.clone());
     *original.profile.lock().await = Some(Estimate {
         preserves_ports: false,
+        pools: None,
+        rechecked_random: false,
         samples: 6,
         domain: PortDomain::default(),
         alternate_domain: None,
@@ -656,6 +662,8 @@ fn prediction_budget_distinguishes_regular_phase_shift_and_pba() {
     };
     let model = Estimate {
         preserves_ports: false,
+        pools: None,
+        rechecked_random: false,
         samples: 6,
         domain: PortDomain::default(),
         alternate_domain: None,
@@ -707,6 +715,8 @@ fn fixed_carrier_port_tests_both_wrap_domains_after_campus_warmup() {
     });
     let estimate = Estimate {
         preserves_ports: false,
+        pools: None,
+        rechecked_random: false,
         samples: 6,
         domain: estimator.domain(),
         alternate_domain: estimator.alternate_domain(),
@@ -723,6 +733,8 @@ fn fixed_carrier_port_tests_both_wrap_domains_after_campus_warmup() {
 fn matching_neighbors_remove_false_wrap_candidates_in_the_campus_example() {
     let model = Estimate {
         preserves_ports: false,
+        pools: None,
+        rechecked_random: false,
         samples: 6,
         domain: PortDomain::default(),
         alternate_domain: PortDomain::new(1024, 32767),
@@ -742,6 +754,8 @@ fn matching_neighbors_remove_false_wrap_candidates_in_the_campus_example() {
 fn mimic_campus_round_covers_all_five_internal_stride_points_and_their_residuals() {
     let model = Estimate {
         preserves_ports: false,
+        pools: None,
+        rechecked_random: false,
         samples: 6, domain: PortDomain::default(), alternate_domain: None,
         regime: NatRegime::Strided { beta: PortCoupling::Coupled, stride: 129, residuals: vec![0, 1] },
     };

@@ -34,6 +34,8 @@ pub(crate) struct PredictionUpdate {
     pub role_hint: Option<PredictionRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual: Option<DualPrediction>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -47,6 +49,7 @@ struct Declaration {
     can_burst: bool,
     role: Option<PredictionRole>,
     hash: Option<String>,
+    dual: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -56,6 +59,34 @@ pub(crate) struct PredictionOffer {
     pub ports: Vec<u16>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct DualPrediction {
+    pub forecast: Option<DualForecast>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct DualForecast {
+    pub attempt: u8,
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<[i32; 2]>,
+}
+
+impl DualForecast {
+    pub(crate) fn has_drift([immediate, delayed]: [i32; 2]) -> bool {
+        let step = immediate.unsigned_abs();
+        (1..=16).contains(&step) && immediate.signum() == delayed.signum()
+            && (2 * step..=u32::from(u16::MAX)).contains(&delayed.unsigned_abs())
+    }
+
+    fn valid(&self) -> bool {
+        usize::from(self.attempt) < ROUNDS && self.ports.len() <= 3 && valid_ports(&self.ports)
+            && self.drift.is_none_or(|gaps| self.ports.is_empty() && Self::has_drift(gaps))
+    }
+}
+
 impl PredictionUpdate {
     pub(crate) fn room_message(&self, state: &Value) -> Value {
         let key = if raw_pair_roles(state) { "RawPairRoleUpdate" } else { "PredictionUpdate" };
@@ -63,7 +94,7 @@ impl PredictionUpdate {
     }
 
     fn declaration(&self) -> Declaration {
-        Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone() }
+        Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone(), dual: self.dual.is_some() }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -78,6 +109,12 @@ impl PredictionUpdate {
                 "端口预测候选无效"
             );
         }
+        if let Some(dual) = &self.dual {
+            ensure!(self.can_burst && self.plan_hash.is_some(), "双端预测需要双方确认的探测计划");
+            if let Some(forecast) = &dual.forecast {
+                ensure!(self.offer.is_none() && forecast.valid(), "双端预测预报无效");
+            }
+        }
         Ok(())
     }
 }
@@ -86,6 +123,7 @@ pub(super) struct RoomPrediction {
     round: Uuid,
     ready: [Option<Declaration>; 2],
     offers: [Option<PredictionOffer>; ROUNDS],
+    forecasts: [Option<DualForecast>; ROUNDS],
 }
 
 #[derive(Deserialize, Serialize)]
@@ -94,6 +132,8 @@ pub(crate) struct RoomPredictionReply {
     pub round: Uuid,
     pub senders: Option<Vec<u8>>,
     pub offers: [Option<PredictionOffer>; ROUNDS],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecasts: Option<[Option<DualForecast>; ROUNDS]>,
 }
 
 impl RoomPredictionReply {
@@ -114,6 +154,16 @@ impl RoomPredictionReply {
                     "端口预测候选与对端角色或序号不符");
             }
         }
+        if let Some(forecasts) = &reply.forecasts {
+            ensure!(reply.senders.as_ref().is_some_and(|senders| senders.len() == ROUNDS), "双端预测角色未确认");
+            for (attempt, forecast) in forecasts.iter().enumerate() {
+                if let Some(forecast) = forecast {
+                    ensure!(usize::from(forecast.attempt) == attempt && forecast.valid()
+                        && reply.senders.as_ref().and_then(|s| s.get(attempt)) == Some(&slot),
+                        "双端预测预报与本轮角色不符");
+                }
+            }
+        }
         Ok(reply)
     }
 }
@@ -126,7 +176,7 @@ impl RoomPrediction {
     ) -> Result<RoomPredictionReply> {
         update.validate()?;
         if state.as_ref().is_none_or(|state| state.round != update.round) {
-            *state = Some(Self { round: update.round, ready: Default::default(), offers: Default::default() });
+            *state = Some(Self { round: update.round, ready: Default::default(), offers: Default::default(), forecasts: Default::default() });
         }
         let state = state.as_mut().unwrap();
         let declaration = update.declaration();
@@ -135,18 +185,32 @@ impl RoomPrediction {
         // A rejected offer must not pin the role before this participant declares it.
         let mut ready = state.ready.each_ref().map(Option::as_ref);
         ready[slot] = Some(&declaration);
-        let senders = ready[0].zip(ready[1])
-            .map(|(a, b)| sender_order(0, a, 1, b)).transpose()?;
+        let both = ready[0].zip(ready[1]);
+        let dual = both.is_some_and(|(a, b)| a.dual && b.dual);
+        let senders = both.map(|(a, b)| {
+            let legacy = sender_order(0, a, 1, b)?;
+            Ok::<_, anyhow::Error>(if dual { vec![0, 1] } else { legacy })
+        }).transpose()?;
         if let Some(offer) = update.offer {
             let attempt = usize::from(offer.attempt);
             ensure!(
                 senders.as_ref().and_then(|plan| plan.get(attempt)) == Some(&(slot as u8)),
                 "端口预测发送角色无效"
             );
+            ensure!(!dual || state.forecasts[attempt].as_ref().is_some_and(|forecast| forecast.drift.is_none()),
+                    "双端候选需要本轮可用预报");
             ensure!(
                 *state.offers[attempt].get_or_insert_with(|| offer.clone()) == offer,
                 "端口预测候选已提交"
             );
+        }
+        if let Some(forecast) = update.dual.and_then(|dual| dual.forecast) {
+            let attempt = usize::from(forecast.attempt);
+            ensure!(dual && senders.as_ref().and_then(|plan| plan.get(attempt)) == Some(&(1 - slot as u8)),
+                "双端预测预报发布者与本轮角色不符");
+            ensure!(state.forecasts[attempt].is_some() || state.offers[attempt].is_none(), "双端预测预报已过期");
+            ensure!(*state.forecasts[attempt].get_or_insert_with(|| forecast.clone()) == forecast,
+                "本轮双端预测预报已提交");
         }
         state.ready[slot].get_or_insert(declaration);
         let offers = std::array::from_fn(|attempt| {
@@ -155,7 +219,12 @@ impl RoomPrediction {
                 .and(state.offers[attempt].as_ref())
                 .cloned()
         });
-        Ok(RoomPredictionReply { round: state.round, senders, offers })
+        let forecasts = dual.then(|| std::array::from_fn(|attempt| {
+            senders.as_ref().and_then(|plan| plan.get(attempt))
+                .filter(|&&sender| usize::from(sender) == slot)
+                .and(state.forecasts[attempt].as_ref()).cloned()
+        }));
+        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts })
     }
 }
 
@@ -263,9 +332,29 @@ pub(crate) struct PredictionReply {
     pub round: Uuid,
     pub senders: Option<Vec<u8>>,
     offers: [Option<MemberRequest>; ROUNDS],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forecasts: Option<[Option<MemberRequest>; ROUNDS]>,
 }
 
 impl PredictionReply {
+    pub(crate) fn supports_dual(&self) -> bool { self.forecasts.is_some() }
+
+    pub(crate) fn peer_forecast(
+        &self, network: &str, peer: &Member, endpoint: SocketAddr, mode: &str, attempt: usize,
+    ) -> Result<Option<&DualForecast>> {
+        let Some(report) = self.forecasts.as_ref().and_then(|reports| reports.get(attempt)).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        report.verify(network, peer, endpoint.ip())?;
+        ensure!(report.endpoint.parse::<SocketAddr>()? == endpoint && report.mode == mode,
+                "双端预测预报与成员候选不符");
+        let update = report.prediction_update().context("双端预测声明缺失")?;
+        let forecast = update.dual.as_ref().and_then(|dual| dual.forecast.as_ref()).context("双端预测预报缺失")?;
+        ensure!(update.round == self.round && usize::from(forecast.attempt) == attempt,
+                "双端预测预报轮次不符");
+        Ok(Some(forecast))
+    }
+
     pub(crate) fn peer_offer(
         &self,
         network: &str,
@@ -297,6 +386,7 @@ pub(super) struct RoundPrediction {
     start: Instant,
     ready: BTreeMap<u8, Declaration>,
     offers: [Option<MemberRequest>; ROUNDS],
+    forecasts: [Option<MemberRequest>; ROUNDS],
 }
 
 impl RoundPrediction {
@@ -306,12 +396,19 @@ impl RoundPrediction {
             start,
             ready: BTreeMap::new(),
             offers: Default::default(),
+            forecasts: Default::default(),
         }
     }
 
     fn senders(&self, a: u8, b: u8) -> Result<Option<Vec<u8>>> {
-        self.ready.get(&a).zip(self.ready.get(&b)).map(|(first, second)|
-            sender_order(a, first, b, second)).transpose()
+        self.ready.get(&a).zip(self.ready.get(&b)).map(|(first, second)| {
+            let legacy = sender_order(a, first, b, second)?;
+            Ok(if first.dual && second.dual { vec![a.min(b), a.max(b)] } else { legacy })
+        }).transpose()
+    }
+
+    fn dual(&self, a: u8, b: u8) -> bool {
+        [a, b].into_iter().all(|slot| self.ready.get(&slot).is_some_and(|declaration| declaration.dual))
     }
 }
 
@@ -368,7 +465,22 @@ impl Assist {
         }
 
         let declaration = update.declaration();
-        let senders = if let Some(offer) = &update.offer {
+        let forecast = update.dual.as_ref().and_then(|dual| dual.forecast.as_ref());
+        let senders = if let Some(forecast) = forecast {
+            ensure!(state.ready.get(&input.slot) == Some(&declaration) && state.dual(input.slot, peer.slot),
+                    "成员双端预测尚未确认");
+            let senders = state.senders(input.slot, peer.slot)?.context("端口预测尚未同步")?;
+            let attempt = usize::from(forecast.attempt);
+            ensure!(senders.get(attempt) == Some(&peer.slot), "成员双端预测预报发布者无效");
+            if let Some(previous) = &state.forecasts[attempt] {
+                ensure!(previous.prediction_update().and_then(|update| update.dual.as_ref())
+                    .and_then(|dual| dual.forecast.as_ref()) == Some(forecast), "成员双端预报已提交");
+            } else {
+                ensure!(state.offers[attempt].is_none(), "成员双端预报已过期");
+                state.forecasts[attempt] = Some(input.clone());
+            }
+            Some(senders)
+        } else if let Some(offer) = &update.offer {
             ensure!(state.ready.get(&input.slot) == Some(&declaration), "端口预测配置或角色已改变");
             let senders = state
                 .senders(input.slot, peer.slot)?
@@ -378,6 +490,10 @@ impl Assist {
                 senders.get(attempt) == Some(&input.slot),
                 "端口预测发送角色无效"
             );
+            ensure!(!state.dual(input.slot, peer.slot) || state.forecasts[attempt].as_ref()
+                .and_then(MemberRequest::prediction_update).and_then(|update| update.dual.as_ref())
+                .and_then(|dual| dual.forecast.as_ref()).is_some_and(|forecast| forecast.drift.is_none()),
+                "成员双端候选需要本轮可用预报");
             if let Some(prior) = &state.offers[attempt] {
                 ensure!(
                     prior.prediction_update().and_then(|r| r.offer.as_ref()) == Some(offer),
@@ -400,10 +516,13 @@ impl Assist {
                 .filter(|report| report.slot == peer.slot)
                 .cloned()
         });
+        let forecasts = state.dual(input.slot, peer.slot).then(|| state.forecasts.each_ref()
+            .map(|report| report.as_ref().filter(|report| report.slot == peer.slot).cloned()));
         Ok(serde_json::to_value(PredictionReply {
             round: state.round,
             senders,
             offers,
+            forecasts,
         })?)
     }
 }
@@ -433,6 +552,31 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_forecast_requires_both_capabilities_and_is_bound_to_the_dialer() -> Result<()> {
+        let round = Uuid::new_v4();
+        let declaration = PredictionUpdate {
+            round, can_burst: true, plan_hash: Some("A".repeat(64)),
+            dual: Some(DualPrediction { forecast: None }), ..Default::default()
+        };
+        let update = PredictionUpdate {
+            dual: Some(DualPrediction { forecast: Some(DualForecast { attempt: 0, ports: vec![42000, 42003, 42006], drift: None }) }),
+            ..declaration.clone()
+        };
+        let mut room = None;
+        assert!(RoomPrediction::update(&mut room, 0, declaration.clone())?.forecasts.is_none());
+        assert!(RoomPrediction::update(&mut room, 1, PredictionUpdate { dual: None, ..declaration.clone() })?.forecasts.is_none());
+        assert!(RoomPrediction::update(&mut room, 1, update.clone()).is_err());
+        let mut room = None;
+        RoomPrediction::update(&mut room, 0, declaration.clone())?;
+        assert!(RoomPrediction::update(&mut room, 1, declaration.clone())?.forecasts.is_some());
+        assert!(RoomPrediction::update(&mut room, 0, update.clone()).is_err());
+        assert!(RoomPrediction::update(&mut room, 1, update)?.forecasts.unwrap()[0].is_none());
+        let reply = RoomPrediction::update(&mut room, 0, declaration)?;
+        assert_eq!(reply.forecasts.unwrap()[0].as_ref().unwrap().ports, [42000, 42003, 42006]);
+        Ok(())
+    }
 
     #[test]
     fn strided_peer_sends_without_reversing_roles_and_mismatched_hashes_are_rejected() -> Result<()> {
