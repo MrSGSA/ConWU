@@ -231,11 +231,12 @@ def nat_rules(kind, local, public, lan, wan, stride):
 
 
 class Trial:
-    def __init__(self, identifier, kinds, release, run):
+    def __init__(self, identifier, kinds, release, run, *, coordinator_release=None):
         self.identifier = identifier
         self.kinds = kinds
         self.stride = STRIDE
         self.release = release
+        self.coordinator_release = coordinator_release or release
         self.data = run / "live" / identifier
         self.evidence = run / identifier
         self.data.mkdir()
@@ -354,11 +355,12 @@ class Trial:
 
     def launch(self):
         for index in range(3):
+            release = self.coordinator_release if index == 2 else self.release
             log_path = self.data / f"process-{index}.log"
             with log_path.open("wb") as log:
                 self.backends.append(subprocess.Popen(self.ns(
-                    index, str(self.release / "conwu"), "run", "--no-open", "--no-tray",
-                    "--data", str(self.data / str(index)), "--components", str(self.release / "components")),
+                    index, str(release / "conwu"), "run", "--no-open", "--no-tray",
+                    "--data", str(self.data / str(index)), "--components", str(release / "components")),
                     stdout=log, stderr=log, env=dict(os.environ, RUST_LOG="conwu=debug", NO_COLOR="1")))
             marker = self.data / str(index) / "panel.private.json"
 
@@ -569,8 +571,8 @@ def summarize(trial, result):
         and all(syn_counts) and result["first"].get("data") is True and result["first"]["passed"])
 
 
-def run_case(topology, mode, release, run):
-    trial = Trial(f"{topology}-{mode}", TOPOLOGIES[topology], release, run)
+def run_case(topology, mode, release, run, *, coordinator_release=None):
+    trial = Trial(f"{topology}-{mode}", TOPOLOGIES[topology], release, run, coordinator_release=coordinator_release)
     result = {"topology": topology, "mode": mode, "fixtureVerified": False,
               "first": {"stage": "not_run", "passed": False}}
     try:
@@ -606,7 +608,7 @@ def main():
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
-    parser.add_argument("--expect", choices=("baseline", "milestone"), default="baseline")
+    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw"), default="baseline")
     args = parser.parse_args()
     run = args.run.resolve(strict=True)
     live = run / "live"
@@ -616,6 +618,21 @@ def main():
     if args.expect == "baseline" and args.sha256 != PACKAGE_SHA:
         parser.error("the baseline requires the published 160n archive")
     release, build = release_build(args.archive, args.sha256, live)
+    if args.expect == "legacy-tcpraw":
+        legacy = live / "legacy"
+        legacy.mkdir()
+        coordinator, _ = release_build(REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz", PACKAGE_SHA, legacy)
+        row = run_case("3-4", "tcpraw", release, run, coordinator_release=coordinator)
+        first = row["first"]
+        host, guest = row["rounds"]["host"], row["rounds"]["guest"]
+        passed = (first["stage"] == "pairing" and not first["passed"]
+                  and "固定的建网端预测角色" in first.get("error", "")
+                  and all(row["outboundSyns"]) and bool(host["ids"]) and host["ids"] == guest["ids"]
+                  and host["firstAttemptRoles"] == ["burst"] and guest["firstAttemptRoles"] == ["dial"])
+        write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
+                   "archiveSHA256": args.sha256, "coordinatorSHA256": PACKAGE_SHA, "cases": [row]})
+        return 0 if passed else 1
+
     results = []
     for topology in TOPOLOGIES:
         for mode in MODES:

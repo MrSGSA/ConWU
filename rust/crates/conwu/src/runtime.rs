@@ -168,6 +168,7 @@ enum FirstContact {
     RetryGuestStun,
     NativeNoReply,
     RetryRound,
+    RetryFixedRawRound,
 }
 impl std::fmt::Display for FirstContact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -179,6 +180,9 @@ impl std::fmt::Display for FirstContact {
             Self::RetryGuestStun => f.write_str("从机 TCP STUN 映射已失效，需要重新登记"),
             Self::NativeNoReply => f.write_str("首次配对的 TCP 探测未建立直连"),
             Self::RetryRound => f.write_str("本轮双向探测未建立直连"),
+            Self::RetryFixedRawRound => f.write_str(
+                "使用固定的建网端预测角色时，双向探测未建立直连。可交换建网与加入方向，或使用支持双端角色协商的协调器。",
+            ),
         }
     }
 }
@@ -2985,7 +2989,7 @@ impl Engine {
                         }
                         Some(FirstContact::HostPortChanged) => "主机公网端口已变化，正在用更新后的入口重试",
                         Some(FirstContact::RetryGuestStun) => "从机 TCP STUN 映射已失效，正在重新登记",
-                        Some(FirstContact::RetryRound) => "正在重新同步双向探测",
+                        Some(FirstContact::RetryRound | FirstContact::RetryFixedRawRound) => "正在重新同步双向探测",
                         _ => { last = error; break; }
                     };
                     retried += 1;
@@ -3077,14 +3081,21 @@ impl Engine {
                 if error.is::<discovery::StunLeaseLost>() {
                     return Err(error.context(FirstContact::RetryGuestStun));
                 }
-                if matches!(error.downcast_ref(), Some(FirstContact::NoReply { .. })) {
+                if let Some(FirstContact::NoReply { prediction, .. }) = error.downcast_ref() {
                     if !raw_retry && state["RawPredictionSupported"] == true {
                         return Err(error.context(FirstContact::TryPrediction));
                     }
                     if updated["HostEndpoint"] != state["HostEndpoint"] {
                         return Err(error.context(FirstContact::HostPortChanged));
                     }
-                    return Err(error.context(FirstContact::RetryRound));
+                    let retry = if *prediction && state["RawHostPrediction"] == true
+                        && !tcp_prediction::raw_pair_roles(&state)
+                    {
+                        FirstContact::RetryFixedRawRound
+                    } else {
+                        FirstContact::RetryRound
+                    };
+                    return Err(error.context(retry));
                 }
                 if matches!(error.downcast_ref(), Some(FirstContact::NativeNoReply))
                     || raw_retry && (error.is::<crate::assistance::RawRoundExpired>() || transient_signal(&error))
