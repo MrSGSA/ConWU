@@ -21,6 +21,8 @@ pub struct Announcement {
     #[serde(default)]
     pub traversal: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_paths: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pkarr_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_endpoints: Option<Vec<String>>,

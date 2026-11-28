@@ -1,7 +1,7 @@
 use crate::{
     adapter::{self, Adapter, Memory},
     assistance::{PAIRING_RETRIES, retry_pair_step, transient_signal},
-    discovery,
+    discovery::{self, direct_paths::DirectPaths},
     model::{Entry, Network, Settings},
     pkarr,
     transport::{self, Pipe, TlsIdentity},
@@ -29,6 +29,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 mod candidates;
 mod tcp_prediction;
 mod reconnect;
+mod direct_paths;
 use candidates::CandidateAttempts;
 use reconnect::RoundOutcome;
 
@@ -112,6 +113,7 @@ async fn coordinated_faketcp_does_not_reuse_a_listener_without_a_ready_receiver(
         policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None },
         observation_error: None,
         observation_retry_at: None,
+        ipv6: false,
     };
     app.engine.listeners.lock().unwrap().insert(key.clone(), listener);
     let old = cancel.clone();
@@ -135,6 +137,7 @@ async fn interrupted_mimic_stop_waits_for_the_same_helper_on_retry() -> Result<(
         cancel: cancel.clone(), finished: finished.clone(),
         policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None },
         observation_error: None, observation_retry_at: None,
+        ipv6: false,
     });
     let mut first = Box::pin(app.engine.release_unused_listener(&key));
     assert!(futures_util::poll!(&mut first).is_pending() && cancel.is_cancelled());
@@ -342,6 +345,7 @@ struct Listener {
     policy: ListenerPolicy,
     observation_error: Option<crate::raw::LocalCarrierError>,
     observation_retry_at: Option<Instant>,
+    ipv6: bool,
 }
 impl Listener {
     fn observation_retry_due(&self) -> bool {
@@ -786,15 +790,19 @@ impl Engine {
 
     pub(crate) fn note_peer_snapshot(&self, running: &Running, profile: &Profile, snapshot: &conwu_core::metadata::Snapshot) {
         let Some(presence) = reconnect::PeerPresence::read(profile, snapshot) else { return };
-        let (changed, restarted) = {
+        let (changed, retire_routes) = {
             let mut reconnect = running.reconnect.lock().unwrap();
             let (changed, restarted) = reconnect.update_peer(presence);
             if restarted && profile.pair.mode == "mimic" {
                 reconnect.retire_raw_listener(true);
             }
-            (changed, restarted)
+            let retire_routes = restarted
+                && !(stream_mode(&profile.pair.mode) && reconnect.direct_paths().is_some());
+            (changed, retire_routes)
         };
-        if restarted {
+        // A TCP/HTTPS socket from the new process can authenticate before its
+        // presence arrives. Its transport and link handshake already retire stale streams.
+        if retire_routes {
             if let Some(peer) = running.peer.lock().unwrap().as_mut() {
                 for route in peer.routes.values() { route.cancel.cancel(); }
                 peer.routes.clear();
@@ -882,6 +890,7 @@ impl Engine {
                     policy,
                     observation_error,
                     observation_retry_at,
+                    ipv6: false,
                 },
             );
             return Ok(());
@@ -897,6 +906,7 @@ impl Engine {
                 policy,
                 observation_error: None,
                 observation_retry_at: None,
+                ipv6: ipv6.is_some(),
             },
         );
         let mut tasks = Vec::new();
@@ -1603,11 +1613,14 @@ impl Engine {
         let native_prepare = mode == "faketcp";
         let follow_mapping = native_prepare && (follow_faketcp_stun || automatic);
         let native_port = n.settings.listen_port;
+        let client = locator.connect().await?;
+        ensure!(client.endpoint.is_ipv4() || stream_mode(mode), "当前承载的协调配对需要 IPv4");
+        let direct_paths = (stream_mode(mode) && automatic).then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
         let observe = async {
             if follow_mapping {
                 self.prepare_faketcp_receiver(&n.settings).await?;
             }
-            if !automatic || native_prepare || n.settings.tcp_stun.is_empty() {
+            if !automatic || native_prepare || n.settings.tcp_stun.is_empty() || client.endpoint.is_ipv6() {
                 return Ok(None);
             }
             // Discovery and an invitation own the same observation. Opening a
@@ -1627,7 +1640,11 @@ impl Engine {
             *running.observed_tcp.write().unwrap() = Some(addresses);
             Ok::<_, anyhow::Error>(Some(addresses))
         };
-        let (client, mut same_source) = tokio::try_join!(locator.connect(), observe)?;
+        let mut same_source = match observe.await {
+            Ok(path) => path,
+            Err(_) if direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
+            Err(error) => return Err(error),
+        };
         let endpoint = if follow_mapping {
             let mapping = self.faketcp_receiver(native_port)?;
             let observed = match mapping.observed_endpoint() {
@@ -1638,24 +1655,35 @@ impl Engine {
             };
             ensure!(discovery::public(observed.ip()), "FakeTCP TCP STUN 未返回公网地址");
             same_source = Some(discovery::TcpAddresses { local: mapping.local, mapped: observed, observer: mapping.observer });
-            observed
+            Some(observed)
         } else {
-            same_source.map(|path| path.mapped).or(endpoint)
-                .context("尚未取得公网 IPv4 候选，请等待 TCP STUN 观察或检查本机入口")?
+            same_source.map(|path| path.mapped).or(endpoint).filter(|_| client.endpoint.is_ipv4())
         };
+        ensure!(endpoint.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
+            "尚未取得可用的直连候选，请检查本机监听与协调入口");
         let prediction = same_source.filter(|_| stream_mode(mode) && automatic)
             .and_then(|path| tcp_prediction::ObservedPath::new(path.local, path.mapped, path.observer));
         let probe = same_source.map(|path| crate::assistance::ProbePlan::new(mode, path.observer));
         let probe_hash = probe.as_ref().map(crate::assistance::ProbePlan::hash).transpose()?;
         let host = Host::new(name, Some(node_private))?;
         let mut create = json!({
-            "Endpoint":endpoint.to_string(),"HostRoom":host.ticket.code,"Commitment":host.key.commitment,
+            "Endpoint":endpoint.map(|endpoint| endpoint.to_string()).unwrap_or_default(),"HostRoom":host.ticket.code,"Commitment":host.key.commitment,
             "Mode":mode,"Ready":!native_prepare,"TcpPrediction":prediction.is_some(),
             "RawHostPrediction":raw_tcp_mode(mode) && n.settings.manual_endpoint.is_empty(),
             "RawMultiCandidate":true,"RawRoundSync":true,"MimicEndpointRotation":mode == "mimic","ProbePlan":probe,"ProbeHash":probe_hash
         });
+        if let Some(paths) = &direct_paths {
+            create["DirectPaths"] = json!(1);
+            create["LanEndpoints"] = json!(paths.lan);
+            if client.endpoint.is_ipv6() && paths.ipv6.is_some() {
+                create["Ipv6ListenPort"] = json!(native_port);
+            }
+        }
         if raw_tcp_mode(mode) && automatic && probe.is_some() { create["RawPairRoles"] = json!(1); }
         let (state, retries) = client.create_pair_room(create).await?;
+        if direct_paths.as_ref().is_some_and(|paths| paths.ipv6.is_some()) {
+            let _ = client.register_ipv6(&state, native_port).await;
+        }
         if retries > 0 {
             let _ = self.events.try_send(Event::Log { level: "INFO".into(),
                 text: format!("协调配对创建房间重试 {retries} 次后成功") });
@@ -1663,9 +1691,11 @@ impl Engine {
         let confirmed = crate::assistance::ProbePlan::read(&state, mode)?;
         ensure!(confirmed == probe, "协调器返回了不同的 TCP STUN 探测配置");
         let room = state["Room"].as_str().filter(|s| crate::assistance::short_code(s)).context("辅助会话编号无效")?;
-        let code = DirectCode {
-            endpoint: client.endpoint, mode: mode.into(), room: room.into(), punch: false, coordinator: true,
-        }.issue()?;
+        let locator_endpoint = if client.endpoint.is_ipv6() {
+            SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), client.endpoint.port())
+        } else { client.endpoint };
+        let code = DirectCode { endpoint: locator_endpoint, mode: mode.into(), room: room.into(),
+            punch: false, coordinator: true }.issue()?;
         let code = locator.share_code(&code);
         {
             let mut rooms = self.rooms.lock().unwrap();
@@ -1744,8 +1774,8 @@ impl Engine {
                     let matching = ["Room", "Token", "HostRoom", "Commitment", "Mode", "ProbePlan", "ProbeHash"]
                         .iter().all(|k| updated[*k] == state[*k]);
                     if !matching { break; }
-                    let Some(reported) = updated["HostEndpoint"].as_str().and_then(|s| s.parse::<SocketAddr>().ok()) else { break };
-                    if reported != endpoint && !(follow_mapping && reported.ip() == endpoint.ip()) { break; }
+                    let reported = updated["HostEndpoint"].as_str().and_then(|s| s.parse::<SocketAddr>().ok());
+                    if reported != endpoint && !(follow_mapping && reported.zip(endpoint).is_some_and(|(next, old)| next.ip() == old.ip())) { break; }
                     let guest = updated["GuestEndpoint"].as_str()
                         .and_then(|s| crate::assistance::candidate(s).ok());
                     if guest != guest_endpoint {
@@ -2103,6 +2133,7 @@ impl Engine {
                         boot_id: Some(running.boot),
                         traversal: crate::managed::capabilities(&running)
                             .and_then(|c| serde_json::to_value(c).ok()),
+                        direct_paths: None,
                         pkarr_source: source,
                         existing_endpoints: Some(own),
                         existing_entry_only: n.settings.existing_only(),
@@ -2386,6 +2417,7 @@ impl Engine {
         profile: &Profile,
         own: &[SocketAddr],
         mapping: Option<discovery::TcpAddresses>,
+        paths: Option<&DirectPaths>,
     ) {
         let name = self.device_name.read().unwrap().clone();
         let announcement = conwu_core::metadata::Announcement {
@@ -2398,6 +2430,7 @@ impl Engine {
             name: name.clone(),
             boot_id: Some(running.boot),
             traversal: crate::managed::capabilities(running).and_then(|c| serde_json::to_value(c).ok()),
+            direct_paths: paths.and_then(|paths| serde_json::to_value(paths).ok()),
             pkarr_source: None,
             existing_endpoints: Some(own.iter().map(ToString::to_string).collect()),
             existing_entry_only: false,
@@ -2438,6 +2471,7 @@ impl Engine {
             let connected = running.metrics.read().unwrap().connected;
             let coordinated = n.settings.discovery_mode == "coordinator"
                 && !n.settings.existing_only() && !n.settings.service.is_empty();
+            let native_paths = coordinated && stream_mode(mode);
             let presence_only = running.reconnect.lock().unwrap().presence_delay().is_some();
             if coordinated && !connected && !n.paused && presence_only {
                 raw_reconnect.take();
@@ -2445,7 +2479,8 @@ impl Engine {
                 if observed.is_some_and(|path| discovery::local_route(path.observer).ok() != Some(path.local.ip())) {
                     running.reconnect.lock().unwrap().reset();
                 } else {
-                    self.announce_member(&running, &n, profile, &announced_endpoints, observed).await;
+                    let paths = native_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
+                    self.announce_member(&running, &n, profile, &announced_endpoints, observed, paths.as_ref()).await;
                     let delay = running.reconnect.lock().unwrap().presence_delay();
                     if let Some(delay) = delay {
                         tokio::select! {
@@ -2482,10 +2517,19 @@ impl Engine {
                     running.metrics.write().unwrap().error = format!("接收器恢复失败：{e}");
                 }
             }
-            let fast_poll = running.reconnect.lock().unwrap().fast_native_poll();
             let observed = *running.observed_tcp.read().unwrap();
-            if !connected && !n.paused && !n.settings.existing_only() && stream_mode(mode)
-                && n.settings.discovery_mode == "coordinator" && let (Some(wait), Some(observed)) = (fast_poll, observed)
+            let paths = native_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
+            let ipv4_available = paths.as_ref().is_none_or(|paths| paths.ipv6.is_none())
+                || discovery::direct_paths::ipv4_available(&n.settings.tcp_stun);
+            let fast_poll = if ipv4_available && native_paths && !connected && !n.paused {
+                let state = running.reconnect.lock().unwrap();
+                state.fast_native_poll().map(|wait| (wait, state.direct_paths()))
+            } else { None };
+            let fast_poll = fast_poll.and_then(|(wait, paths)| {
+                paths.is_none_or(|paths| paths.dial_tiers(true).iter().all(Vec::is_empty))
+                    .then_some(wait)
+            });
+            if let (Some(wait), Some(observed)) = (fast_poll, observed)
                 && observed.local.port() == n.settings.listen_port
             {
                 tokio::select! {
@@ -2516,6 +2560,7 @@ impl Engine {
                 gateway = gateway_acquire.take().unwrap().await.ok().flatten();
             }
             if !n.settings.existing_only()
+                && ipv4_available
                 && n.settings.extra.get("disableGatewayMapping") != Some(&json!(true))
             {
                 if gateway
@@ -2550,9 +2595,10 @@ impl Engine {
                 let _ = g.close().await;
             }
             if !n.settings.existing_only() {
-                if let Some(candidate) =
-                    discovery::ipv6_candidate(n.settings.listen_port).filter(|_| stream_mode(mode))
-                {
+                let ipv6 = if let Some(paths) = &paths { paths.ipv6 } else if stream_mode(mode) {
+                    self.local_direct_paths(&n, None).ipv6
+                } else { None };
+                if let Some(candidate) = ipv6 {
                     own.push(candidate)
                 }
                 if mode == "faketcp" {
@@ -2578,7 +2624,7 @@ impl Engine {
                             }
                         }
                     }
-                } else {
+                } else if ipv4_available {
                     let mut observation = tokio::select! {
                         _ = running.cancel.cancelled() => break,
                         observation = running.tcp_observation.lock() => observation,
@@ -2612,6 +2658,7 @@ impl Engine {
             }
             let mut peer_candidates: Vec<SocketAddr> = Vec::new();
             let mut coordinator_available = false;
+            let mut preferred_connected = false;
             if n.settings.discovery_mode == "pkarr"
                 && !n.settings.existing_only()
                 && !n.peer_pkarr.is_empty()
@@ -2643,10 +2690,13 @@ impl Engine {
                 }
             }
             if coordinated {
-                self.announce_member(&running, &n, profile, &own, mapping).await;
+                self.announce_member(&running, &n, profile, &own, mapping, paths.as_ref()).await;
                 if running.cancel.is_cancelled() { break; }
                 announced_endpoints.clone_from(&own);
-                coordinator_available = self.coordinate_member(&running, &n, profile, &own, mapping,
+                if native_paths && !connected && remote_member(profile).is_some() {
+                    preferred_connected = self.reconnect_direct_paths(&running, &n, profile).await;
+                }
+                coordinator_available = preferred_connected || self.coordinate_member(&running, &n, profile, &own, mapping,
                     &mut member_client, &mut raw_reconnect).await;
             }
             if n.settings.discovery_mode == "pkarr"
@@ -2749,7 +2799,7 @@ impl Engine {
                 last_connected_since = connected_since;
                 mimic_bootstrap_wait = None;
             }
-            if !connected && remote_member(profile).is_some()
+            if !connected && !preferred_connected && remote_member(profile).is_some()
                 && running.reconnect.lock().unwrap().presence_delay().is_none()
             {
                 let mut entries = n
@@ -2910,6 +2960,7 @@ impl Engine {
         stop: &CancellationToken,
     ) -> Result<()> {
         let assistance = if code.coordinator {
+            ensure!(!code.locator_only() || coordinator.is_some(), "此直连码需要完整的 HTTPS 协调地址");
             let connect = async {
                 if let Some(locator) = coordinator {
                     locator.connect().await.context("无法连接直连码中的 HTTPS 协调服务器")
@@ -2928,6 +2979,10 @@ impl Engine {
                 "Mode":code.mode,"TcpPrediction":stream_mode(&code.mode),"RawHostPrediction":raw_retry,"RawMultiCandidate":true,"RawRoundSync":true
             });
             if raw_retry { input["RawPairRoles"] = json!(1); }
+            if stream_mode(&code.mode) {
+                input["DirectPaths"] = json!(1);
+                input["LanEndpoints"] = json!([]);
+            }
             let (state, retries) = client.join_pair_room(&input).await.map_err(|error| {
                 if coordinator.is_none() && transient_signal(&error) {
                     error.context("无法通过直连码中的 IP 访问协调服务器，请粘贴主机复制的完整直连码或填写协调地址")
@@ -3202,12 +3257,17 @@ impl Engine {
             assistance.is_some_and(|(_, state)| state["RawHostPrediction"] == true);
         let probe = assistance.map(|(_, state)| crate::assistance::ProbePlan::read(state, &code.mode))
             .transpose()?.flatten();
-        ensure!(!coordinated_only || probe.is_some(), "协调服务器未提供统一探测配置");
+        let direct_paths = assistance.map(|(_, state)| crate::assistance::room_host_paths(state)).transpose()?.flatten();
+        ensure!(!coordinated_only || probe.is_some() || direct_paths.is_some(), "协调服务器未提供统一探测配置");
         if raw_prediction {
             tracing::debug!(mode = %code.mode, "首次配对进入原始 TCP 主机端口预测");
         }
-        if let Some((_, state)) = assistance {
-            target.endpoint = crate::assistance::candidate(state["HostEndpoint"].as_str().unwrap())?;
+        let mut ipv4_fallback = true;
+        if let Some((client, state)) = assistance {
+            ipv4_fallback = client.endpoint.is_ipv4() && state["HostEndpoint"].as_str().is_some_and(|s| !s.is_empty());
+            if ipv4_fallback {
+                target.endpoint = crate::assistance::candidate(state["HostEndpoint"].as_str().unwrap())?;
+            }
             target.room = state["HostRoom"].as_str().unwrap().into();
         }
         let key = &exchange.key;
@@ -3232,7 +3292,15 @@ impl Engine {
         // XDP initialization already has its own 45-second bound. The first
         // contact must allow that setup plus the bounded pairing RPC to finish.
         let initial_limit = if cfg!(windows) && code.mode == "mimic" { 55 } else { 8 };
-        let initial = if coordinated_only || probe.is_some() { None } else {
+        let preferred = if let (Some(paths), Some((_, state))) = (&direct_paths, assistance) {
+            self.pair_direct_paths(&code.mode, state, paths, &request, stop).await
+        } else { None };
+        let initial = if let Some((peer, pipe, ticket)) = preferred {
+            target.endpoint = peer;
+            Some(Ok(Ok((pipe, ticket))))
+        } else if !ipv4_fallback {
+            anyhow::bail!("协调登记的 LAN／IPv6 入口未回应，当前没有可用的 IPv4 协调路径");
+        } else if coordinated_only || probe.is_some() { None } else {
             let direct = async {
                 ensure!(!raw_prediction, "普通双向探测已完成，进入端口预测");
                 #[cfg(feature = "lab-api")]

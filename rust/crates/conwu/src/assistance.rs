@@ -1,5 +1,6 @@
 //! Coordinator hint scheduling. Never carries business data or enrollment.
 use anyhow::{Context, Result, ensure};
+use crate::discovery::direct_paths::DirectPaths;
 use conwu_core::{
     crypto as c,
     identity::{Member, Profile},
@@ -274,6 +275,7 @@ struct Participant {
     prediction: bool,
     raw_round_sync: bool,
     raw_pair_roles_v1: bool,
+    direct_paths: Option<DirectPaths>,
 }
 struct Room {
     owner: Participant,
@@ -411,6 +413,32 @@ fn matches_source(s: &str, source: IpAddr) -> Result<()> {
     ensure!(candidate(s)?.ip() == source, "候选与观察来源不符");
     Ok(())
 }
+
+fn direct_paths(input: &Value, mode: &str, source: IpAddr) -> Result<Option<DirectPaths>> {
+    if !conwu_core::code::stream_mode(mode) || input["DirectPaths"].as_u64() != Some(1) {
+        return Ok(None);
+    }
+    let lan = serde_json::from_value(input["LanEndpoints"].clone()).context("局域网候选无效")?;
+    let ipv6 = input.get("Ipv6ListenPort").map(|port| observed_ipv6(source, port)).transpose()?;
+    let paths = DirectPaths { lan, ipv6 };
+    ensure!(paths.valid(), "直连候选无效或数量超限");
+    Ok(Some(paths))
+}
+
+fn observed_ipv6(source: IpAddr, port: &Value) -> Result<SocketAddr> {
+    let port = port.as_u64().and_then(|port| u16::try_from(port).ok()).filter(|port| *port >= 1024)
+        .context("IPv6 监听端口无效")?;
+    ensure!(source.is_ipv6() && crate::discovery::public(source), "IPv6 候选需要从公网 IPv6 连接登记");
+    Ok(SocketAddr::new(source, port))
+}
+
+fn shares_lan(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => a == b,
+        (IpAddr::V6(a), IpAddr::V6(b)) => u128::from(a) >> 64 == u128::from(b) >> 64,
+        _ => false,
+    }
+}
 impl Assist {
     pub fn limit(&self, source: IpAddr) -> Result<()> {
         let mut rate = self.rate.lock().unwrap();
@@ -453,7 +481,13 @@ impl Assist {
         });
         if matches!(action, "create" | "create-retry") {
             let endpoint = text("Endpoint");
-            matches_source(&endpoint, source)?;
+            let mode = text("Mode");
+            let paths = direct_paths(input, &mode, source)?;
+            if endpoint.is_empty() {
+                ensure!(paths.as_ref().is_some_and(|paths| !paths.is_empty()), "主机缺少可用直连候选");
+            } else {
+                matches_source(&endpoint, source)?;
+            }
             let request = text("RequestId");
             ensure!((action == "create" && request.is_empty()) || conwu_core::valid_id(&request),
                 "创建协调房间的请求标识无效");
@@ -465,7 +499,6 @@ impl Assist {
                     "创建协调房间的请求与原申请不符");
                 return Ok(room_state(key, room, &room.owner));
             }
-            let mode = text("Mode");
             let host_room = text("HostRoom");
             let commitment = text("Commitment");
             ensure!(
@@ -477,6 +510,7 @@ impl Assist {
                 "辅助会话无效或容量已满"
             );
             let probe = ProbePlan::read(input, &mode)?;
+            ensure!(!endpoint.is_empty() || probe.is_none(), "没有 IPv4 入口时无法使用 IPv4 探测计划");
             ensure!(probe.as_ref().is_none_or(|plan| !plan.observer.ip().is_loopback() || source.is_loopback()),
                 "公网配对不能指定本机 STUN 地址");
             let probe_hash = probe.as_ref().map(ProbePlan::hash).transpose()?;
@@ -498,6 +532,7 @@ impl Assist {
                     prediction,
                     raw_round_sync: input["RawRoundSync"] == true,
                     raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
+                    direct_paths: paths,
                 },
                 guest: None,
                 withdrawn_guest: None,
@@ -536,7 +571,8 @@ impl Assist {
         ensure!(short_code(&key), "辅助会话编号无效");
         let r = rooms.get_mut(&key).context("辅助会话已过期")?;
         if action == "describe" {
-            ensure!(r.probe.is_some(), "此会话请使用主机复制的完整直连码");
+            ensure!(r.probe.is_some() || r.owner.direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
+                "此会话请使用主机复制的完整直连码");
             return Ok(json!({"Mode":r.mode,"Expires":r.expires}));
         }
         if action == "join" {
@@ -548,6 +584,8 @@ impl Assist {
                     && text("Mode") == r.mode,
                 "辅助申请无效"
             );
+            let paths = if r.owner.direct_paths.is_some() { direct_paths(input, &r.mode, source)? } else { None };
+            ensure!(!r.owner.endpoint.is_empty() || paths.is_some(), "该房间需要支持 LAN／IPv6 直连候选的客户端");
             if let Some(g) = &r.guest {
                 ensure!(
                     g.source == source && g.request == request && g.commitment == commitment,
@@ -568,6 +606,7 @@ impl Assist {
                     prediction,
                     raw_round_sync: input["RawRoundSync"] == true,
                     raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
+                    direct_paths: paths,
                 });
             }
             return Ok(room_state(&key, r, r.guest.as_ref().unwrap()));
@@ -593,6 +632,13 @@ impl Assist {
                 .filter(|g| c::eq(token.as_bytes(), g.token.as_bytes()))
                 .context("辅助令牌无效")?
         };
+        if let Some(port) = input.get("RegisterIpv6") {
+            let ipv6 = observed_ipv6(source, port)?;
+            let paths = p.direct_paths.as_mut().context("此参与方未声明支持直连候选")?;
+            ensure!(paths.ipv6.is_none_or(|prior| prior == ipv6), "IPv6 候选已登记");
+            paths.ipv6 = Some(ipv6);
+            return Ok(room_state(&key, r, if owner { &r.owner } else { r.guest.as_ref().unwrap() }));
+        }
         ensure!(p.source == source, "辅助会话来源已变化");
         if input["Withdraw"] == true {
             ensure!(!owner, "只有申请方能撤回辅助申请");
@@ -734,6 +780,7 @@ impl Assist {
         }
         if r.start.is_none()
             && r.owner.ready
+            && !r.owner.endpoint.is_empty()
             && r.guest
                 .as_ref()
                 .is_some_and(|g| g.ready && !g.endpoint.is_empty())
@@ -970,13 +1017,72 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
     if dynamic {
         state["RawPairRoles"] = json!(1);
     }
+    if p.direct_paths.is_some() && let Some(host_paths) = &r.owner.direct_paths
+        && r.guest.as_ref().is_none_or(|guest| guest.direct_paths.is_some())
+    {
+        state["DirectPaths"] = json!(1);
+        state["HostPaths"] = json!(host_paths);
+        state["GuestPaths"] = json!(r.guest.as_ref().and_then(|guest| guest.direct_paths.as_ref()));
+        state["SharedLan"] = json!(r.guest.as_ref().is_some_and(|guest| shares_lan(r.owner.source, guest.source)));
+        if !host_paths.is_empty() { state["ShortCode"] = json!(true); }
+    }
     state
+}
+
+pub(crate) fn room_host_paths(state: &Value) -> Result<Option<DirectPaths>> {
+    if state["DirectPaths"].as_u64() != Some(1) { return Ok(None); }
+    let mode = state["Mode"].as_str().unwrap_or("");
+    ensure!(conwu_core::code::stream_mode(mode), "此承载暂不支持协调直连候选");
+    let paths: DirectPaths = serde_json::from_value(state["HostPaths"].clone())?;
+    ensure!(paths.valid(), "协调返回的主机直连候选无效");
+    Ok(Some(paths))
 }
 #[cfg(test)]
 mod raw_pair_role_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_path_rooms_bind_ipv6_and_keep_the_legacy_ipv4_shape() -> Result<()> {
+        let service = Assist::default();
+        let owner: IpAddr = "192.0.2.1".parse()?;
+        let owner_v6: IpAddr = "2001:470:51::3".parse()?;
+        let core = json!({"Endpoint":"192.0.2.1:44000","HostRoom":"123456","Commitment":"A".repeat(64),
+            "Mode":"tcp","DirectPaths":1,"LanEndpoints":["10.7.12.10:44000"]});
+        let host = service.request("create", &core, owner)?;
+        let room = host["Room"].as_str().unwrap();
+        let register = json!({"Token":host["Token"],"RegisterIpv6":44000});
+        assert!(service.request(room, &register, owner).is_err());
+        let updated = service.request(room, &register, owner_v6)?;
+        assert_eq!(updated["HostPaths"]["Ipv6"], "[2001:470:51::3]:44000");
+        assert!(service.request(room, &register, "2001:470:51::4".parse()?).is_err());
+        let mut join = json!({"Code":room,"Mode":"tcp","Commitment":"B".repeat(64),"RequestId":conwu_core::id()});
+        let legacy = service.request("join", &join, owner)?;
+        assert!(room_host_paths(&legacy)?.is_none());
+        assert_eq!(legacy["HostEndpoint"], core["Endpoint"]);
+        service.request(room, &json!({"Token":legacy["Token"],"Withdraw":true}), owner)?;
+        join["RequestId"] = json!(conwu_core::id());
+        join["DirectPaths"] = json!(1);
+        join["LanEndpoints"] = json!([]);
+        let current = service.request("join", &join, owner)?;
+        assert_eq!(current["SharedLan"], true);
+        assert_eq!(room_host_paths(&current)?.unwrap().ipv6, Some("[2001:470:51::3]:44000".parse()?));
+
+        let mut ipv6_only = core;
+        ipv6_only["Endpoint"] = json!("");
+        ipv6_only["LanEndpoints"] = json!([]);
+        ipv6_only["Ipv6ListenPort"] = json!(44000);
+        let host = service.request("create", &ipv6_only, owner_v6)?;
+        assert_eq!(host["HostEndpoint"], "");
+        assert_eq!(host["HostPaths"]["Ipv6"], "[2001:470:51::3]:44000");
+        join["Code"] = host["Room"].clone();
+        let guest = service.request("join", &join, "2001:470:52::1".parse()?)?;
+        assert_eq!(guest["SharedLan"], false);
+        assert_eq!(guest["ShortCode"], true);
+        assert_eq!(guest["Round"], json!(uuid::Uuid::nil()));
+        Ok(())
+    }
 
     #[test]
     fn six_digit_coordinator_code_requires_matching_observer_plan_before_start() -> Result<()> {
@@ -1032,6 +1138,7 @@ mod tests {
             http: reqwest::Client::builder().no_proxy().build()?,
             base: format!("http://{endpoint}/").parse()?,
             endpoint,
+            ipv6: None,
         };
         let result = client.describe_pair(code).await;
         server.abort();
@@ -1073,6 +1180,7 @@ mod tests {
             http: reqwest::Client::builder().no_proxy().build()?,
             base: format!("http://{address}/").parse()?,
             endpoint: address,
+            ipv6: None,
         };
         let input = json!({"Endpoint":endpoint,"HostRoom":"123456","Commitment":"A".repeat(64),"Mode":"tcp"});
         let (restored, retries) = client.create_pair_room(input.clone()).await?;
@@ -1130,6 +1238,7 @@ mod tests {
             http: reqwest::Client::builder().no_proxy().build()?,
             base: format!("http://{endpoint}/").parse()?,
             endpoint,
+            ipv6: None,
         };
         let error = client.post("limit", &json!({}), None).await.unwrap_err();
         assert!(error.to_string().contains("请重新生成直连码"));
@@ -1188,6 +1297,7 @@ mod tests {
             http: reqwest::Client::builder().no_proxy().build()?,
             base: format!("http://{endpoint}/").parse()?,
             endpoint,
+            ipv6: None,
         };
         let ports: Vec<_> = client.raw_pair_candidates(&state, round).await?
             .into_iter().map(|addr| addr.port()).collect();
@@ -1912,7 +2022,7 @@ impl InviteLocator {
         }
     }
     pub async fn connect(&self) -> Result<Client> {
-        Ok(self.client.get_or_try_init(|| Client::open_resolved(&self.service, &self.pin, false, true))
+        Ok(self.client.get_or_try_init(|| Client::open_resolved(&self.service, &self.pin, false, true, true))
             .await?.clone())
     }
 }
@@ -1922,20 +2032,21 @@ pub struct Client {
     http: reqwest::Client,
     base: url::Url,
     pub endpoint: SocketAddr,
+    ipv6: Option<(SocketAddr, reqwest::Client)>,
 }
 impl Client {
     pub async fn open(service: &str, pin: &str, bootstrap: bool) -> Result<Self> {
-        Self::open_resolved(service, pin, bootstrap, false).await
+        Self::open_resolved(service, pin, bootstrap, false, false).await
     }
-    async fn open_resolved(service: &str, pin: &str, bootstrap: bool, public_only: bool) -> Result<Self> {
+    async fn open_resolved(service: &str, pin: &str, bootstrap: bool, public_only: bool, allow_ipv6: bool) -> Result<Self> {
         crate::discovery::validate_service(service)?;
         let mut base = url::Url::parse(service)?;
         if !base.path().ends_with('/') {
             base.set_path(&(base.path().to_owned() + "/"));
         }
-        let host = base.host_str().context("协调域名缺失")?;
+        let host = base.host_str().context("协调域名缺失")?.trim_matches(['[', ']']);
         let port = base.port_or_known_default().unwrap();
-        let usable = |ip: &IpAddr| ip.is_ipv4() && (!public_only || crate::discovery::public(*ip));
+        let usable = |ip: &IpAddr| (ip.is_ipv4() || allow_ipv6) && (!public_only || crate::discovery::public(*ip));
         let addresses = crate::dns::with_recent_ip(crate::dns::EndpointKind::Coordinator, host, port, async {
             Ok(crate::dns::addresses(host).await?.into_iter().filter(usable).collect())
         }).await?
@@ -1943,17 +2054,27 @@ impl Client {
             .filter(usable)
             .map(|ip| SocketAddr::new(ip, port))
             .collect::<Vec<_>>();
-        let endpoint = *addresses.first().context(if public_only {
-            "辅助直连码需要公网 IPv4 协调节点"
+        let mut ipv4 = addresses.iter().copied().filter(SocketAddr::is_ipv4).collect::<Vec<_>>();
+        let ipv6 = addresses.into_iter().filter(|address| address.is_ipv6()
+            && crate::discovery::local_route(*address).is_ok()).collect::<Vec<_>>();
+        if !ipv6.is_empty() {
+            ipv4.retain(|address| crate::discovery::local_route(*address).is_ok());
+        }
+        let preferred = if ipv4.is_empty() { &ipv6 } else { &ipv4 };
+        let endpoint = *preferred.first().context(if allow_ipv6 {
+            "辅助直连码需要可达的公网协调节点"
         } else {
             "协调辅助需要 IPv4"
         })?;
-        let http =
-            crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, &addresses)))?;
+        let http = crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, preferred)))?;
+        let ipv6 = if let Some(alternate) = ipv6.first().filter(|_| endpoint.is_ipv4()) {
+            Some((*alternate, crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, &ipv6)))?))
+        } else { None };
         Ok(Self {
             http,
             base,
             endpoint,
+            ipv6,
         })
     }
     pub async fn post(&self, path: &str, input: &Value, auth: Option<&str>) -> Result<Value> {
@@ -2013,16 +2134,30 @@ impl Client {
             expires > unix_seconds() && expires <= unix_seconds() + 305,
             "辅助会话已过期"
         );
-        let host = candidate(result["HostEndpoint"].as_str().context("主机候选缺失")?)?;
+        let paths = room_host_paths(&result)?;
+        let host = result["HostEndpoint"].as_str().context("主机候选缺失")?;
+        let host = if host.is_empty() {
+            ensure!(paths.is_some_and(|paths| !paths.is_empty()), "主机候选缺失");
+            None
+        } else { Some(candidate(host)?) };
         let guest = result["GuestEndpoint"].as_str().unwrap_or("");
         if !self.endpoint.ip().is_loopback() {
             ensure!(
-                crate::discovery::public(host.ip())
+                host.is_none_or(|endpoint| crate::discovery::public(endpoint.ip()))
                     && (guest.is_empty() || crate::discovery::public(candidate(guest)?.ip())),
                 "对外协调不能指示探测内网地址"
             );
         }
         Ok(result)
+    }
+
+    pub(crate) async fn register_ipv6(&self, state: &Value, port: u16) -> Option<Value> {
+        let (endpoint, http) = self.ipv6.as_ref()?;
+        if state["DirectPaths"] != 1 { return None; }
+        let alternate = Self { endpoint: *endpoint, http: http.clone(), base: self.base.clone(), ipv6: None };
+        let room = state["Room"].as_str()?;
+        let input = json!({"Token":state["Token"],"RegisterIpv6":port});
+        tokio::time::timeout(Duration::from_secs(2), alternate.room(room, &input)).await.ok()?.ok()
     }
 
     pub(crate) async fn create_pair_room(&self, mut input: Value) -> Result<(Value, u8)> {

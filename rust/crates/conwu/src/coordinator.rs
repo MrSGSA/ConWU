@@ -471,7 +471,7 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     let url = url::Url::parse(settings["listenUrl"].as_str().unwrap())?;
     let address: SocketAddr =
         format!("{}:{}", url.host_str().unwrap(), url.port().unwrap()).parse()?;
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let listener = bind_coordinator(address).await?;
     let stun_listener = if let Some(address) = settings["tcpStunListen"].as_str().filter(|s| !s.is_empty()) {
         Some(tokio::net::TcpListener::bind(address).await.context("TCP STUN 监听失败")?)
     } else {
@@ -621,6 +621,19 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     app.log("INFO", "Rust 本机协调服务已启动");
     Ok(())
 }
+
+async fn bind_coordinator(address: SocketAddr) -> Result<tokio::net::TcpListener> {
+    if address.ip().is_unspecified() && address.is_ipv6() {
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket2::SockRef::from(&socket).set_only_v6(false)?;
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(address)?;
+        return Ok(socket.listen(1024)?);
+    }
+    Ok(tokio::net::TcpListener::bind(address).await?)
+}
+
 fn authenticate(registry: &Registry, request: &Request, network: &str) -> Result<String> {
     ensure!(conwu_core::valid_id(network), "网络编号无效");
     let auth = request
@@ -936,7 +949,8 @@ async fn member_assist(
     )
 }
 fn client_source(trust: bool, request: &Request, remote: SocketAddr) -> std::net::IpAddr {
-    if trust && remote.ip().is_loopback() {
+    let remote = remote.ip().to_canonical();
+    if trust && remote.is_loopback() {
         if let Some(ip) = request
             .headers()
             .get("CF-Connecting-IP")
@@ -944,10 +958,10 @@ fn client_source(trust: bool, request: &Request, remote: SocketAddr) -> std::net
             .and_then(|value| value.parse::<std::net::IpAddr>().ok())
             .filter(|ip| !ip.is_unspecified() && !ip.is_multicast())
         {
-            return ip;
+            return ip.to_canonical();
         }
     }
-    remote.ip()
+    remote
 }
 #[test]
 fn forwarded_address_requires_explicit_trust_and_a_loopback_proxy() {
@@ -1048,14 +1062,15 @@ async fn stun_server(
         }
         let mut response = request.to_vec();
         response[..2].copy_from_slice(&[1, 1]);
-        let ip = match remote.ip() {
+        let source = remote.ip().to_canonical();
+        let ip = match source {
             std::net::IpAddr::V4(ip) => ip.octets().to_vec(),
             std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
         };
         response[2..4].copy_from_slice(&((ip.len() + 8) as u16).to_be_bytes());
         response.extend_from_slice(&0x20u16.to_be_bytes());
         response.extend_from_slice(&((ip.len() + 4) as u16).to_be_bytes());
-        response.extend_from_slice(&[0, if remote.is_ipv4() { 1 } else { 2 }]);
+        response.extend_from_slice(&[0, if source.is_ipv4() { 1 } else { 2 }]);
         response.extend_from_slice(&(remote.port() ^ 0x2112).to_be_bytes());
         response.extend(ip.iter().enumerate().map(|(i, b)| *b ^ request[4 + i]));
         tokio::time::timeout(Duration::from_secs(2), socket.write_all(&response)).await??;
@@ -1209,6 +1224,24 @@ pub async fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dual_stack_coordinator_reflects_the_clients_address_family() -> Result<()> {
+        let listener = bind_coordinator("[::]:0".parse()?).await?;
+        let port = listener.local_addr()?.port();
+        for address in ["127.0.0.1".parse()?, "::1".parse()?] {
+            let stop = CancellationToken::new();
+            let mut client = tokio::net::TcpStream::connect(SocketAddr::new(address, port)).await?;
+            let (mut server, remote) = listener.accept().await?;
+            let server_stop = stop.clone();
+            let reflection = tokio::spawn(async move { stun_server(&mut server, remote, &server_stop).await });
+            let observed = tokio::time::timeout(Duration::from_secs(3), crate::discovery::stun_tcp(&mut client)).await??;
+            stop.cancel();
+            reflection.await??;
+            assert_eq!(observed, client.local_addr()?);
+        }
+        Ok(())
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn coordinator_health_binds_origin_and_listener_restart_releases_port() -> Result<()> {
         let app = crate::tests::app().await?;
@@ -1310,6 +1343,7 @@ mod tests {
                 name: "共同设备".into(),
                 boot_id: None,
                 traversal: None,
+                direct_paths: None,
                 pkarr_source: None,
                 existing_endpoints: None,
                 existing_entry_only: false,

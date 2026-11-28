@@ -16,6 +16,7 @@ use tokio::{
 };
 
 mod stun_lease;
+pub(crate) mod direct_paths;
 pub(crate) use stun_lease::{StunLease, StunLeaseLost, StunLeaseStatus};
 
 pub fn validate_service(text: &str) -> Result<()> {

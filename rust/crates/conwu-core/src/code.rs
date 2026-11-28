@@ -92,9 +92,14 @@ fn take(bits: &[bool], at: &mut usize, n: usize) -> u128 {
     v
 }
 impl DirectCode {
+    pub fn locator_only(&self) -> bool {
+        self.coordinator && !self.punch && stream_mode(&self.mode)
+            && self.endpoint.is_ipv4() && self.endpoint.ip().is_unspecified() && self.endpoint.port() != 0
+    }
+
     pub fn issue(&self) -> Result<String> {
         ensure!(
-            valid_endpoint(&self.endpoint)
+            (valid_endpoint(&self.endpoint) || self.locator_only())
                 && self.room.len() == 6
                 && self.room.bytes().all(|b| b.is_ascii_digit()),
             "invalid direct-code endpoint or room"
@@ -228,18 +233,18 @@ impl DirectCode {
         };
         let port = take(&value, &mut at, 16) as u16;
         let room = take(&value, &mut at, 20);
-        let endpoint = SocketAddr::new(address, port);
-        ensure!(
-            room < 1_000_000 && valid_endpoint(&endpoint),
-            "invalid direct-code locator"
-        );
-        Ok(Self {
-            endpoint,
+        let code = Self {
+            endpoint: SocketAddr::new(address, port),
             mode: mode.into(),
             room: format!("{room:06}"),
             punch,
             coordinator,
-        })
+        };
+        ensure!(
+            room < 1_000_000 && (valid_endpoint(&code.endpoint) || code.locator_only()),
+            "invalid direct-code locator"
+        );
+        Ok(code)
     }
 }
 #[cfg(test)]
@@ -265,5 +270,17 @@ mod tests {
             assert_eq!(c.issue().unwrap(), text);
             assert_eq!(DirectCode::import(text).unwrap(), c);
         }
+    }
+
+    #[test]
+    fn locator_only_native_room_keeps_sixteen_symbols() -> Result<()> {
+        let code = DirectCode { endpoint: "0.0.0.0:1145".parse()?, mode: "https".into(),
+            room: "123456".into(), punch: false, coordinator: true };
+        let text = code.issue()?;
+        assert_eq!(text.bytes().filter(|&byte| byte != b'-').count(), 16);
+        assert_eq!(DirectCode::import(&text)?, code);
+        assert!(DirectCode { coordinator: false, ..code.clone() }.issue().is_err());
+        assert!(DirectCode { mode: "faketcp".into(), ..code }.issue().is_err());
+        Ok(())
     }
 }

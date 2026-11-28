@@ -1,4 +1,4 @@
-use crate::{model::Settings, runtime::remote_member};
+use crate::{discovery::direct_paths::DirectPaths, model::Settings, runtime::remote_member};
 use conwu_core::{identity::Profile, metadata::Snapshot};
 use std::{net::SocketAddr, time::Duration};
 use tokio::time::Instant;
@@ -44,6 +44,8 @@ pub(super) struct PeerPresence {
     boot: Option<Uuid>,
     endpoints: Vec<SocketAddr>,
     paused: bool,
+    direct_paths: Option<DirectPaths>,
+    expires: i64,
 }
 
 impl PeerPresence {
@@ -59,8 +61,10 @@ impl PeerPresence {
             .chain([announcement.endpoint]).filter_map(|endpoint| endpoint.parse().ok()).collect();
         endpoints.sort_unstable();
         endpoints.dedup();
+        let direct_paths = announcement.direct_paths.and_then(|value| serde_json::from_value::<DirectPaths>(value).ok())
+            .filter(DirectPaths::valid);
         Some(Self { revision: envelope.revision, device: peer.device, boot: announcement.boot_id,
-            endpoints, paused: announcement.connection_paused })
+            endpoints, paused: announcement.connection_paused, direct_paths, expires: announcement.expires })
     }
 }
 
@@ -116,7 +120,7 @@ impl Reconnect {
         let restarted = self.peer.as_ref().is_some_and(|peer| peer.device == next.device
             && peer.boot.is_some() && next.boot.is_some() && peer.boot != next.boot);
         let changed = self.peer.as_ref().is_none_or(|peer| peer.device != next.device || peer.boot != next.boot
-            || peer.endpoints != next.endpoints || peer.paused != next.paused);
+            || peer.endpoints != next.endpoints || peer.paused != next.paused || peer.direct_paths != next.direct_paths);
         self.peer = Some(next);
         if changed { self.reset(); }
         (changed, restarted)
@@ -124,6 +128,11 @@ impl Reconnect {
 
     pub(super) fn delay(&self) -> Duration {
         self.due.saturating_duration_since(Instant::now())
+    }
+
+    pub(super) fn direct_paths(&self) -> Option<DirectPaths> {
+        self.peer.as_ref().filter(|peer| !peer.paused && peer.expires > conwu_core::unix_seconds())?
+            .direct_paths.clone().filter(|paths| !paths.is_empty())
     }
 
     pub(super) fn presence_delay(&self) -> Option<Duration> {
@@ -232,7 +241,8 @@ mod tests {
 
     fn presence(revision: i64, boot: Uuid, port: u16) -> PeerPresence {
         PeerPresence { revision, device: "peer".into(), boot: Some(boot),
-            endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false }
+            endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false,
+            direct_paths: None, expires: conwu_core::unix_seconds() + 120 }
     }
 
     #[test]

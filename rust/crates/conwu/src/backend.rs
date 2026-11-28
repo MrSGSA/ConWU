@@ -1188,6 +1188,7 @@ impl App {
                     vec![DirectCode { endpoint: client.endpoint, mode, room: compact.into(), punch: false, coordinator: true }]
                 } else {
                     let code = DirectCode::import(compact)?;
+                    ensure!(!code.locator_only() || locator.is_some(), "此直连码需要完整的 HTTPS 协调地址");
                     if let Some(locator) = locator {
                         ensure!(code.coordinator, "此直连码不需要协调服务器地址");
                         coordinator = Some(crate::assistance::InviteLocator::parse(locator)?);
