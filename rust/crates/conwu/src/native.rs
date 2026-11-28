@@ -182,6 +182,9 @@ impl Attachment {
         let cancel = parent.child_token();
         let finished = CancellationToken::new();
         let mut io_task = None;
+        // The worker shuts down its receive thread during the Stop exchange.
+        #[cfg(windows)]
+        let broker_stop = CancellationToken::new();
         #[cfg(target_os = "linux")]
         let syn_sent = SynSubmission::default();
         #[cfg(target_os = "linux")]
@@ -206,12 +209,13 @@ impl Attachment {
             #[cfg(windows)]
             if let Some(raw) = raw {
                 let session = session.context("捕获会话缺失")?;
-                let stop = cancel.clone();
+                let stop = broker_stop.clone();
+                let failed = cancel.clone();
                 let hello = hello.clone();
                 io_task = Some(tokio::spawn(async move {
-                    let result = raw_channel(raw, pid, hello, session, stop.clone()).await;
+                    let result = raw_channel(raw, pid, hello, session, stop).await;
                     if result.is_err() {
-                        stop.cancel();
+                        failed.cancel();
                     }
                 }));
             }
@@ -225,6 +229,8 @@ impl Attachment {
             Ok(io) => io,
             Err(e) => {
                 cancel.cancel();
+                #[cfg(windows)]
+                broker_stop.cancel();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 if let Some(task) = io_task { let _ = task.await; }
@@ -298,6 +304,8 @@ impl Attachment {
             let _ = child.kill().await;
             let _ = child.wait().await;
             cancel.cancel();
+            #[cfg(windows)]
+            broker_stop.cancel();
             if let Some(task) = io_task { let _ = task.await; }
             #[cfg(windows)]
             crate::capture::retire(&descriptor);
