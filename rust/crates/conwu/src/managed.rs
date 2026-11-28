@@ -136,9 +136,10 @@ impl Prepared {
             socket.local_addr()?
         };
         let text = zeroize::Zeroizing::new(format!(
-            "{}\n-l {bind}\n-r {target}\n-k {}\n--raw-mode faketcp\n--fix-gro\n--seq-mode 3\n--fake-http test.ustc.edu.cn\n--log-level 4\n--disable-color\n",
+            "{}\n-l {bind}\n-r {target}\n-k {}\n--raw-mode faketcp\n--fix-gro\n--seq-mode 3\n--hb-len {}\n--fake-http test.ustc.edu.cn\n--log-level 4\n--disable-color\n",
             if context.protocol_client { "-c" } else { "-s" },
-            hex::encode_upper(&*raw_key)
+            hex::encode_upper(&*raw_key),
+            crate::raw::FAKETCP_HEARTBEAT_LEN,
         ));
         let name = format!("managed-raw-{}.conf", conwu_core::id());
         engine.store.write(&name, text.as_bytes(), false)?;

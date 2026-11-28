@@ -23,6 +23,8 @@ use tokio_util::task::TaskTracker;
 const BRIDGE_QUEUE: usize = 128;
 const MAX_DATAGRAM: usize = 2048;
 const BRIDGE_RECEIVE_BUFFER: usize = 256 * 1024;
+// The padding must leave room in a 1280-byte packet for IP, TCP, and worker framing.
+pub(crate) const FAKETCP_HEARTBEAT_LEN: &str = "1144";
 
 #[derive(Clone, Debug)]
 pub(crate) struct LocalCarrierError {
@@ -317,6 +319,8 @@ async fn spawn(
             "--fix-gro",
             "--seq-mode",
             "3",
+            "--hb-len",
+            FAKETCP_HEARTBEAT_LEN,
             "--fake-http",
             "test.ustc.edu.cn",
             "--log-level",

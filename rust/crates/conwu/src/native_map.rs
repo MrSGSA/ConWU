@@ -369,6 +369,8 @@ impl Mapping {
             "--fix-gro",
             "--seq-mode",
             "3",
+            "--hb-len",
+            crate::raw::FAKETCP_HEARTBEAT_LEN,
             "--fake-http",
             "test.ustc.edu.cn",
             "--log-level",
