@@ -8,7 +8,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     io,
-    net::{IpAddr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -130,6 +130,20 @@ mod tests {
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (a,b)=tokio::join!(TcpStream::connect(listener.local_addr().unwrap()),listener.accept());
         (a.unwrap(),b.unwrap().0)
+    }
+    #[tokio::test]
+    async fn scoped_tcpraw_listener_closes_foreign_streams_before_the_bridge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        let (tx, mut messages) = mpsc::channel(1);
+        let task = tokio::spawn(accept(listener, Some(Ipv4Addr::new(192, 0, 2, 1)), tx));
+        let mut stream = TcpStream::connect(local).await.unwrap();
+        let mut byte = [0];
+        let size = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte)).await.unwrap().unwrap();
+        assert_eq!(size, 0);
+        assert!(matches!(messages.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        task.abort();
+        let _ = task.await;
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -824,7 +838,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         let listener = tcp_socket(config.source, config.protected_tcp_peer.is_some())?.listen(128)?;
         engine
             .tasks
-            .push(tokio::spawn(accept(listener, tx.clone())));
+            .push(tokio::spawn(accept(listener, config.peer_ip, tx.clone())));
     }
     if !config.server {
         let udp = Arc::new(udp_endpoint()?);
@@ -903,10 +917,13 @@ fn input_commands() -> io::Result<(mpsc::Receiver<Message>, tokio::sync::oneshot
     })?;
     Ok((rx, stopped))
 }
-async fn accept(listener: TcpListener, tx: mpsc::Sender<Message>) {
+async fn accept(listener: TcpListener, peer_ip: Option<Ipv4Addr>, tx: mpsc::Sender<Message>) {
     loop {
         match listener.accept().await {
             Ok((stream, remote)) => {
+                if peer_ip.is_some_and(|ip| remote.ip() != IpAddr::V4(ip)) {
+                    continue;
+                }
                 // The output filter suppresses kernel packets only after the
                 // complete three-way handshake.
                 if prepare_system(&stream).is_err() {

@@ -945,7 +945,7 @@ impl ClientObservation {
     pub(crate) async fn first_pair_receiver(
         &self, engine: &Engine, mode: &str, peer: SocketAddr, wants_sender: bool,
     ) -> Result<Option<CandidateReceiver>> {
-        if cfg!(any(target_os = "linux", windows)) && matches!(mode, "mimic" | "phantun")
+        if cfg!(any(target_os = "linux", windows)) && matches!(mode, "mimic" | "phantun" | "tcpraw")
             && let IpAddr::V4(ip) = peer.ip()
         {
             match self.receiver_with_capture(engine, mode, peer, Capture::Peer(ip)).await {
@@ -1471,7 +1471,10 @@ impl Firewall {
                     "sport".into(),
                     local.port().to_string(),
                 ]);
-                if local.is_ipv6() && !local.ip().is_unspecified() {
+                if let Some(peer) = peer_scope {
+                    rule.extend(["ip".into(), "saddr".into(), local.ip().to_string(),
+                        "ip".into(), "daddr".into(), peer.to_string()]);
+                } else if local.is_ipv6() && !local.ip().is_unspecified() {
                     rule.extend(["ip6".into(), "saddr".into(), local.ip().to_string()]);
                 }
                 if local.is_ipv6() && !server {

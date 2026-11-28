@@ -63,6 +63,11 @@ async fn phantun_first_pair_learns_an_unlisted_port_from_the_current_ticket() ->
     first_pair_learns_current_ticket("phantun").await
 }
 
+#[tokio::test]
+async fn tcpraw_first_pair_learns_an_unlisted_port_from_the_current_ticket() -> Result<()> {
+    first_pair_learns_current_ticket("tcpraw").await
+}
+
 async fn first_pair_learns_current_ticket(mode: &str) -> Result<()> {
     use conwu_core::pairing::{Reply, Request, Ticket, decode, encode};
     let app = crate::tests::app().await?;

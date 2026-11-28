@@ -44,7 +44,10 @@ impl Device {
             )
         };
         let flags = if mimic { WinDivertFlags::default() } else { WinDivertFlags::default().set_sniff() };
-        let exact = if config.server {
+        let exact = if let Some(peer) = config.peer_ip {
+            format!("ip.SrcAddr == {} and ip.DstAddr == {peer} and tcp.SrcPort == {}",
+                config.source.ip(), config.source.port())
+        } else if config.server {
             format!("tcp.SrcPort == {}", config.source.port())
         } else {
             format!(

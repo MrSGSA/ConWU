@@ -131,11 +131,11 @@ fn arguments() -> io::Result<Config> {
         return Err(invalid("peer-reflexive learning requires a Windows Mimic client"));
     }
     if config.peer_ip.is_some_and(|ip| {
-        !cfg!(any(target_os = "windows", target_os = "linux")) || !config.server || config.carrier != Carrier::Mimic
+        !cfg!(any(target_os = "windows", target_os = "linux")) || !config.server
             || config.source.is_ipv6() || config.source.ip().is_unspecified() || ip.is_unspecified() || ip.is_loopback()
             || ip.is_multicast() || ip.is_broadcast()
     }) {
-        return Err(invalid("peer IP scope requires an IPv4 Mimic listener on Windows or Linux"));
+        return Err(invalid("peer IP scope requires an IPv4 raw carrier listener on Windows or Linux"));
     }
     if config.protected_tcp_peer.is_some_and(|peer| {
         config.source.is_ipv6() || config.source.ip().is_unspecified() || peer.port() == 0
