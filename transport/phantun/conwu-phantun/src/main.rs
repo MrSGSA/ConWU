@@ -36,6 +36,7 @@ pub struct Config {
     pub source: SocketAddr,
     pub remote: SocketAddr,
     pub parent: u32,
+    pub peer_ip: Option<Ipv4Addr>,
     pub protected_tcp_peer: Option<SocketAddrV4>,
     pub control_peer: std::sync::Arc<std::sync::RwLock<Option<SocketAddrV4>>>,
 }
@@ -59,6 +60,7 @@ fn invalid_address(endpoint: SocketAddr) -> bool {
 fn arguments() -> io::Result<Config> {
     let mut args = std::env::args().skip(1);
     let mut role = None;
+    let mut peer_ip = None;
     let mut protected_tcp_peer = None;
     let (mut source, mut remote, mut owner) = (None, None, None);
     while let Some(flag) = args.next() {
@@ -71,6 +73,13 @@ fn arguments() -> io::Result<Config> {
             "--protected-tcp-peer" => {
                 if protected_tcp_peer.is_some() { return Err(invalid("duplicate protected TCP peer")); }
                 protected_tcp_peer = Some(args.next().ok_or_else(||invalid("missing protected TCP peer"))?.parse::<SocketAddrV4>().map_err(|_|invalid("invalid protected TCP peer"))?);
+            }
+            "--peer-ip" => {
+                if peer_ip.is_some() {
+                    return Err(invalid("duplicate coordinated peer IP"));
+                }
+                peer_ip = Some(args.next().ok_or_else(|| invalid("missing coordinated peer IP"))?
+                    .parse::<Ipv4Addr>().map_err(|_| invalid("invalid coordinated peer IP"))?);
             }
             "--source" => {
                 if source.is_some() {
@@ -113,6 +122,7 @@ fn arguments() -> io::Result<Config> {
         source: source.ok_or_else(|| invalid("missing source"))?,
         remote: remote.ok_or_else(|| invalid("missing remote"))?,
         parent: owner.ok_or_else(|| invalid("missing parent"))?,
+        peer_ip,
         protected_tcp_peer,
         control_peer: std::sync::Arc::new(std::sync::RwLock::new(protected_tcp_peer)),
     };
@@ -129,6 +139,12 @@ fn arguments() -> io::Result<Config> {
                 || result.source.is_ipv4() != result.remote.is_ipv4())
     {
         return Err(invalid("invalid owned carrier endpoint"));
+    }
+    if result.peer_ip.is_some_and(|ip| {
+        !result.server || !result.source.is_ipv4() || result.source.ip().is_unspecified()
+            || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast()
+    }) {
+        return Err(invalid("peer IP scope requires an IPv4 Phantun listener"));
     }
     if result.protected_tcp_peer.is_some_and(|peer| !result.source.is_ipv4()
         || result.source.ip().is_unspecified() || peer.port()==0 || peer.ip().is_unspecified()
@@ -232,7 +248,11 @@ async fn run(config: Config) -> io::Result<()> {
                                     event(json!({"event":"protected","abi":ABI,"peer":peer.to_string(),"id":id}));
                                 },
                                 Command::Punch(peer,greeting,probe)=>{
-                                    if Some(peer)==*config.control_peer.read().unwrap(){continue;}
+                                    if Some(peer) == *config.control_peer.read().unwrap()
+                                        || config.peer_ip.is_some_and(|ip| *peer.ip() != ip)
+                                    {
+                                        continue;
+                                    }
                                     let peer = SocketAddr::V4(peer);
                                     if let Some(tx)=peers.get(&peer){let _=tx.try_send(greeting);continue;}
                                     if peers.len()>=64{continue;}

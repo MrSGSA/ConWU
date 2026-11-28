@@ -945,11 +945,15 @@ impl ClientObservation {
     pub(crate) async fn first_pair_receiver(
         &self, engine: &Engine, mode: &str, peer: SocketAddr, wants_sender: bool,
     ) -> Result<Option<CandidateReceiver>> {
-        if cfg!(target_os = "linux") && mode == "mimic" && let IpAddr::V4(ip) = peer.ip() {
+        if cfg!(any(target_os = "linux", windows)) && matches!(mode, "mimic" | "phantun")
+            && let IpAddr::V4(ip) = peer.ip()
+        {
             match self.receiver_with_capture(engine, mode, peer, Capture::Peer(ip)).await {
                 Ok(receiver) => return Ok(Some(receiver)),
-                // Older Linux workers only implement the exact-tuple receiver.
-                Err(error) if wants_sender => tracing::debug!(%error, "Mimic 首配切回精确候选接收器"),
+                // Older workers may not support the scoped listener.
+                Err(error) if wants_sender && Capture::for_recovery(mode, peer) == Capture::Exact => {
+                    tracing::debug!(mode, %error, "首配切回原候选接收器");
+                }
                 Err(error) => return Err(error),
             }
         }

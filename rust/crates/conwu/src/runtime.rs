@@ -3210,7 +3210,7 @@ impl Engine {
     ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
         let mode = state["Mode"].as_str().context("配对承载缺失")?;
         let dynamic = tcp_prediction::raw_pair_roles(state);
-        let learns_port = dynamic && mode == "mimic" && prepared.learns_peer_port(registered.ip());
+        let learns_port = dynamic && prepared.learns_peer_port(registered.ip());
         let accepts_peer = |peer: SocketAddr, allowed: &[SocketAddr], offer_ready: bool| {
             peer.ip() == registered.ip()
                 && (!dynamic || allowed.contains(&peer) || learns_port && offer_ready)

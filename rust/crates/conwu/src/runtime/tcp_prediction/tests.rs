@@ -55,6 +55,15 @@ async fn first_pair_burst_guest_keeps_the_bridge_that_returned_the_bound_ticket(
 
 #[tokio::test]
 async fn mimic_first_pair_learns_an_unlisted_port_from_the_current_ticket() -> Result<()> {
+    first_pair_learns_current_ticket("mimic").await
+}
+
+#[tokio::test]
+async fn phantun_first_pair_learns_an_unlisted_port_from_the_current_ticket() -> Result<()> {
+    first_pair_learns_current_ticket("phantun").await
+}
+
+async fn first_pair_learns_current_ticket(mode: &str) -> Result<()> {
     use conwu_core::pairing::{Reply, Request, Ticket, decode, encode};
     let app = crate::tests::app().await?;
     let registered = SocketAddr::from((LOCAL, 42072));
@@ -64,8 +73,8 @@ async fn mimic_first_pair_learns_an_unlisted_port_from_the_current_ticket() -> R
     let unrelated = tokio::net::UdpSocket::bind((LOCAL, 0)).await?;
     let source = prepared.socket.local_addr()?;
     let commitment = "A".repeat(64);
-    let state = serde_json::json!({"Mode":"mimic","Commitment":commitment,"RawPairRoles":1,"ProbeHash":"B".repeat(64)});
-    let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
+    let state = serde_json::json!({"Mode":mode,"Commitment":commitment,"RawPairRoles":1,"ProbeHash":"B".repeat(64)});
+    let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", mode);
     let request = Request { method: "join".into(), ..Default::default() };
     let stop = CancellationToken::new();
     let mut lease = None;

@@ -19,8 +19,9 @@ impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
         let family = if config.source.is_ipv6() { "ipv6" } else { "ip" };
         let filter = if config.server {
+            let peer_scope = config.peer_ip.map(|ip| format!(" and ip.SrcAddr == {ip}")).unwrap_or_default();
             format!(
-                "inbound and {family} and tcp and tcp.DstPort == {}{}",
+                "inbound and {family} and tcp and tcp.DstPort == {}{}{peer_scope}",
                 config.source.port(),
                 if config.source.ip().is_unspecified() {
                     String::new()

@@ -18,6 +18,7 @@ import time
 REPO = Path(__file__).resolve().parents[2]
 RAW_MODES = ("faketcp", "phantun", "mimic", "tcpraw")
 MODES = (*RAW_MODES, "tcp", "https")
+REFLEXIVE_WORKERS = {"mimic": "conwu-raw", "phantun": "conwu-phantun"}
 TOPOLOGIES = {"3-4": (3, 4), "4-3": (4, 3)}
 PACKAGE_SHA = "0f90ae1341ecd649a1c72bfd38fb70344b253b5bbdc7664d5036dc2d073c1cd6"
 WAN = ("192.0.2.1", "198.51.100.1")
@@ -729,14 +730,14 @@ def captured_packets(path):
             yield json.loads(line)
 
 
-def probe_foreign_source(trial):
+def probe_foreign_source(trial, worker):
     listeners = []
     for pid in command("ip", "netns", "pids", trial.names[1]).split():
         try:
             args = Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode().rstrip("\0").split("\0")
         except FileNotFoundError:
             continue
-        if Path(args[0]).name != "conwu-raw" or "--server" not in args or "--peer-ip" not in args:
+        if Path(args[0]).name != worker or "--server" not in args or "--peer-ip" not in args:
             continue
         if args[args.index("--peer-ip") + 1] == WAN[0]:
             listeners.append(args[args.index("--source") + 1])
@@ -763,12 +764,12 @@ with socket.socket() as stream:
     return json.loads(command(*trial.ns(4, "python3", "-B", "-c", probe, GUEST_GATEWAY, host, port)))
 
 
-def run_mimic_reflexive(release, run, *, baseline):
+def run_peer_reflexive(release, run, mode, *, baseline):
     # Keep TCP STUN on the stepped pool and translate only peer traffic beyond it.
     port = 39091
-    trial = Trial("hotspot-reflexive-mimic", (4, 2), release, run, hotspot=2)
-    before_approval = None if baseline else lambda: probe_foreign_source(trial)
-    row = run_first_pair(trial, "hotspot-4-2", "mimic", shifted_host_port=port, before_approval=before_approval)
+    trial = Trial(f"hotspot-reflexive-{mode}", (4, 2), release, run, hotspot=2)
+    before_approval = None if baseline else lambda: probe_foreign_source(trial, REFLEXIVE_WORKERS[mode])
+    row = run_first_pair(trial, "hotspot-4-2", mode, shifted_host_port=port, before_approval=before_approval)
     guest_rounds = first_rounds(trial.evidence / "guest-rounds.json")
     offered = sorted({port for trace in guest_rounds for attempt in trace["attempts"].values()
                       for port in attempt["ordered_ports"]})
@@ -942,12 +943,14 @@ def run_tcp_behavior_case(run, release, identifier, outer_nat, hotspot=None):
 
 
 def main():
+    reflexive_cases = {f"{mode}-reflexive{suffix}": (mode, bool(suffix))
+                       for mode in REFLEXIVE_WORKERS for suffix in ("", "-baseline")}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
     parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior",
-                                             "mimic-reflexive-baseline", "mimic-reflexive"), default="baseline")
+                                             *reflexive_cases), default="baseline")
     args = parser.parse_args()
     run = args.run.resolve(strict=True)
     live = run / "live"
@@ -959,8 +962,9 @@ def main():
     if args.expect == "tcp-nat-behavior" and args.sha256 == PACKAGE_SHA:
         parser.error("TCP mapping diagnostics requires a candidate archive and its SHA-256")
     release, build = release_build(args.archive, args.sha256, live)
-    if args.expect in ("mimic-reflexive-baseline", "mimic-reflexive"):
-        row = run_mimic_reflexive(release, run, baseline=args.expect == "mimic-reflexive-baseline")
+    if args.expect in reflexive_cases:
+        mode, baseline = reflexive_cases[args.expect]
+        row = run_peer_reflexive(release, run, mode, baseline=baseline)
         write_json(run / "summary.json", {"expect": args.expect, "passed": row["passed"], "build": build,
                    "archiveSHA256": args.sha256, "cases": [row]})
         return 0 if row["passed"] else 1
