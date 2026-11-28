@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use tokio::time::{Instant, timeout};
 
+pub(crate) mod filter;
+
 #[derive(Clone, Copy)]
 struct Observers {
     primary: SocketAddrV4,
@@ -249,7 +251,19 @@ async fn measure(targets: Observers) -> Report {
 }
 
 pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
-    Ok(measure(Observers::parse(args)?).await.json())
+    let split = args.iter().position(|arg| arg == "--filter");
+    let (mapping, filtering) = match split {
+        Some(index) => (&args[..index], Some(filter::Settings::parse_args(&args[index + 1..])?)),
+        None => (args, None),
+    };
+    let report = measure(Observers::parse(mapping)?).await;
+    let mut output = report.json();
+    if let Some(settings) = filtering {
+        let (results, details) = filter::diagnose(settings, report.local).await;
+        output["filtering"] = results;
+        output["filteringDetails"] = details;
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

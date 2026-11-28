@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+
+use crate::discovery::tcp_nat::filter::{self, Settings as TcpFilterSettings};
 #[derive(Clone, serde::Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct WatchRequest {
@@ -303,6 +305,7 @@ pub fn validate(settings: &Value) -> Result<()> {
         let address: std::net::SocketAddrV4 = text.parse().context("TCP STUN 监听地址应为 IPv4:端口")?;
         ensure!(address.port() >= 1024, "TCP STUN 端口范围为1024–65535");
     }
+    TcpFilterSettings::parse(&settings["tcpNatFilter"])?;
     if let Some(text) = settings["publicUrl"].as_str().filter(|s| !s.is_empty()) {
         crate::discovery::validate_service(text)?;
         let endpoint = url::Url::parse(text)?;
@@ -477,6 +480,17 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     } else {
         None
     };
+    let filter_listener = if let Some(filter) = TcpFilterSettings::parse(&settings["tcpNatFilter"])? {
+        match tokio::net::TcpListener::bind(filter.endpoint()).await {
+            Ok(listener) => Some((listener, filter)),
+            Err(error) => {
+                tracing::warn!(%error, "TCP NAT 过滤诊断监听不可用");
+                None
+            }
+        }
+    } else {
+        None
+    };
     ensure!(
         !app.store.checked_file("coordinator-restore.json")?.exists(),
         "协调恢复未完成，请显式重新恢复完整备份"
@@ -595,6 +609,8 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     });
     app.engine.tracker.spawn(async move {
         let stun = stun_listener.map(|listener| tokio::spawn(serve_stun(listener, stop.clone())));
+        let filtering = filter_listener
+            .map(|(listener, settings)| tokio::spawn(filter::serve(listener, settings, stop.clone())));
         let connections = tokio_util::task::TaskTracker::new();
         let gate=Arc::new(tokio::sync::Semaphore::new(128));
         loop {
@@ -616,6 +632,7 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
         connections.close();
         connections.wait().await;
         if let Some(stun) = stun { let _ = stun.await; }
+        if let Some(filtering) = filtering { let _ = filtering.await; }
         finished.cancel();
     });
     app.log("INFO", "Rust 本机协调服务已启动");

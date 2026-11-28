@@ -603,20 +603,25 @@ pub(crate) async fn observe_tcp_from(local: SocketAddr, remote: SocketAddr) -> R
     observe_tcp_before(local, remote, None).await
 }
 
-async fn observe_tcp_before(
-    local: SocketAddr, remote: SocketAddr, deadline: Option<tokio::time::Instant>,
-) -> Result<TcpObservation> {
+fn reusable_tcp_v4() -> std::io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
     socket.set_reuse_address(true)?;
-    socket.set_linger(Some(Duration::ZERO))?;
     #[cfg(target_os = "linux")]
     socket.set_reuse_port(true)?;
-    socket.bind(&local.into()).with_context(|| format!("绑定 TCP STUN 源端口 {local}"))?;
     socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+async fn observe_tcp_before(
+    local: SocketAddr, remote: SocketAddr, deadline: Option<tokio::time::Instant>,
+) -> Result<TcpObservation> {
+    let socket = reusable_tcp_v4()?;
+    socket.set_linger(Some(Duration::ZERO))?;
+    socket.bind(&local.into()).with_context(|| format!("绑定 TCP STUN 源端口 {local}"))?;
     let socket: std::net::TcpStream = socket.into();
     let connect = tokio::net::TcpSocket::from_std_stream(socket).connect(remote);
     let mut stream = observer_stage(deadline, ObserverTimeout { stage: ObserverStage::Connect, local, remote }, connect)
