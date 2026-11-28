@@ -759,7 +759,8 @@ impl Session<'_> {
                 let (path, observation) = if let Some(mapping) = &fresh {
                     let mapped = mapping.mapped();
                     if mapped.ip() != IpAddr::V4(*self.path.mapped.ip()) { return Err(ExitChanged.into()); }
-                    let path = ObservedPath::new(mapping.local, mapped, mapping.observer)
+                    let observer = mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
+                    let path = ObservedPath::new(mapping.local, mapped, observer)
                         .context("FakeTCP 新发送端未取得公网映射")?;
                     (path, mapping.observation())
                 } else { replacement.unwrap_or((self.path, self.observation)) };
@@ -1257,7 +1258,7 @@ impl Engine {
         let path = if mode == "faketcp" {
             self.fake_mappings.read().unwrap().get(&n.settings.listen_port)
                 .filter(|m| !m.cancel.is_cancelled())
-                .and_then(|m| for_listener(m.local, m.observed_endpoint()?, m.observer))
+                .and_then(|m| for_listener(m.local, m.observed_endpoint()?, m.observer?))
         } else {
             (*running.observed_tcp.read().unwrap()).into_iter().chain(observation)
                 .find_map(|p| for_listener(p.local, p.mapped, p.observer))

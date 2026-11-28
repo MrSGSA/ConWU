@@ -33,7 +33,7 @@ int server_event_loop();
 int main(int argc, char *argv[]) {
 #ifdef STREAMLINK_LINUX
     if(argc==2 && strcmp(argv[1],"--native-info")==0) {
-        puts("{\"backend\":\"linux-raw\",\"wireProtocol\":\"udp2raw-http-c4995ea\",\"client\":true,\"server\":true,\"ipv4\":true,\"preparedStart\":true,\"simultaneousOpen\":true,\"nativeAbi\":1,\"captureBroker\":0,\"directPairing\":1}");
+        puts("{\"backend\":\"linux-raw\",\"wireProtocol\":\"udp2raw-http-c4995ea\",\"client\":true,\"server\":true,\"ipv4\":true,\"ipv6\":true,\"ipv6Abi\":2,\"ipv6DirectAttach\":1,\"preparedStart\":true,\"simultaneousOpen\":true,\"nativeAbi\":1,\"captureBroker\":0,\"directPairing\":1}");
         return 0;
     }
     // Parent death must not leave a raw worker owning ports after a daemon crash.
@@ -49,7 +49,7 @@ int main(int argc, char *argv[]) {
 #ifdef UDP2RAW_NATIVE
     if (argc == 2 && strcmp(argv[1], "--native-info") == 0) {
         puts("{\"stage\":\"experimental\",\"client\":true,\"server\":true,"
-             "\"ipv4\":true,\"ipv6\":true,\"ipv6Abi\":2,\"ipv6Attach\":\"broker-only\",\"nativeAbi\":1,\"managedAttach\":\"single-peer-experimental\",\"wireProtocol\":\"udp2raw-http-c4995ea\","
+             "\"ipv4\":true,\"ipv6\":true,\"ipv6Abi\":2,\"ipv6DirectAttach\":1,\"ipv6Attach\":\"broker-only\",\"nativeAbi\":1,\"managedAttach\":\"single-peer-experimental\",\"wireProtocol\":\"udp2raw-http-c4995ea\","
              "\"preparedStart\":true,\"simultaneousOpen\":true,\"captureBroker\":1,\"wireControl\":1,\"tcpPeerReflexive\":1,\"pathDiagnostics\":1,\"legacyControl\":1,\"legacyEgress\":1,\"directPairing\":1,\"directPairingLimits\":{\"handshakes\":64,\"connections\":16,\"conversationsPerConnection\":2},"
 #ifdef UDP2RAW_TEST_IO
              "\"backend\":\"loopback-test-only\","

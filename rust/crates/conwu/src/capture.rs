@@ -212,7 +212,7 @@ impl Session {
             && self.descriptor.peer_reflexive
             && !s.frozen
             && packet.source.ip() == self.descriptor.peer.ip()
-            && packet.source != self.descriptor.observer
+            && Some(packet.source) != self.descriptor.observer
             && packet.payload == 0
             && matches!(packet.flags, 2 | 18)
             && s.began
@@ -238,7 +238,7 @@ impl Session {
 }
 pub struct Owner {
     local: SocketAddr,
-    observer: SocketAddr,
+    observer: Option<SocketAddr>,
     io: Arc<WinDivert>,
     stop: CancellationToken,
     sessions: Mutex<HashMap<uuid::Uuid, Weak<Session>>>,
@@ -250,7 +250,7 @@ impl Owner {
     pub fn open(
         components: &std::path::Path,
         local: SocketAddr,
-        observer: SocketAddr,
+        observer: Option<SocketAddr>,
         parent: &CancellationToken,
     ) -> Result<Arc<Self>> {
         let io = Arc::new(WinDivert::open(
@@ -296,7 +296,7 @@ impl Owner {
                 } else {
                     (p.target, p.source)
                 };
-                if local != owner.local || remote == owner.observer {
+                if local != owner.local || Some(remote) == owner.observer {
                     io.reinject(&bytes[..n], &address)?;
                     continue;
                 }
@@ -557,27 +557,24 @@ struct WinDivert {
 unsafe impl std::marker::Send for WinDivert {}
 unsafe impl Sync for WinDivert {}
 impl WinDivert {
-    fn open(path: &std::path::Path, local: SocketAddr, observer: SocketAddr) -> Result<Self> {
+    fn open(path: &std::path::Path, local: SocketAddr, observer: Option<SocketAddr>) -> Result<Self> {
         ensure!(
             local.port() != 0
                 && !local.ip().is_unspecified()
                 && !local.ip().is_loopback()
-                && local.is_ipv4() == observer.is_ipv4()
-                && local != observer,
+                && observer.is_none_or(|observer| {
+                    local.is_ipv4() == observer.is_ipv4() && local != observer
+                }),
             "捕获需要已保留的物理源端点"
         );
         let ip = if local.is_ipv4() { "ip" } else { "ipv6" };
-        let filter = std::ffi::CString::new(format!(
-            "!loopback and {ip} and tcp and ((inbound and {ip}.DstAddr == {} and tcp.DstPort == {} and ({ip}.SrcAddr != {} or tcp.SrcPort != {})) or (outbound and {ip}.SrcAddr == {} and tcp.SrcPort == {} and ({ip}.DstAddr != {} or tcp.DstPort != {})))",
-            local.ip(),
-            local.port(),
-            observer.ip(),
-            observer.port(),
-            local.ip(),
-            local.port(),
-            observer.ip(),
-            observer.port()
-        ))?;
+        let mut inbound = format!("inbound and {ip}.DstAddr == {} and tcp.DstPort == {}", local.ip(), local.port());
+        let mut outbound = format!("outbound and {ip}.SrcAddr == {} and tcp.SrcPort == {}", local.ip(), local.port());
+        if let Some(observer) = observer {
+            inbound.push_str(&format!(" and ({ip}.SrcAddr != {} or tcp.SrcPort != {})", observer.ip(), observer.port()));
+            outbound.push_str(&format!(" and ({ip}.DstAddr != {} or tcp.DstPort != {})", observer.ip(), observer.port()));
+        }
+        let filter = std::ffi::CString::new(format!("!loopback and {ip} and tcp and (({inbound}) or ({outbound}))"))?;
         Self::filtered(path, filter, 100, 16)
     }
     fn filtered(path: &std::path::Path, filter: std::ffi::CString, priority: i16, flags: u64) -> Result<Self> {

@@ -4,6 +4,17 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 const PAIR_PATH_WINDOW: Duration = Duration::from_secs(1);
 // Member routes become verified after the periodic one-second challenge.
 const MEMBER_PATH_WINDOW: Duration = Duration::from_secs(2);
+const FAKETCP_MEMBER_PATH_WINDOW: Duration = Duration::from_secs(3);
+
+pub(super) async fn coordinator_ipv6_route(service: &str) -> Option<IpAddr> {
+    let endpoint = url::Url::parse(service).ok()?;
+    let host = endpoint.host_str()?.trim_matches(['[', ']']);
+    let port = endpoint.port_or_known_default()?;
+    let addresses = tokio::time::timeout(Duration::from_secs(1), crate::dns::addresses(host)).await.ok()?.ok()?;
+    addresses.into_iter().filter(IpAddr::is_ipv6).find_map(|ip| {
+        discovery::local_route(SocketAddr::new(ip, port)).ok().filter(|ip| discovery::public(*ip))
+    })
+}
 
 async fn connect<T, F>(
     paths: &DirectPaths,
@@ -39,6 +50,13 @@ where
     None
 }
 
+impl Running {
+    pub(crate) fn preferred_paths_pending(&self) -> bool {
+        let paths = self.reconnect.lock().unwrap().untried_direct_paths();
+        paths.is_some_and(|paths| paths.dial_tiers(true).iter().any(|tier| !tier.is_empty()))
+    }
+}
+
 impl Engine {
     pub(super) fn local_direct_paths(
         &self,
@@ -64,22 +82,31 @@ impl Engine {
             .and_then(|profile| profile.local_ip().ok())
             .map(IpAddr::from);
         let mut paths = DirectPaths::local(port, preferred, virtual_ip);
-        if mode == "phantun" {
-            let ipv4_source = self
-                .raw_controls
-                .lock()
-                .unwrap()
-                .get(&(mode.to_owned(), port))
-                .map(|control| control.source.ip());
+        if matches!(mode, "phantun" | "faketcp") {
+            let ipv4_source = if mode == "faketcp" {
+                self.fake_mappings.read().unwrap().get(&port)
+                    .filter(|mapping| !mapping.cancel.is_cancelled())
+                    .map(|mapping| mapping.local.ip())
+            } else {
+                self.raw_controls.lock().unwrap().get(&(mode.to_owned(), port))
+                    .map(|control| control.source.ip())
+            };
             paths.lan.retain(|endpoint| {
                 endpoint.is_ipv6()
                     || ipv4_source
                         .is_some_and(|source| source.is_unspecified() || source == endpoint.ip())
             });
         }
-        if !ipv6 {
-            paths.ipv6 = None;
-            paths.lan.retain(SocketAddr::is_ipv4);
+        match ipv6 {
+            None => {
+                paths.ipv6 = None;
+                paths.lan.retain(SocketAddr::is_ipv4);
+            }
+            Some(address) if !address.is_unspecified() => {
+                paths.ipv6 = discovery::public(address).then(|| SocketAddr::new(address, port));
+                paths.lan.retain(|endpoint| endpoint.is_ipv4() || endpoint.ip() == address);
+            }
+            _ => {}
         }
         paths
     }
@@ -106,7 +133,7 @@ impl Engine {
                     let socket = transport::tcp_open_from(peer, source).await?;
                     transport::client_socket(mode, socket, "", true, &self.cancel).await?
                 } else {
-                    crate::raw::connect_from(
+                    crate::raw::connect_direct_from(
                         self,
                         mode,
                         peer,
@@ -116,8 +143,15 @@ impl Engine {
                     )
                     .await?
                 };
-                let ticket = rpc(&mut pipe, &mut request.clone(), stop)
-                    .await?
+                let mut request = request.clone();
+                let reply = if mode == "faketcp" {
+                    // The native worker may discard the first datagram while
+                    // finishing the outer handshake.
+                    rpc_with_wait(&mut pipe, &mut request, stop, RAW_CANDIDATE_RPC_WAIT).await?
+                } else {
+                    rpc(&mut pipe, &mut request, stop).await?
+                };
+                let ticket = reply
                     .ticket
                     .context("主机未返回配对票据")?;
                 validate_pair_ticket(&ticket, Some(state))?;
@@ -152,16 +186,19 @@ impl Engine {
         let Ok(reservation) = running.dialing.try_lock() else {
             return false;
         };
+        let Ok(mode) = network.settings.mode() else {
+            return false;
+        };
+        let window = if mode == "faketcp" { FAKETCP_MEMBER_PATH_WINDOW } else { MEMBER_PATH_WINDOW };
         let attempt = connect(
             &paths,
             true,
-            MEMBER_PATH_WINDOW,
+            window,
             &request,
             |peer, source| async move {
                 if tcp_prediction::member_link_verified(running, None) {
                     return Ok(());
                 }
-                let mode = network.settings.mode()?;
                 let stop = running.cancel.child_token();
                 let cleanup = stop.clone().drop_guard();
                 let pin = profile.pair.transport_key_pin.as_deref().unwrap_or("");
@@ -177,7 +214,7 @@ impl Engine {
                     )
                     .await?
                 } else {
-                    crate::raw::connect_from(self, mode, peer, source, &stop, "LAN／IPv6 成员重连")
+                    crate::raw::connect_direct_from(self, mode, peer, source, &stop, "LAN／IPv6 成员重连")
                         .await?
                 };
                 let pipe_closed = pipe.cancel.clone();
@@ -201,7 +238,11 @@ impl Engine {
             _ = running.cancel.cancelled() => false,
             result = attempt => result.is_some(),
         };
+        let connected = authenticated || tcp_prediction::member_link_verified(running, None);
+        if !connected {
+            running.reconnect.lock().unwrap().allow_ipv4_after_direct_paths(&request);
+        }
         drop(reservation);
-        authenticated || tcp_prediction::member_link_verified(running, None)
+        connected
     }
 }

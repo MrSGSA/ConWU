@@ -1077,17 +1077,15 @@ impl App {
                     .checked_add(2)
                     .context("没有空闲的本机源端口")?;
             }
-            let require_observation = settings.mode()? == "faketcp"
+            let prepare_faketcp = settings.mode()? == "faketcp"
                 && settings.discovery_mode == "coordinator" && !settings.existing_only()
                 && settings.manual_endpoint.is_empty();
-            if require_observation {
-                // Prepare the same-source receiver before creating Wintun or
-                // making the new network visible. A conflicting TCP tuple can
-                // then be retried without rebuilding the virtual adapter.
-                if let Err(error) = self.engine.prepare_faketcp_receiver(&settings).await {
+            if prepare_faketcp {
+                // Prepare a usable receiver before creating the virtual adapter.
+                if let Err(error) = self.engine.prepare_faketcp_entry(&settings).await {
                     if !discovery::stun_address_in_use(&error) { return Err(error); }
                     settings.listen_port = self.fresh_listen_port(&next, settings.listen_port, settings.source_port)?;
-                    self.engine.prepare_faketcp_receiver(&settings).await?;
+                    self.engine.prepare_faketcp_entry(&settings).await?;
                 }
             }
             if let Some(configuration) = next
@@ -1126,7 +1124,7 @@ impl App {
             next.networks.push(n.clone());
             let install = async { validate_bindings(&next)?; self.engine.install(n.clone()).await };
             if let Err(error) = install.await {
-                if require_observation {
+                if prepare_faketcp {
                     let key = ("faketcp".to_owned(), n.settings.listen_port);
                     if let Err(cleanup) = self.engine.release_unused_listener(&key).await {
                         self.log("WARN", &format!("未保存网络的接收器仍在释放：{cleanup}"));

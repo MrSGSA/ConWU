@@ -70,7 +70,7 @@ impl Lease {
         let capture = crate::capture::Owner::open(
             &engine.components,
             observation.local,
-            observation.observer,
+            Some(observation.observer),
             &running.cancel,
         )?;
         let now = unix_seconds();
@@ -181,7 +181,7 @@ impl Prepared {
             lease: lease.id,
             generation: lease.generation,
             local: lease.observation.local,
-            observer: lease.observation.observer,
+            observer: Some(lease.observation.observer),
             peer: remote,
             server: !context.protocol_client,
             broker: cfg!(windows),
@@ -503,6 +503,9 @@ pub async fn run(engine: Arc<Engine>, running: Arc<Running>) {
             let learning=capabilities(&running).is_some_and(|c|c.tcp_peer_reflexive==1)&&remote.tcp_peer_reflexive==1&&state.capabilities.tcp_peer_reflexive==1;
             if attempt.as_ref().is_some_and(|a|a.message.to_boot!=remote.boot_id||a.message.to_slot!=peer.slot||a.message.to_device!=peer.device||a.path.as_ref().is_some_and(CancellationToken::is_cancelled)||a.began.elapsed()>Duration::from_secs(35)&&!a.started){
                 if let Some(mut old)=attempt.take(){if let Some(path)=old.path.take(){path.cancel();}if let Some(p)=old.prepared.take(){close_confirmed(p).await;}}retry=Instant::now()+Duration::from_secs(5);
+            }
+            if running.preferred_paths_pending() && !attempt.as_ref().is_some_and(|active| active.started) {
+                return Ok(());
             }
             for message in state.traversal.iter().filter(|m|m.from_slot==peer.slot&&m.to_slot==profile.member.slot&&m.from_boot==remote.boot_id&&m.to_boot==running.boot){
                 message.verify(&profile.pair.network,&peer,&profile.member)?;

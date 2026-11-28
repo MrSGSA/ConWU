@@ -619,7 +619,35 @@ async fn connect_local(
     connect_from(engine, mode, remote, SocketAddr::new(ip, port), parent, purpose).await
 }
 
-pub(crate) async fn connect_from(
+pub(crate) async fn connect_direct_from(
+    engine: &Engine,
+    mode: &str,
+    remote: SocketAddr,
+    source: SocketAddr,
+    parent: &CancellationToken,
+    purpose: &'static str,
+) -> Result<Pipe> {
+    if mode != "faketcp" {
+        return connect_from(engine, mode, remote, source, parent, purpose).await;
+    }
+    let stop = parent.child_token();
+    let cleanup = stop.clone().drop_guard();
+    let mapping = crate::native_map::Mapping::bind_direct(engine, source, None, remote, &stop)?;
+    let (send, receive) = oneshot::channel();
+    engine.tracker.spawn(async move {
+        let result = mapping.client_pipe(remote, false, &stop).await;
+        let pipe_stop = result.as_ref().ok().map(|pipe| pipe.cancel.clone());
+        if send.send(result).is_ok() && let Some(pipe_stop) = pipe_stop {
+            pipe_stop.cancelled().await;
+        }
+        mapping.finish().await;
+    });
+    let pipe = receive.await??;
+    cleanup.disarm();
+    Ok(pipe)
+}
+
+async fn connect_from(
     engine: &Engine,
     mode: &str,
     remote: SocketAddr,
@@ -652,14 +680,26 @@ pub(crate) async fn connect_from(
 
 pub(crate) struct Ipv6Listener {
     socket: Arc<UdpSocket>,
-    child: Helper,
-    control: Control,
-    firewall: Firewall,
-    port: socket2::Socket,
+    backend: Ipv6Backend,
+}
+
+enum Ipv6Backend {
+    Phantun { child: Helper, control: Control, firewall: Firewall, reservation: socket2::Socket },
+    FakeTcp(Arc<crate::native_map::Mapping>),
 }
 
 impl Ipv6Listener {
-    pub(crate) async fn open(engine: &Engine, mode: &str, port: u16) -> Result<Self> {
+    pub(crate) async fn open(engine: &Engine, mode: &str, port: u16, preferred: Option<IpAddr>, stop: &CancellationToken) -> Result<Self> {
+        let socket = bind_bridge().await?;
+        let target = socket.local_addr()?;
+        if mode == "faketcp" {
+            let paths = crate::discovery::direct_paths::DirectPaths::local(port, preferred, None);
+            let source = paths.ipv6.or_else(|| paths.lan.into_iter().find(SocketAddr::is_ipv6))
+                .context("FakeTCP 未发现可用的本机 IPv6 地址")?;
+            crate::native_map::Mapping::check_ipv6_component(engine).await?;
+            let mapping = crate::native_map::Mapping::bind_direct(engine, source, Some(target), target, stop)?;
+            return Ok(Self { socket, backend: Ipv6Backend::FakeTcp(mapping) });
+        }
         let source = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
         // Reserve the port before installing the family-specific packet filter.
         let reservation = socket2::Socket::new(
@@ -669,26 +709,39 @@ impl Ipv6Listener {
         )?;
         reservation.set_only_v6(true)?;
         reservation.bind(&source.into())?;
-        let socket = bind_bridge().await?;
-        let target = socket.local_addr()?;
         let firewall = Firewall::open(mode, true, source, target)?;
         let (child, _, control) = spawn(
             engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收",
         ).await?;
-        Ok(Self {
-            socket, child, control: control.context("IPv6 承载组件未提供会话状态")?,
-            firewall, port: reservation,
-        })
+        let control = control.context("IPv6 承载组件未提供会话状态")?;
+        Ok(Self { socket, backend: Ipv6Backend::Phantun { child, control, firewall, reservation } })
+    }
+
+    pub(crate) fn address(&self) -> IpAddr {
+        match &self.backend {
+            Ipv6Backend::Phantun { .. } => Ipv6Addr::UNSPECIFIED.into(),
+            Ipv6Backend::FakeTcp(mapping) => mapping.local.ip(),
+        }
     }
 
     pub(crate) async fn serve(self, engine: &Arc<Engine>, mode: &str, stop: &CancellationToken) {
-        let Self { socket, child, control, firewall: _firewall, port: _reservation } = self;
-        let mut child = Some(child);
-        serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
-            &CancellationToken::new(), &engine.tracker).await;
-        stop.cancel();
-        if let Some(child) = child {
-            child.finish().await;
+        let Self { socket, backend } = self;
+        match backend {
+            Ipv6Backend::Phantun { child, control, firewall: _firewall, reservation: _reservation } => {
+                let mut child = Some(child);
+                serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
+                    &CancellationToken::new(), &engine.tracker).await;
+                stop.cancel();
+                if let Some(child) = child {
+                    child.finish().await;
+                }
+            }
+            Ipv6Backend::FakeTcp(mapping) => {
+                serve_listener(engine, mode, socket, &mut None, Some(&mapping.peers), stop,
+                    &mapping.cancel, &engine.tracker).await;
+                stop.cancel();
+                mapping.finish().await;
+            }
         }
     }
 }
@@ -941,7 +994,7 @@ pub async fn observe_client(
         return Ok(ClientObservation {
             local: mapping.local,
             mapped: mapping.mapped(),
-            observer: mapping.observer,
+            observer: mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?,
             tcp: tokio::sync::Mutex::new(None),
             native: Some(mapping),
             guard: None,
@@ -1134,10 +1187,11 @@ pub async fn listen(
     };
     let guard = Firewall::open(mode, true, source, target)?;
     let (mut child, control) = if let Some(mapping) = &mapping {
+        let observer = mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
         let mut observers = engine.raw_observers.lock().unwrap();
         ensure!(observers.len() < 256, "本机观察服务保护表超过限制");
-        guard.protect(source, mapping.observer)?;
-        observers.insert(format!("{}/{}", guard.name, mapping.observer));
+        guard.protect(source, observer)?;
+        observers.insert(format!("{}/{}", guard.name, observer));
         (None, None)
     } else {
         let (child, _, control) = spawn(

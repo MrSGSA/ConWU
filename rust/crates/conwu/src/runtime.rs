@@ -18,7 +18,7 @@ use conwu_core::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
@@ -110,10 +110,10 @@ async fn coordinated_faketcp_does_not_reuse_a_listener_without_a_ready_receiver(
     let finished = CancellationToken::new();
     let listener = Listener {
         cancel: cancel.clone(), finished: finished.clone(),
-        policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None },
+        policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None, direct_service: None },
         observation_error: None,
         observation_retry_at: None,
-        ipv6: false,
+        ipv6: None,
     };
     app.engine.listeners.lock().unwrap().insert(key.clone(), listener);
     let old = cancel.clone();
@@ -135,9 +135,9 @@ async fn interrupted_mimic_stop_waits_for_the_same_helper_on_retry() -> Result<(
     let finished = CancellationToken::new();
     app.engine.listeners.lock().unwrap().insert(key.clone(), Listener {
         cancel: cancel.clone(), finished: finished.clone(),
-        policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None },
+        policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None, direct_service: None },
         observation_error: None, observation_retry_at: None,
-        ipv6: false,
+        ipv6: None,
     });
     let mut first = Box::pin(app.engine.release_unused_listener(&key));
     assert!(futures_util::poll!(&mut first).is_pending() && cancel.is_cancelled());
@@ -338,6 +338,7 @@ struct ListenerPolicy {
     stun: Vec<String>,
     autonomous: bool,
     tls_peer: Option<String>,
+    direct_service: Option<String>,
 }
 struct Listener {
     cancel: CancellationToken,
@@ -345,7 +346,7 @@ struct Listener {
     policy: ListenerPolicy,
     observation_error: Option<crate::raw::LocalCarrierError>,
     observation_retry_at: Option<Instant>,
-    ipv6: bool,
+    ipv6: Option<IpAddr>,
 }
 impl Listener {
     fn observation_retry_due(&self) -> bool {
@@ -503,7 +504,6 @@ impl Engine {
             "Rust 实验版仅接收主从双机网络；旧多成员网络需要单独迁移"
         );
         network.settings.validate()?;
-        let observers = &network.settings.tcp_stun;
         if let Some(prior) = self.current(&network.id) {
             let old = prior.config.read().unwrap().clone();
             let previous = old.profile.as_ref().context("旧身份缺失")?;
@@ -513,8 +513,7 @@ impl Engine {
             );
             self.listen(
                 network.settings.mode()?,
-                network.settings.listen_port,
-                &observers,
+                &network.settings,
                 !network.settings.existing_only(),
                 if !network.created_here && profile.pair.mode == "https" {
                     profile.pair.transport_key_pin.as_deref()
@@ -636,12 +635,10 @@ impl Engine {
         };
         let id = network.id.clone();
         let mode = network.settings.mode()?.to_string();
-        let port = network.settings.listen_port;
         let listener_started = Instant::now();
         self.listen(
             &mode,
-            port,
-            &observers,
+            &network.settings,
             !network.settings.existing_only(),
             if !network.created_here && profile.pair.mode == "https" {
                 profile.pair.transport_key_pin.as_deref()
@@ -831,13 +828,14 @@ impl Engine {
     async fn listen(
         self: &Arc<Self>,
         mode: &str,
-        port: u16,
-        stun: &[String],
+        settings: &Settings,
         autonomous: bool,
         tls_peer: Option<&str>,
         require_observation: bool,
     ) -> Result<()> {
         let _transaction = self.listener_transaction.lock().await;
+        let port = settings.listen_port;
+        let stun = &settings.tcp_stun;
         let key = (mode.into(), port);
         let policy = ListenerPolicy {
             stun: if stream_mode(mode) || !autonomous {
@@ -851,6 +849,8 @@ impl Engine {
             } else {
                 None
             },
+            direct_service: (mode == "faketcp" && autonomous && settings.discovery_mode == "coordinator"
+                && !settings.service.is_empty()).then(|| settings.service.clone()),
         };
         let (unchanged, observation_retry_due) = self.listeners.lock().unwrap().get(&key)
             .map(|listener| (
@@ -869,19 +869,22 @@ impl Engine {
         let finished = CancellationToken::new();
         if !stream_mode(mode) {
             let stop = self.cancel.child_token();
-            let ipv6_listener = if mode == "phantun" {
-                match crate::raw::Ipv6Listener::open(self, mode, port).await {
+            let ipv6_listener = if mode == "phantun" || policy.direct_service.is_some() {
+                let preferred = if let Some(service) = &policy.direct_service {
+                    direct_paths::coordinator_ipv6_route(service).await
+                } else { None };
+                match crate::raw::Ipv6Listener::open(self, mode, port, preferred, &stop).await {
                     Ok(listener) => Some(listener),
                     Err(error) => {
-                        tracing::debug!(reason = %crate::logging::redact(&error.to_string()), "Phantun IPv6 接收器未就绪");
+                        tracing::debug!(%mode, reason = %crate::logging::redact(&error.to_string()), "原始承载 IPv6 接收器未就绪");
                         None
                     }
                 }
             } else {
                 None
             };
-            let ipv6 = ipv6_listener.is_some();
-            let ipv4_finished = if ipv6 { CancellationToken::new() } else { finished.clone() };
+            let ipv6 = ipv6_listener.as_ref().map(crate::raw::Ipv6Listener::address);
+            let ipv4_finished = if ipv6.is_some() { CancellationToken::new() } else { finished.clone() };
             let observation_error = match crate::raw::listen(
                 self,
                 mode,
@@ -894,9 +897,9 @@ impl Engine {
             )
             .await {
                 Ok(error) => error,
-                Err(error) if ipv6 && !require_observation => {
+                Err(error) if ipv6.is_some() && !require_observation => {
                     ipv4_finished.cancel();
-                    tracing::debug!(reason = %crate::logging::redact(&error.to_string()), "Phantun 使用 IPv6 接收器");
+                    tracing::debug!(%mode, reason = %crate::logging::redact(&error.to_string()), "原始承载使用 IPv6 接收器");
                     None
                 }
                 Err(error) => return Err(error),
@@ -913,6 +916,7 @@ impl Engine {
                 });
             }
             let observation_retry_at = observation_error.as_ref()
+                .filter(|_| ipv6.is_none() || !stun.is_empty())
                 .map(|_| Instant::now() + FAKETCP_OBSERVATION_RETRY);
             self.listeners.lock().unwrap().insert(
                 key,
@@ -938,7 +942,7 @@ impl Engine {
                 policy,
                 observation_error: None,
                 observation_retry_at: None,
-                ipv6: ipv6.is_some(),
+                ipv6: ipv6.as_ref().map(|_| Ipv6Addr::UNSPECIFIED.into()),
             },
         );
         let mut tasks = Vec::new();
@@ -987,9 +991,23 @@ impl Engine {
     }
 
     pub(crate) async fn prepare_faketcp_receiver(self: &Arc<Self>, settings: &crate::model::Settings) -> Result<()> {
-        self.listen("faketcp", settings.listen_port, &settings.tcp_stun, true, None, true).await?;
+        self.listen("faketcp", settings, true, None, true).await?;
         self.faketcp_receiver(settings.listen_port)?;
         Ok(())
+    }
+
+    pub(crate) async fn prepare_faketcp_entry(self: &Arc<Self>, settings: &Settings) -> Result<()> {
+        if let Some(source) = direct_paths::coordinator_ipv6_route(&settings.service).await {
+            self.listen("faketcp", settings, true, None, false).await?;
+            let key = ("faketcp".to_owned(), settings.listen_port);
+            let ipv6_ready = self.listeners.lock().unwrap().get(&key).is_some_and(|listener| {
+                listener.ipv6 == Some(source) && !listener.cancel.is_cancelled() && !listener.finished.is_cancelled()
+            });
+            if ipv6_ready {
+                return Ok(());
+            }
+        }
+        self.prepare_faketcp_receiver(settings).await
     }
 
     fn faketcp_receiver(&self, port: u16) -> Result<Arc<crate::native_map::Mapping>> {
@@ -1642,19 +1660,19 @@ impl Engine {
             &n.settings.certificate_pin,
         )?;
         let automatic = n.settings.manual_endpoint.is_empty();
-        let native_prepare = mode == "faketcp";
-        let follow_mapping = native_prepare && (follow_faketcp_stun || automatic);
         let native_port = n.settings.listen_port;
         let client = locator.connect().await?;
+        let native_faketcp = mode == "faketcp";
+        let follow_mapping = native_faketcp && client.endpoint.is_ipv4() && (follow_faketcp_stun || automatic);
         let direct_path_mode = conwu_core::code::supports_coordinated_direct_paths(mode);
         ensure!(client.endpoint.is_ipv4() || direct_path_mode, "当前承载的协调配对需要 IPv4");
-        let direct_paths = (direct_path_mode && automatic)
+        let mut direct_paths = (direct_path_mode && automatic)
             .then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
+        if native_faketcp && let Some(paths) = direct_paths.as_mut() {
+            paths.ipv6 = paths.ipv6.filter(|endpoint| Some(endpoint.ip()) == client.ipv6_source());
+        }
         let observe = async {
-            if follow_mapping {
-                self.prepare_faketcp_receiver(&n.settings).await?;
-            }
-            if !automatic || native_prepare || n.settings.tcp_stun.is_empty() || client.endpoint.is_ipv6() {
+            if !automatic || native_faketcp || n.settings.tcp_stun.is_empty() || client.endpoint.is_ipv6() {
                 return Ok(None);
             }
             // Discovery and an invitation own the same observation. Opening a
@@ -1680,19 +1698,30 @@ impl Engine {
             Err(error) => return Err(error),
         };
         let endpoint = if follow_mapping {
-            let mapping = self.faketcp_receiver(native_port)?;
-            let observed = match mapping.observed_endpoint() {
-                Some(address) => address,
-                None => retry_pair_step("FakeTCP 同源观察", |error| {
-                    !discovery::stun_address_in_use(error) && discovery::transient_observer(error)
-                }, |_| mapping.refresh()).await?,
-            };
-            ensure!(discovery::public(observed.ip()), "FakeTCP TCP STUN 未返回公网地址");
-            same_source = Some(discovery::TcpAddresses { local: mapping.local, mapped: observed, observer: mapping.observer });
-            Some(observed)
+            let ipv4 = async {
+                if direct_paths.as_ref().is_none_or(DirectPaths::is_empty) {
+                    self.prepare_faketcp_receiver(&n.settings).await?;
+                }
+                let mapping = self.faketcp_receiver(native_port)?;
+                let observer = mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
+                let mapped = match mapping.observed_endpoint() {
+                    Some(address) => address,
+                    None => retry_pair_step("FakeTCP 同源观察", |error| {
+                        !discovery::stun_address_in_use(error) && discovery::transient_observer(error)
+                    }, |_| mapping.refresh()).await?,
+                };
+                ensure!(discovery::public(mapped.ip()), "FakeTCP TCP STUN 未返回公网地址");
+                Ok::<_, anyhow::Error>(discovery::TcpAddresses { local: mapping.local, mapped, observer })
+            }.await;
+            match ipv4 {
+                Ok(path) => { same_source = Some(path); Some(path.mapped) }
+                Err(_) if direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
+                Err(error) => return Err(error),
+            }
         } else {
             same_source.map(|path| path.mapped).or(endpoint).filter(|_| client.endpoint.is_ipv4())
         };
+        let native_prepare = native_faketcp && endpoint.is_some();
         ensure!(endpoint.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
             "尚未取得可用的直连候选，请检查本机监听与协调入口");
         let prediction = same_source.filter(|_| stream_mode(mode) && automatic)
@@ -2536,8 +2565,7 @@ impl Engine {
                 if let Err(e) = self
                     .listen(
                         mode,
-                        n.settings.listen_port,
-                        &n.settings.tcp_stun,
+                        &n.settings,
                         !n.settings.existing_only(),
                         if !n.created_here && mode == "https" {
                             profile.pair.transport_key_pin.as_deref()
@@ -2644,11 +2672,11 @@ impl Engine {
                         .get(&n.settings.listen_port)
                         .cloned();
                     if let Some(current) = current {
-                        if let Ok(candidate) = current.refresh().await {
+                        if let Some(observer) = current.observer && let Ok(candidate) = current.refresh().await {
                             if !own.contains(&candidate) {
                                 faketcp_stun_endpoint = Some(candidate);
                             }
-                            mapping = Some(discovery::TcpAddresses { local: current.local, mapped: candidate, observer: current.observer });
+                            mapping = Some(discovery::TcpAddresses { local: current.local, mapped: candidate, observer });
                             own.push(candidate);
                         }
                         if running.metrics.read().unwrap().connected {

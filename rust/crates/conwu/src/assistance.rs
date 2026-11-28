@@ -2160,6 +2160,11 @@ impl Client {
         tokio::time::timeout(Duration::from_secs(2), alternate.room(room, &input)).await.ok()?.ok()
     }
 
+    pub(crate) fn ipv6_source(&self) -> Option<IpAddr> {
+        let endpoint = if self.endpoint.is_ipv6() { self.endpoint } else { self.ipv6.as_ref()?.0 };
+        crate::discovery::local_route(endpoint).ok()
+    }
+
     pub(crate) async fn create_pair_room(&self, mut input: Value) -> Result<(Value, u8)> {
         input["RequestId"] = json!(conwu_core::id());
         // A coordinator without retry support rejects create-retry. Retrying

@@ -80,6 +80,7 @@ pub(super) struct Reconnect {
     finished: Option<Uuid>,
     native_resamples: usize,
     fast_native_poll: bool,
+    direct_paths_exhausted: bool,
     private_raw: bool,
     retire_raw_listener: bool,
 }
@@ -90,7 +91,7 @@ impl Default for Reconnect {
         Self { peer: None, epoch: CancellationToken::new(), failures: 0,
             due: now, peer_ready: now, failure_started: None, presence_only: false,
             round: None, finished: None, native_resamples: 0,
-            fast_native_poll: false, private_raw: false, retire_raw_listener: false }
+            fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false }
     }
 }
 
@@ -108,6 +109,7 @@ impl Reconnect {
         self.finished = None;
         self.native_resamples = 0;
         self.fast_native_poll = false;
+        self.direct_paths_exhausted = false;
         self.private_raw = false;
         self.retire_raw_listener = false;
     }
@@ -135,6 +137,16 @@ impl Reconnect {
             .direct_paths.clone().filter(|paths| !paths.is_empty())
     }
 
+    pub(super) fn untried_direct_paths(&self) -> Option<DirectPaths> {
+        if self.direct_paths_exhausted { None } else { self.direct_paths() }
+    }
+
+    pub(super) fn allow_ipv4_after_direct_paths(&mut self, request: &CancellationToken) {
+        if !request.is_cancelled() {
+            self.direct_paths_exhausted = true;
+        }
+    }
+
     pub(super) fn presence_delay(&self) -> Option<Duration> {
         let delay = self.delay();
         (self.presence_only && !delay.is_zero()).then(|| delay.min(PRESENCE_POLL))
@@ -152,6 +164,7 @@ impl Reconnect {
 
     pub(super) fn disconnected(&mut self) {
         self.peer_ready = Instant::now();
+        self.direct_paths_exhausted = false;
     }
 
     pub(super) fn report(&self) -> (CancellationToken, Option<Uuid>) {
@@ -243,6 +256,27 @@ mod tests {
         PeerPresence { revision, device: "peer".into(), boot: Some(boot),
             endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false,
             direct_paths: None, expires: conwu_core::unix_seconds() + 120 }
+    }
+
+    #[test]
+    fn only_the_current_direct_path_attempt_can_release_ipv4_fallback() {
+        let mut state = Reconnect::default();
+        let mut peer = presence(1, Uuid::new_v4(), 40000);
+        peer.direct_paths = Some(DirectPaths {
+            lan: vec![SocketAddr::from(([10, 61, 0, 2], 40000))],
+            ipv6: None,
+        });
+        state.update_peer(peer);
+        let (expired, _) = state.report();
+        state.reset();
+        state.allow_ipv4_after_direct_paths(&expired);
+        assert!(state.untried_direct_paths().is_some());
+
+        let (current, _) = state.report();
+        state.allow_ipv4_after_direct_paths(&current);
+        assert!(state.untried_direct_paths().is_none());
+        state.disconnected();
+        assert!(state.untried_direct_paths().is_some());
     }
 
     #[test]

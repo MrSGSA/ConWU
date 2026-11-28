@@ -25,8 +25,8 @@ pub struct Mapping {
     tracker: TaskTracker,
     workers_tracker: TaskTracker,
     pub local: SocketAddr,
-    pub observer: SocketAddr,
-    target: SocketAddr,
+    pub observer: Option<SocketAddr>,
+    target: Option<SocketAddr>,
     components: PathBuf,
     lease: Uuid,
     pub(crate) generation: Uuid,
@@ -36,8 +36,18 @@ pub struct Mapping {
     pub peers: Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>,
     pub cancel: CancellationToken,
     _firewall: Option<crate::raw::Firewall>,
+    _reservation: Option<socket2::Socket>,
     #[cfg(windows)]
     capture: Arc<crate::capture::Owner>,
+}
+
+enum PortLease {
+    Observed(TcpObservation),
+    Reserved(socket2::Socket),
+}
+
+fn component(components: &std::path::Path) -> PathBuf {
+    components.join(if cfg!(windows) { "udp2raw-native.exe" } else { "udp2raw-native" })
 }
 #[derive(Clone, Copy)]
 struct LastObservation {
@@ -69,6 +79,17 @@ impl Worker {
 }
 
 impl Mapping {
+    pub(crate) async fn check_ipv6_component(engine: &Engine) -> Result<()> {
+        let mut command = Command::new(component(&engine.components));
+        command.arg("--native-info").kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let output = tokio::time::timeout(Duration::from_secs(2), command.output()).await??;
+        ensure!(output.status.success() && serde_json::from_slice::<serde_json::Value>(&output.stdout)?["ipv6DirectAttach"] == 1,
+            "FakeTCP 组件未提供 IPv6 直连接入");
+        Ok(())
+    }
+
     pub async fn open(
         engine: &Engine,
         port: u16,
@@ -77,31 +98,59 @@ impl Mapping {
         parent: &CancellationToken,
     ) -> Result<Arc<Self>> {
         let observed = discovery::observe_tcp(port, stun, engine, "faketcp").await?;
-        Self::from_observation(engine, observed, target, Arc::default(), None, parent)
+        Self::from_lease(engine, PortLease::Observed(observed), Some(target), Arc::default(), None, parent)
     }
 
     pub(crate) async fn fresh_sender(&self, engine: &Engine) -> Result<Arc<Self>> {
         let source = SocketAddr::new(self.local.ip(), 0);
+        let observer = self.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
+        let target = self.target.context("FakeTCP 缺少监听数据桥")?;
         let observed = tokio::time::timeout(discovery::TCP_OBSERVER_ATTEMPT,
-            discovery::observe_tcp_from(source, self.observer)).await??;
-        let firewall = crate::raw::Firewall::open("faketcp", true, observed.local, self.target)?;
+            discovery::observe_tcp_from(source, observer)).await??;
+        let firewall = crate::raw::Firewall::open("faketcp", true, observed.local, target)?;
         firewall.protect(observed.local, observed.observer)?;
-        Self::from_observation(engine, observed, self.target, self.peers.clone(), Some(firewall), &self.cancel)
+        Self::from_lease(engine, PortLease::Observed(observed), Some(target), self.peers.clone(), Some(firewall), &self.cancel)
     }
 
-    fn from_observation(
+    pub(crate) fn bind_direct(
         engine: &Engine,
-        observed: TcpObservation,
-        target: SocketAddr,
+        source: SocketAddr,
+        target: Option<SocketAddr>,
+        peer: SocketAddr,
+        parent: &CancellationToken,
+    ) -> Result<Arc<Self>> {
+        ensure!(!source.ip().is_unspecified() && (target.is_some() || source.is_ipv4() == peer.is_ipv4()),
+            "FakeTCP 直连源地址无效");
+        let domain = socket2::Domain::for_address(source);
+        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        if source.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        socket.bind(&source.into())?;
+        let local = socket.local_addr()?.as_socket().context("FakeTCP 直连租约地址无效")?;
+        let firewall = crate::raw::Firewall::open("faketcp", target.is_some(), local, peer)?;
+        Self::from_lease(engine, PortLease::Reserved(socket), target, Arc::default(), Some(firewall), parent)
+    }
+
+    fn from_lease(
+        engine: &Engine,
+        lease: PortLease,
+        target: Option<SocketAddr>,
         peers: Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>,
         firewall: Option<crate::raw::Firewall>,
         parent: &CancellationToken,
     ) -> Result<Arc<Self>> {
-        let local = observed.local;
-        let observer = observed.observer;
-        let mapped = observed.mapped;
+        let (local, observed, reservation) = match lease {
+            PortLease::Observed(observed) => (observed.local, Some(observed), None),
+            PortLease::Reserved(socket) => {
+                let local = socket.local_addr()?.as_socket().context("FakeTCP 租约地址无效")?;
+                (local, None, Some(socket))
+            }
+        };
+        let observer = observed.as_ref().map(|path| path.observer);
+        let mapped = observed.as_ref().map_or(local, |path| path.mapped);
         let cancel = parent.child_token();
-        let accept_unknown = firewall.is_none();
+        let accept_unknown = target.is_some() && (reservation.is_some() || firewall.is_none());
         #[cfg(windows)]
         let capture = crate::capture::Owner::open(&engine.components, local, observer, &cancel)?;
         let mapping = Arc::new(Self {
@@ -113,23 +162,24 @@ impl Mapping {
             components: engine.components.clone(),
             lease: Uuid::new_v4(),
             generation: Uuid::new_v4(),
-            observation: tokio::sync::Mutex::new(Some(observed)),
-            mapped: Mutex::new(LastObservation { endpoint: mapped, confirmed: Instant::now(), available: true }),
+            observation: tokio::sync::Mutex::new(observed),
+            mapped: Mutex::new(LastObservation { endpoint: mapped, confirmed: Instant::now(), available: observer.is_some() }),
             workers: tokio::sync::Mutex::new(HashMap::new()),
             peers,
             cancel,
             _firewall: firewall,
+            _reservation: reservation,
             #[cfg(windows)]
             capture,
         });
         #[cfg(windows)]
         let unknown = accept_unknown.then(|| mapping.capture.take_unknown()).flatten();
         #[cfg(target_os = "linux")]
-        let unknown = accept_unknown.then(|| linux_incoming(local, mapping.cancel.clone())).transpose()?;
+        let unknown = accept_unknown.then(|| linux_incoming(local, mapping.cancel.clone(), &mapping.workers_tracker)).transpose()?;
         if let Some(mut unknown) = unknown {
             let weak = Arc::downgrade(&mapping);
             let stop = mapping.cancel.clone();
-            tokio::spawn(async move {
+            mapping.workers_tracker.spawn(async move {
                 let mut rate = (Instant::now(), 0u8);
                 loop {
                     let peer = tokio::select! {_=stop.cancelled()=>break,p=unknown.recv()=>match p{Some(p)=>p,None=>break}};
@@ -169,13 +219,14 @@ impl Mapping {
         serde_json::json!({"backend":"prepared-start","local":self.local,"mapped":self.mapped(),"observer":self.observer,"workers":workers})
     }
     pub async fn refresh(&self) -> Result<SocketAddr> {
+        let observer = self.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
         let mut observed = self.observation.lock().await;
         let last = *self.mapped.lock().unwrap();
         ensure!(!self.cancel.is_cancelled(), "同源接收器已关闭");
         if last.available && last.confirmed.elapsed() < Duration::from_secs(4) {
             return Ok(last.endpoint);
         }
-        match discovery::renew_native_observation(&mut observed, self.local, self.observer).await {
+        match discovery::renew_native_observation(&mut observed, self.local, observer).await {
             Ok(mapped) => {
                 *self.mapped.lock().unwrap() = LastObservation { endpoint: mapped, confirmed: Instant::now(), available: true };
                 Ok(mapped)
@@ -212,9 +263,10 @@ impl Mapping {
 
     async fn prepare_worker(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool) -> Result<Arc<Attachment>> {
         ensure!(
-            peer.is_ipv4()
-                && peer != self.observer
+            peer.is_ipv4() == self.local.is_ipv4()
+                && Some(peer) != self.observer
                 && peer != self.local
+                && (peer.is_ipv4() || !learning && conwu_core::code::valid_endpoint(&peer))
                 && !self.cancel.is_cancelled(),
             "FakeTCP 同步候选无效"
         );
@@ -260,18 +312,14 @@ impl Mapping {
         };
         #[cfg(windows)]
         let session = self.capture.register(descriptor.clone())?;
-        let proxy = crate::raw::bind_bridge().await?;
+        let proxy = if self.target.is_some() { Some(crate::raw::bind_bridge().await?) } else { None };
         let bridge = if client {
             let reserve = UdpSocket::bind("127.0.0.1:0").await?;
             reserve.local_addr()?
         } else {
-            proxy.local_addr()?
+            proxy.as_ref().context("FakeTCP 缺少监听数据桥")?.local_addr()?
         };
-        let executable = self.components.join(if cfg!(windows) {
-            "udp2raw-native.exe"
-        } else {
-            "udp2raw-native"
-        });
+        let executable = component(&self.components);
         ensure!(executable.is_file(), "缺少 FakeTCP prepared-start 组件");
         let mut command = Command::new(executable);
         command
@@ -314,10 +362,10 @@ impl Mapping {
         .await?;
         let stop = attachment.cancel.child_token();
         let last = Arc::new(Mutex::new(Instant::now()));
-        if client {
+        if let (true, Some(target), Some(proxy)) = (client, self.target, &proxy) {
             proxy.connect(bridge).await?;
             let relay = crate::raw::bind_bridge().await?;
-            relay.connect(self.target).await?;
+            relay.connect(target).await?;
             let relay_address = relay.local_addr()?;
             self.peers.lock().unwrap().insert(relay_address, peer);
             let app = proxy.clone();
@@ -333,9 +381,8 @@ impl Mapping {
                 }
                 peers.lock().unwrap().remove(&relay_address);
             });
-        } else {
+        } else if let (false, Some(target), Some(proxy)) = (client, self.target, &proxy) {
             let token = stop.clone();
-            let target = self.target;
             let addresses = self.peers.clone();
             let ingress = proxy.clone();
             let last = last.clone();
@@ -397,7 +444,7 @@ impl Mapping {
                 attachment: attachment.clone(),
                 client,
                 bridge,
-                app: client.then_some(proxy),
+                app: if client { proxy } else { None },
                 stop,
                 last,
                 candidate_pipe: None,
@@ -558,18 +605,20 @@ impl Drop for Mapping {
 fn linux_incoming(
     local: SocketAddr,
     stop: CancellationToken,
+    tracker: &TaskTracker,
 ) -> Result<mpsc::Receiver<SocketAddr>> {
     use std::os::fd::AsRawFd;
+    let ethertype = if local.is_ipv4() { libc::ETH_P_IP } else { libc::ETH_P_IPV6 };
     let socket = socket2::Socket::new(
         socket2::Domain::from(libc::AF_PACKET),
         socket2::Type::RAW,
         Some(socket2::Protocol::from(
-            (libc::ETH_P_IP as u16).to_be() as i32
+            (ethertype as u16).to_be() as i32
         )),
     )?;
     socket.set_nonblocking(true)?;
     let (tx, rx) = mpsc::channel(16);
-    tokio::task::spawn_blocking(move || {
+    tracker.spawn_blocking(move || {
         let mut bytes = vec![0u8; 65549];
         while !stop.is_cancelled() {
             let mut poll = libc::pollfd {
@@ -601,10 +650,19 @@ fn linux_incoming(
                 continue;
             }
             let p = &bytes[ip..n];
-            if p[0] >> 4 != 4 || p[9] != 6 || u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0 {
-                continue;
-            }
-            let at = (p[0] & 15) as usize * 4;
+            let (at, total, origin, destination) = match (p[0] >> 4, local.ip()) {
+                (4, std::net::IpAddr::V4(_)) if p[9] == 6 && u16::from_be_bytes([p[6], p[7]]) & 0x3fff == 0 => {
+                    let origin = std::net::Ipv4Addr::new(p[12], p[13], p[14], p[15]);
+                    let destination = std::net::Ipv4Addr::new(p[16], p[17], p[18], p[19]);
+                    ((p[0] & 15) as usize * 4, u16::from_be_bytes([p[2], p[3]]) as usize, origin.into(), destination.into())
+                }
+                (6, std::net::IpAddr::V6(_)) if p[6] == 6 => {
+                    let origin = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&p[8..24]).unwrap());
+                    let destination = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&p[24..40]).unwrap());
+                    (40, 40 + u16::from_be_bytes([p[4], p[5]]) as usize, origin.into(), destination.into())
+                }
+                _ => continue,
+            };
             if at < 20 || p.len() < at + 20 {
                 continue;
             }
@@ -612,19 +670,19 @@ fn linux_incoming(
             if header < 20
                 || p.len() < at + header
                 || p[at + 13] != 2
-                || u16::from_be_bytes([p[2], p[3]]) as usize != at + header
+                || total != at + header
             {
                 continue;
             }
             let target = SocketAddr::new(
-                std::net::Ipv4Addr::new(p[16], p[17], p[18], p[19]).into(),
+                destination,
                 u16::from_be_bytes([p[at + 2], p[at + 3]]),
             );
             if target != local {
                 continue;
             }
             let source = SocketAddr::new(
-                std::net::Ipv4Addr::new(p[12], p[13], p[14], p[15]).into(),
+                origin,
                 u16::from_be_bytes([p[at], p[at + 1]]),
             );
             if source.port() != 0 {

@@ -137,9 +137,11 @@ void native_attach_configure() {
         (authorization[94] && (v6 || authorization[83]!=2 || authorization[92]!=1 || authorization[93]!=1))) reject("unsupported profile or descriptor");
     if (v6 && (read32(authorization+64) || read32(authorization+70) || read32(authorization+76) || authorization[92]!=1)) reject("IPv6 requires canonical broker descriptor");
     local=endpoint(authorization+(v6?96:64),read16(authorization+68));
-    helper=endpoint(authorization+(v6?112:70),read16(authorization+74));
+    const bool has_helper = read16(authorization+74) || memcmp(authorization+(v6?112:70), zero, v6?16:4);
+    if (!has_helper && authorization[94]) reject("peer port learning requires an observer");
+    if (has_helper) helper=endpoint(authorization+(v6?112:70),read16(authorization+74));
     peer=endpoint(authorization+(v6?128:76),read16(authorization+80));
-    if (helper==peer || local==peer || authorization[82]!=(program_mode==client_mode?1:2)) reject("tuple or role conflict");
+    if ((has_helper && (helper==local || helper==peer)) || local==peer || authorization[82]!=(program_mode==client_mode?1:2)) reject("tuple or role conflict");
     if (program_mode==client_mode) {
         if (!(remote_addr==peer)) reject("configured peer differs from authorization");
         source_addr=local; force_source_ip=1; source_port=local.get_port(); force_source_port=1;

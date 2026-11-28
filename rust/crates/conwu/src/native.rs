@@ -26,7 +26,7 @@ pub struct Descriptor {
     pub lease: Uuid,
     pub generation: Uuid,
     pub local: SocketAddr,
-    pub observer: SocketAddr,
+    pub observer: Option<SocketAddr>,
     pub peer: SocketAddr,
     pub server: bool,
     pub broker: bool,
@@ -40,13 +40,15 @@ impl Descriptor {
                 && !self.lease.is_nil()
                 && !self.generation.is_nil()
                 && self.local.is_ipv4() == self.peer.is_ipv4()
-                && self.local.is_ipv4() == self.observer.is_ipv4()
                 && self.local.port() != 0
-                && self.observer.port() != 0
                 && self.peer.port() != 0
                 && self.local != self.peer
-                && self.observer != self.peer
-                && self.local != self.observer,
+                && self.observer.is_none_or(|observer| {
+                    observer.is_ipv4() == self.local.is_ipv4()
+                        && observer.port() != 0
+                        && observer != self.local
+                        && observer != self.peer
+                }),
             "原生接入的端点或所有权无效"
         );
         ensure!(
@@ -54,12 +56,12 @@ impl Descriptor {
             "原生报文计量需要捕获所有者"
         );
         ensure!(
-            !self.peer_reflexive || self.broker && self.wire_metadata && self.local.is_ipv4(),
+            !self.peer_reflexive || self.broker && self.wire_metadata && self.local.is_ipv4() && self.observer.is_some(),
             "来源学习需要独立 IPv4 捕获及计量"
         );
         ensure!(
-            self.local.is_ipv4() || self.broker,
-            "IPv6 原生接入需要捕获 broker"
+            self.local.is_ipv4() || self.broker || cfg!(target_os = "linux") && self.observer.is_none(),
+            "IPv6 原生接入的捕获模式无效"
         );
         let mut frame = vec![0; if self.local.is_ipv4() { 96 } else { 144 }];
         frame[..4].copy_from_slice(b"SLNA");
@@ -73,10 +75,11 @@ impl Descriptor {
             frame[at..at + 16].copy_from_slice(&id.to_bytes_le());
         }
         for (at, extra, endpoint) in [
-            (64, 96, self.local),
+            (64, 96, Some(self.local)),
             (70, 112, self.observer),
-            (76, 128, self.peer),
+            (76, 128, Some(self.peer)),
         ] {
+            let Some(endpoint) = endpoint else { continue };
             match endpoint.ip() {
                 std::net::IpAddr::V4(ip) => frame[at..at + 4].copy_from_slice(&ip.octets()),
                 std::net::IpAddr::V6(ip) => frame[extra..extra + 16].copy_from_slice(&ip.octets()),
@@ -574,7 +577,7 @@ mod tests {
             lease: Uuid::new_v4(),
             generation: Uuid::new_v4(),
             local: "192.0.2.1:40000".parse()?,
-            observer: "203.0.113.1:3478".parse()?,
+            observer: Some("203.0.113.1:3478".parse()?),
             peer: "198.51.100.1:50000".parse()?,
             server: false,
             broker: false,
@@ -590,8 +593,39 @@ mod tests {
         assert_eq!(f[83], 2);
         assert_eq!(f.len(), 96);
         let mut invalid = d.clone();
-        invalid.peer = invalid.observer;
+        invalid.peer = invalid.observer.unwrap();
         assert!(invalid.frame(1, 1).is_err());
+        invalid = d;
+        invalid.observer = None;
+        let direct = invalid.frame(1, 1)?;
+        assert_eq!(direct.len(), 96);
+        assert_eq!(&direct[70..76], &[0; 6]);
+        invalid.broker = true;
+        invalid.wire_metadata = true;
+        invalid.peer_reflexive = true;
+        assert!(invalid.frame(1, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_ipv6_can_omit_the_observer_tuple() -> Result<()> {
+        let descriptor = Descriptor {
+            attach: Uuid::new_v4(),
+            lease: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+            local: "[2001:db8::1]:40000".parse()?,
+            observer: None,
+            peer: "[2001:db8::2]:50000".parse()?,
+            server: true,
+            broker: cfg!(windows),
+            wire_metadata: false,
+            peer_reflexive: false,
+        };
+        let frame = descriptor.frame(1, 1)?;
+        assert_eq!(frame.len(), 144);
+        assert_eq!(&frame[4..6], &2u16.to_le_bytes());
+        assert_eq!(&frame[70..76], &[0; 6]);
+        assert_eq!(&frame[112..128], &[0; 16]);
         Ok(())
     }
 }
