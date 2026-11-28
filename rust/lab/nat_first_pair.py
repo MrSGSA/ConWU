@@ -191,10 +191,16 @@ def nat_rules(kind, local, public, lan, wan, stride):
         snat = (f'ip saddr {local} oifname "{wan}" meta l4proto tcp counter '
                 f'snat to {public} : numgen inc mod 512 map {{ {ports} }}\n {snat}')
     else:
-        kind2 = kind == 2
-        types = "ipv4_addr . inet_service" if kind2 else "ipv4_addr . inet_service . inet_service"
-        outbound = "ip daddr . tcp sport" if kind2 else "ip daddr . tcp dport . tcp sport"
-        inbound = "ip saddr . tcp dport" if kind2 else "ip saddr . tcp sport . tcp dport"
+        if kind == 1:
+            types, outbound, inbound = "inet_service", "tcp sport", "tcp dport"
+        elif kind == 2:
+            types = "ipv4_addr . inet_service"
+            outbound = "ip daddr . tcp sport"
+            inbound = "ip saddr . tcp dport"
+        else:
+            types = "ipv4_addr . inet_service . inet_service"
+            outbound = "ip daddr . tcp dport . tcp sport"
+            inbound = "ip saddr . tcp sport . tcp dport"
         sets = f"""
             set permitted {{
                 type {types}
@@ -348,7 +354,7 @@ class Trial:
                        "unseenIPAccepted": unknown_ip}
                 records.append(row)
                 ports_ok = observed[1] - observed[0] == self.stride if kind == 4 else observed == [port, port]
-                if not ports_ok or same_ip != (kind == 2) or unknown_ip:
+                if not ports_ok or same_ip != (kind in (1, 2)) or unknown_ip != (kind == 1):
                     raise RuntimeError(f"NAT behavior self-check failed: {row}")
         return records
 
@@ -743,11 +749,12 @@ def measure_filtering(trial, captures):
     if report["local"][0] != LAN[0] or report["mapped"][0] != WAN[0]:
         raise RuntimeError("TCP filtering lease did not use the fixture route")
 
-    port_key, address_key = TCP_MAPPING_KEYS
-    allowed_to_client = trial.kinds[0] == 2 and trial.hotspot in (None, 2)
-    expected = {"outer": {port_key, address_key}, "client": {port_key} if allowed_to_client else set()}
+    allowed = {1: set(TCP_MAPPING_KEYS), 2: {TCP_MAPPING_KEYS[0]}, 3: set(), 4: set()}
+    upstream = allowed[trial.kinds[0]]
+    expected = {"outer": set(TCP_MAPPING_KEYS), "client": upstream}
     if trial.hotspot is not None:
-        expected["hotspot"] = {port_key} if trial.kinds[0] == 2 else set()
+        expected["hotspot"] = upstream
+        expected["client"] = upstream & allowed[trial.hotspot]
     seen = {}
     for layer, (path, destination) in captures.items():
         wanted = expected[layer]
@@ -757,9 +764,9 @@ def measure_filtering(trial, captures):
     report["seenOn"] = seen
     report["expectedOn"] = {layer: sorted(keys) for layer, keys in expected.items()}
     outcomes = {tuple(row["source"]): row["outcome"] for row in report["callbacks"]}
-    report["passed"] = (seen == report["expectedOn"]
-                        and outcomes == {TCP_FILTER_TARGETS[1]: "accepted" if allowed_to_client else "TimeoutError",
-                                         TCP_FILTER_TARGETS[2]: "TimeoutError"})
+    expected_outcomes = {source: "accepted" if key in expected["client"] else "TimeoutError"
+                         for key, source in zip(TCP_MAPPING_KEYS, TCP_FILTER_TARGETS[1:])}
+    report["passed"] = seen == report["expectedOn"] and outcomes == expected_outcomes
     return report
 
 
@@ -823,6 +830,20 @@ def run_tcp_behavior_case(run, release, identifier, outer_nat, hotspot=None):
                     or unavailable["observations"][TCP_MAPPING_KEYS[0]]["state"] != "observer_unavailable"):
                 raise RuntimeError("unavailable alternate port did not retain the primary observation")
 
+            # Keep the primary route and give only the second observer a different source address.
+            client_link = f"n{trial.token}0a"
+            other_source = "10.220.3.2"
+            other_observer = TCP_MAPPING_TARGETS[2].rsplit(":", 1)[0]
+            trial.ip(0, "address", "add", f"{other_source}/32", "dev", client_link)
+            trial.ip(0, "route", "add", f"{other_observer}/32", "via", "10.220.1.1", "dev", client_link,
+                     "src", other_source)
+            differing_route = measure(*TCP_MAPPING_TARGETS)
+            result["differentSourceRoute"] = differing_route
+            if (differing_route["mapping"] != dict(zip(TCP_MAPPING_KEYS, ("same", "unknown")))
+                    or differing_route["observations"][TCP_MAPPING_KEYS[1]]["state"] != "route_changed"
+                    or differing_route["ecmp"] != "unknown"):
+                raise RuntimeError("alternate local source address was used for a same-source comparison")
+
     except Exception as error:
         result["error"] = explain(error)
     finally:
@@ -851,7 +872,8 @@ def main():
         parser.error("TCP mapping diagnostics requires a candidate archive and its SHA-256")
     release, build = release_build(args.archive, args.sha256, live)
     if args.expect == "tcp-nat-behavior":
-        cases = [run_tcp_behavior_case(run, release, "nat2", 2),
+        cases = [run_tcp_behavior_case(run, release, "nat1", 1),
+                 run_tcp_behavior_case(run, release, "nat2", 2),
                  run_tcp_behavior_case(run, release, "nat3", 3),
                  run_tcp_behavior_case(run, release, "nat4-step-3", 4),
                  run_tcp_behavior_case(run, release, "hotspot-nat2-upstream-nat4", 4, hotspot=2),
