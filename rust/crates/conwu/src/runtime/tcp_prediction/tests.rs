@@ -7,6 +7,21 @@ use tokio::{net::TcpListener, sync::oneshot};
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
+#[test]
+fn native_room_keeps_the_socket_after_a_slow_role_reply() {
+    let state = serde_json::json!({});
+    let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
+    let role_delay = Duration::from_millis(7800);
+    let candidate_reply = Duration::from_millis(600);
+    let handshake = DialOptions::default().timeout;
+    let open_wait = signal.native_wait(OPEN_WAIT, false);
+    assert!(open_wait >= role_delay + candidate_reply + handshake);
+    assert!(signal.native_wait(OFFER_WAIT, false) >= role_delay);
+    assert!(signal.native_wait(ATTEMPT_WINDOW, false) > open_wait);
+    assert_eq!(signal.native_wait(OPEN_WAIT, true), OPEN_WAIT);
+    assert_eq!(signal.native_wait(OFFER_WAIT, true), OFFER_WAIT);
+}
+
 #[tokio::test]
 async fn dual_forecast_confirms_the_stride_before_predicting_ports() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -633,7 +648,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     let trace = Trace::new(round, "reconnect", "burst", mode);
     trace.attempt(1, "burst");
     let dead = Session { target: SocketAddrV4::new(LOCAL, center), trace: trace.clone(), ..sender };
-    match dead.burst(&estimate, 1, &mut None, false).await {
+    match dead.burst(&estimate, 1, &mut None, false, OPEN_WAIT).await {
         Err(error) => {
             let refused = error.downcast_ref::<std::io::Error>().context("s_mid lost its OS error")?;
             assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);

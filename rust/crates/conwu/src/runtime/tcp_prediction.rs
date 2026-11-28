@@ -40,6 +40,7 @@ const WARMUP_WAIT: Duration = Duration::from_secs(12);
 const ANCHOR_GRACE: Duration = Duration::from_millis(150);
 const OPEN_WAIT: Duration = crate::assistance::NATIVE_OPEN_WAIT;
 const ATTEMPT_WINDOW: Duration = crate::assistance::NATIVE_ATTEMPT_WINDOW;
+const ROOM_SIGNAL_GRACE: Duration = Duration::from_secs(8);
 const PLAN_WAIT: Duration = Duration::from_secs(15);
 const OFFER_WAIT: Duration = crate::assistance::NATIVE_OFFER_WAIT;
 const SIGNAL_POLL: Duration = Duration::from_millis(250);
@@ -675,6 +676,17 @@ enum Signal<'a> {
     Room { state: &'a serde_json::Value, slot: u8, supports_dual: bool },
 }
 
+impl Signal<'_> {
+    fn native_wait(self, base: Duration, dual: bool) -> Duration {
+        if matches!(self, Self::Room { .. }) && !dual {
+            // A role response can reach the dialer after the sender has opened its socket.
+            base + ROOM_SIGNAL_GRACE
+        } else {
+            base
+        }
+    }
+}
+
 struct Feedback {
     senders: Option<Vec<u8>>,
     offer: Option<PredictionOffer>,
@@ -887,8 +899,10 @@ impl Session<'_> {
         let mut previous_middle = None;
         let attempts = plan.senders.len();
         let mut deferred = 0;
+        let open_wait = self.signal.native_wait(OPEN_WAIT, plan.dual);
+        let attempt_window = self.signal.native_wait(ATTEMPT_WINDOW, plan.dual);
         for (attempt, &sender) in plan.senders.iter().enumerate() {
-            let next = time::Instant::now() + ATTEMPT_WINDOW;
+            let next = time::Instant::now() + attempt_window;
             let sending = sender == plan.local_slot;
             self.trace.attempt(attempt, if sending { "burst" } else { "dial" });
             let operation = async {
@@ -901,13 +915,13 @@ impl Session<'_> {
                     let estimate = estimate.as_ref().context("TCP 预测没有本机画像")?;
                     if let DualAttempt::Burst(target) = dual {
                         let scoped = Self { target, ..self.clone() };
-                        scoped.burst(estimate, attempt as u8, &mut previous_middle, true).await
+                        scoped.burst(estimate, attempt as u8, &mut previous_middle, true, open_wait).await
                     } else {
-                        self.burst(estimate, attempt as u8, &mut previous_middle, false).await
+                        self.burst(estimate, attempt as u8, &mut previous_middle, false, open_wait).await
                     }
                 } else {
                     let aligned = matches!(&dual, DualAttempt::Dial { .. });
-                    self.dial(plan.can_burst, plan.role_hint, attempt, aligned).await
+                    self.dial(&plan, attempt, aligned).await
                 }
             };
             let result = if plan.dual {
@@ -1314,7 +1328,8 @@ impl Session<'_> {
         Ok(false)
     }
 
-    async fn burst(&self, estimate: &Estimate, attempt: u8, previous_middle: &mut Option<u16>, dual: bool) -> Result<Option<TcpStream>> {
+    async fn burst(&self, estimate: &Estimate, attempt: u8, previous_middle: &mut Option<u16>,
+                   dual: bool, open_wait: Duration) -> Result<Option<TcpStream>> {
         let n = usize::from(attempt);
         let publish = |ports| async move {
             time::timeout(PUBLISH_WAIT, self.signal(true, estimate.role_hint(), Some(PredictionOffer { attempt, ports }), None)).await??;
@@ -1344,7 +1359,7 @@ impl Session<'_> {
         *previous_middle = Some(burst.local_ports.1);
         let local = SocketAddrV4::new(*self.path.local.ip(), burst.local_ports.1).into();
         let mut handoff = std::pin::pin!(Some(async {
-            let result = async { handover(burst.middle.into_socket()?, OPEN_WAIT, self.stop).await }.await;
+            let result = async { handover(burst.middle.into_socket()?, open_wait, self.stop).await }.await;
             self.trace.socket(n, local, self.target.into(),
                 if result.is_ok() { "established" } else { "middle_failed" }, result.as_ref().err());
             result
@@ -1416,10 +1431,11 @@ impl Session<'_> {
         finish_native_offer(handoff, failed_member_anchors, &self.trace, publish(ports)).await
     }
 
-    async fn dial(&self, can_burst: bool, role_hint: Option<PredictionRole>, attempt: usize, dual: bool) -> Result<Option<TcpStream>> {
+    async fn dial(&self, plan: &SenderPlan, attempt: usize, dual: bool) -> Result<Option<TcpStream>> {
         self.trace.stage("await_candidates");
-        let ready_by = time::Instant::now() + OFFER_WAIT;
-        let offer = self.poll(can_burst, role_hint, OFFER_WAIT, Some(attempt), |r| r.offer.map(|o| o.ports));
+        let offer_wait = self.signal.native_wait(OFFER_WAIT, plan.dual);
+        let ready_by = time::Instant::now() + offer_wait;
+        let offer = self.poll(plan.can_burst, plan.role_hint, offer_wait, Some(attempt), |r| r.offer.map(|o| o.ports));
         StunLease::during(
             self.observation,
             self.path.addresses(),
