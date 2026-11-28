@@ -15,8 +15,11 @@ use tokio::{
     net::TcpStream,
 };
 
-mod stun_lease;
 pub(crate) mod direct_paths;
+mod ipv4_route;
+mod stun_lease;
+pub(crate) mod tcp_nat;
+pub(crate) use ipv4_route::tcp_ipv4_route;
 pub(crate) use stun_lease::{StunLease, StunLeaseLost, StunLeaseStatus};
 
 pub fn validate_service(text: &str) -> Result<()> {

@@ -1,4 +1,4 @@
-"""Isolated, two-direction NAT3 / step-3 NAT4 first pairing. Run via nat-first-pair.sh."""
+"""Linux fixtures for NAT first pairing and TCP behavior. Run via nat-first-pair.sh."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -25,6 +25,8 @@ LAN = ("10.220.1.2", "10.220.2.2")
 HUB = "192.0.2.2"
 STUN = f"{HUB}:3478"
 COORDINATOR = f"https://{HUB}:1145"
+HOTSPOT_WAN = "100.64.220.2"
+HOTSPOT_GATEWAY = "100.64.220.1"
 STRIDE = 3
 JOIN = 105
 RECOVERY = 90
@@ -116,7 +118,7 @@ with socket.socket(socket.AF_PACKET,socket.SOCK_RAW,socket.htons(0x0003)) as sni
             continue
         source,target=frame[26:30],frame[30:34]
         header=14+(frame[14]&15)*4
-        if {source,target}!=peers or len(frame)<header+14:
+        if source==target or source not in peers or target not in peers or len(frame)<header+14:
             continue
         flags=frame[header+13]
         if flags&6:
@@ -231,9 +233,10 @@ def nat_rules(kind, local, public, lan, wan, stride):
 
 
 class Trial:
-    def __init__(self, identifier, kinds, release, run, *, coordinator_release=None):
+    def __init__(self, identifier, kinds, release, run, *, coordinator_release=None, hotspot=None):
         self.identifier = identifier
         self.kinds = kinds
+        self.hotspot = hotspot
         self.stride = STRIDE
         self.release = release
         self.coordinator_release = coordinator_release or release
@@ -242,7 +245,7 @@ class Trial:
         self.data.mkdir()
         self.evidence.mkdir()
         self.token = secrets.token_hex(4)
-        self.names = [f"cwn-{self.token}-{i}" for i in range(5)]
+        self.names = [f"cwn-{self.token}-{i}" for i in range(5 + (hotspot is not None))]
         self.created = []
         self.links = []
         self.backends = []
@@ -259,10 +262,16 @@ class Trial:
             command("ip", "netns", "add", name)
             self.created.append(index)
             self.ip(index, "link", "set", "lo", "up")
-        links = ((0, "10.220.1.2/30", 3, "10.220.1.1/30"),
+        links = [(0, "10.220.1.2/30", 5 if self.hotspot is not None else 3, "10.220.1.1/30"),
                  (3, "192.0.2.1/30", 2, "192.0.2.2/30"),
                  (1, "10.220.2.2/30", 4, "10.220.2.1/30"),
-                 (4, "198.51.100.1/30", 2, "198.51.100.2/30"))
+                 (4, "198.51.100.1/30", 2, "198.51.100.2/30")]
+        gateways = [(0, "10.220.1.1"), (1, "10.220.2.1"), (3, HUB), (4, "198.51.100.2")]
+        routers = [2, 3, 4]
+        if self.hotspot is not None:
+            links.append((5, f"{HOTSPOT_WAN}/30", 3, f"{HOTSPOT_GATEWAY}/30"))
+            gateways.append((5, HOTSPOT_GATEWAY))
+            routers.append(5)
         for i, (left, left_address, right, right_address) in enumerate(links):
             a, b = (f"n{self.token}{i}{side}" for side in ("a", "b"))
             command("ip", "link", "add", a, "type", "veth", "peer", "name", b)
@@ -271,17 +280,25 @@ class Trial:
                 command("ip", "link", "set", interface, "netns", self.names[index])
                 self.ip(index, "address", "add", address, "dev", interface)
                 self.ip(index, "link", "set", interface, "up")
-        for index, gateway in ((0, "10.220.1.1"), (1, "10.220.2.1"), (3, HUB), (4, "198.51.100.2")):
+        for index, gateway in gateways:
             self.ip(index, "route", "add", "default", "via", gateway)
-        for index in (2, 3, 4):
+        for index in routers:
             command(*self.ns(index, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1"))
         for address in ("203.0.113.10/32", "203.0.113.11/32"):
             self.ip(2, "address", "add", address, "dev", "lo")
         for side, kind in enumerate(self.kinds):
-            rules = nat_rules(kind, LAN[side], WAN[side],
-                              f"n{self.token}{side * 2}b", f"n{self.token}{side * 2 + 1}a", self.stride)
+            through_hotspot = side == 0 and self.hotspot is not None
+            local = HOTSPOT_WAN if through_hotspot else LAN[side]
+            input_link = 4 if through_hotspot else side * 2
+            rules = nat_rules(kind, local, WAN[side],
+                              f"n{self.token}{input_link}b", f"n{self.token}{side * 2 + 1}a", self.stride)
             (self.evidence / f"router-{side}.nft").write_text(rules, encoding="utf-8")
             command(*self.ns(side + 3, "nft", "-f", "-"), input=rules)
+        if self.hotspot is not None:
+            rules = nat_rules(self.hotspot, LAN[0], HOTSPOT_WAN,
+                              f"n{self.token}0b", f"n{self.token}4a", self.stride)
+            (self.evidence / "hotspot.nft").write_text(rules, encoding="utf-8")
+            command(*self.ns(5, "nft", "-f", "-"), input=rules)
 
     @staticmethod
     def stop(process):
@@ -335,15 +352,19 @@ class Trial:
                     raise RuntimeError(f"NAT behavior self-check failed: {row}")
         return records
 
+    def capture(self, node, interface, addresses, filename):
+        path = self.evidence / filename
+        with path.open("wb") as log:
+            self.observers.append(subprocess.Popen(
+                self.ns(node, "python3", "-B", "-c", WAN_HEADERS, interface, *addresses),
+                stdout=log, stderr=log))
+        wait("WAN capture ready", lambda: path.read_bytes().startswith(b'{"ready": true}'), 5)
+        return path
+
     def capture_headers(self):
         for side in range(2):
             wan = f"n{self.token}{side * 2 + 1}a"
-            path = self.evidence / f"wan-{side}.jsonl"
-            with path.open("wb") as log:
-                self.observers.append(subprocess.Popen(
-                    self.ns(side + 3, "python3", "-B", "-c", WAN_HEADERS, wan, *WAN),
-                    stdout=log, stderr=log))
-            wait("WAN capture ready", lambda: path.read_bytes().startswith(b'{"ready": true}'), 5)
+            self.capture(side + 3, wan, WAN, f"wan-{side}.jsonl")
 
     def rpc(self, index, request):
         return json.loads(command(*self.ns(index, "python3", "-B", str(REPO / "rust/lab-client.py"),
@@ -353,19 +374,20 @@ class Trial:
     def status(self, index):
         return self.rpc(index, {"method": "_status"})["status"]
 
-    def launch(self):
-        for index in range(3):
+    def launch(self, *, coordinator_only=False):
+        for index in (2,) if coordinator_only else range(3):
             release = self.coordinator_release if index == 2 else self.release
             log_path = self.data / f"process-{index}.log"
             with log_path.open("wb") as log:
-                self.backends.append(subprocess.Popen(self.ns(
+                backend = subprocess.Popen(self.ns(
                     index, str(release / "conwu"), "run", "--no-open", "--no-tray",
                     "--data", str(self.data / str(index)), "--components", str(release / "components")),
-                    stdout=log, stderr=log, env=dict(os.environ, RUST_LOG="conwu=debug", NO_COLOR="1")))
+                    stdout=log, stderr=log, env=dict(os.environ, RUST_LOG="conwu=debug", NO_COLOR="1"))
+                self.backends.append(backend)
             marker = self.data / str(index) / "panel.private.json"
 
             def ready():
-                if self.backends[index].poll() is not None:
+                if backend.poll() is not None:
                     detail = log_path.read_text(errors="replace").strip().splitlines()
                     raise RuntimeError("backend exited: " + " | ".join(detail[-3:]))
                 return marker.is_file()
@@ -603,12 +625,220 @@ def run_case(topology, mode, release, run, *, coordinator_release=None):
     return result
 
 
+TCP_MAPPING_TARGETS = (STUN, f"{HUB}:1145", "203.0.113.10:3478")
+TCP_MAPPING_KEYS = ("sameIpDifferentPort", "differentIpSamePort")
+TCP_FILTER_TARGETS = ((HUB, 40210), (HUB, 40211), ("203.0.113.10", 40210))
+
+FILTER_OBSERVER = r"""
+import json, socket, sys
+
+primary, *alternates = map(tuple, json.loads(sys.argv[1]))
+with socket.socket() as listener:
+    listener.bind(primary)
+    listener.settimeout(8)
+    listener.listen(1)
+    print('ready', flush=True)
+    control, mapped = listener.accept()
+    with control, control.makefile('rb') as request:
+        control.settimeout(6)
+        challenge = request.read(16)
+        if len(challenge) != 16:
+            raise RuntimeError('missing filter challenge')
+        outcomes = []
+        for source in alternates:
+            with socket.socket() as callback:
+                callback.bind(source)
+                callback.settimeout(0.8)
+                try:
+                    callback.connect(mapped)
+                    callback.sendall(challenge)
+                    with callback.makefile('rb') as response:
+                        outcome = 'accepted' if response.read(16) == challenge else 'challenge_failed'
+                except OSError as error:
+                    outcome = type(error).__name__
+                outcomes.append({'source': source, 'outcome': outcome})
+        control.sendall((json.dumps({'mapped': mapped, 'callbacks': outcomes}) + '\n').encode())
+        if request.read(1) != b'\x01':
+            raise RuntimeError('the control TCP lease did not survive the callbacks')
+"""
+
+FILTER_CLIENT = r"""
+import json, secrets, select, socket, sys, time
+
+local = sys.argv[1]
+primary, *alternates = map(tuple, json.loads(sys.argv[2]))
+
+def socket_for_lease():
+    stream = socket.socket()
+    stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    stream.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    return stream
+
+with socket_for_lease() as listener, socket_for_lease() as control:
+    listener.bind((local, 0))
+    listener.listen(2)
+    control.settimeout(5)
+    control.bind(listener.getsockname())
+    control.connect(primary)
+    challenge = secrets.token_bytes(16)
+    control.sendall(challenge)
+    end = time.monotonic() + 8
+    while True:
+        ready, _, _ = select.select((listener, control), (), (), max(0, end - time.monotonic()))
+        if listener in ready:
+            callback, source = listener.accept()
+            with callback, callback.makefile('rb') as request:
+                callback.settimeout(1)
+                if source in alternates and request.read(16) == challenge:
+                    callback.sendall(challenge)
+        if control in ready:
+            with control.makefile('rb') as reply:
+                result = json.loads(reply.readline(4096))
+            control.sendall(b'\x01')
+            result['local'] = control.getsockname()
+            print(json.dumps(result))
+            break
+        if not ready:
+            raise TimeoutError('filter control did not finish')
+"""
+
+
+def captured_packets(path):
+    for line in path.read_text(encoding="utf-8").splitlines(keepends=True):
+        if line.startswith("{") and line.endswith("\n"):
+            yield json.loads(line)
+
+
+def captured_mapping(path, source):
+    ports = {target: set() for target in TCP_MAPPING_TARGETS}
+    for packet in captured_packets(path):
+        if packet.get("source") != source or not packet["syn"] or packet["ack"]:
+            continue
+        target = f"{packet['target']}:{packet['dport']}"
+        if target in ports:
+            ports[target].add(packet["sport"])
+    if not all(ports.values()):
+        return None
+    if any(len(observed) != 1 for observed in ports.values()):
+        raise RuntimeError(f"multiple TCP source ports for the same target on {path.name}")
+    return {target: f"{source}:{next(iter(observed))}" for target, observed in ports.items()}
+
+
+def captured_callbacks(path, destination):
+    sources = {endpoint: key for key, endpoint in zip(TCP_MAPPING_KEYS, TCP_FILTER_TARGETS[1:])}
+    return {sources[endpoint] for packet in captured_packets(path)
+            if packet.get("target") == destination and packet["syn"] and not packet["ack"]
+            and (endpoint := (packet["source"], packet["sport"])) in sources}
+
+
+def measure_filtering(trial, captures):
+    endpoints = json.dumps(TCP_FILTER_TARGETS)
+    with ExitStack() as cleanup:
+        observer = trial.python_process(cleanup, 2, FILTER_OBSERVER, endpoints)
+        if trial.ready(observer) != "ready":
+            raise RuntimeError("TCP filtering observer not ready")
+        report = json.loads(command(*trial.ns(0, "python3", "-B", "-c", FILTER_CLIENT, LAN[0], endpoints)))
+        if observer.wait(timeout=6) != 0:
+            raise RuntimeError(observer.stderr.read(2000).strip() or "TCP filtering observer failed")
+    if report["local"][0] != LAN[0] or report["mapped"][0] != WAN[0]:
+        raise RuntimeError("TCP filtering lease did not use the fixture route")
+
+    port_key, address_key = TCP_MAPPING_KEYS
+    allowed_to_client = trial.kinds[0] == 2 and trial.hotspot in (None, 2)
+    expected = {"outer": {port_key, address_key}, "client": {port_key} if allowed_to_client else set()}
+    if trial.hotspot is not None:
+        expected["hotspot"] = {port_key} if trial.kinds[0] == 2 else set()
+    seen = {}
+    for layer, (path, destination) in captures.items():
+        wanted = expected[layer]
+        if wanted:
+            wait(f"{layer} callback SYNs", lambda: wanted <= captured_callbacks(path, destination), 4)
+        seen[layer] = sorted(captured_callbacks(path, destination))
+    report["seenOn"] = seen
+    report["expectedOn"] = {layer: sorted(keys) for layer, keys in expected.items()}
+    outcomes = {tuple(row["source"]): row["outcome"] for row in report["callbacks"]}
+    report["passed"] = (seen == report["expectedOn"]
+                        and outcomes == {TCP_FILTER_TARGETS[1]: "accepted" if allowed_to_client else "TimeoutError",
+                                         TCP_FILTER_TARGETS[2]: "TimeoutError"})
+    return report
+
+
+def run_tcp_behavior_case(run, release, identifier, outer_nat, hotspot=None):
+    trial = Trial(identifier, (outer_nat, 3), release, run, hotspot=hotspot)
+    result = {"topology": identifier, "outerNat": outer_nat, "hotspotNat": hotspot}
+    try:
+        trial.setup()
+        trial.launch(coordinator_only=True)
+        layers = [("client", 0, 0, LAN[0]), ("outer", 3, 1, WAN[0])]
+        if hotspot is not None:
+            layers.insert(1, ("hotspot", 5, 4, HOTSPOT_WAN))
+        captures = {}
+        for layer, node, link, source in layers:
+            path = trial.capture(node, f"n{trial.token}{link}a", (source, HUB, "203.0.113.10"),
+                                 f"{layer}-tcp-syn.jsonl")
+            captures[layer] = (path, source)
+
+        # Only the primary endpoint can have been contacted on the filtering lease.
+        result["filtering"] = measure_filtering(trial, captures)
+        if not result["filtering"]["passed"]:
+            raise RuntimeError("actual callback delivery differs from the configured filtering")
+
+        def measure(*targets):
+            return json.loads(command(*trial.ns(0, str(release / "conwu"), "diagnostics", "--tcp-nat", *targets)))
+
+        report = measure(*TCP_MAPPING_TARGETS)
+        result["full"] = report
+        by_layer = {layer: wait(f"{layer} TCP mapping", lambda: captured_mapping(path, source), 4)
+                    for layer, (path, source) in captures.items()}
+        result["wire"] = by_layer
+        observations = report["observations"]
+        observed = {row["observer"]: row["mapped"] for row in
+                    (observations["primary"], *(observations[key] for key in TCP_MAPPING_KEYS))}
+        if observed != by_layer["outer"] or set(by_layer["client"].values()) != {report["local"]}:
+            raise RuntimeError("reflected TCP endpoints or the probe source differ from the wire")
+        if observations["primaryCheck"]["mapped"] != observations["primary"]["mapped"]:
+            raise RuntimeError("the original TCP lease changed during observation")
+        expected = "different" if outer_nat == 4 else "same"
+        if report["mapping"] != dict.fromkeys(TCP_MAPPING_KEYS, expected):
+            raise RuntimeError("TCP mapping comparison differs from the configured outer NAT")
+        if report["filtering"] != dict.fromkeys(TCP_MAPPING_KEYS, "unknown") or report["ecmp"] != "unknown":
+            raise RuntimeError("the probe inferred filtering or ECMP from mapping alone")
+        if hotspot is not None:
+            hotspot_ports = {endpoint.rsplit(":", 1)[1] for endpoint in by_layer["hotspot"].values()}
+            outer_ports = [int(by_layer["outer"][target].rsplit(":", 1)[1]) for target in TCP_MAPPING_TARGETS]
+            stride = STRIDE if outer_nat == 4 else 0
+            if hotspot_ports != {report["local"].rsplit(":", 1)[1]} or [
+                second - first for first, second in zip(outer_ports, outer_ports[1:])
+            ] != [stride, stride]:
+                raise RuntimeError("TCP source-port allocation differs from the configured layers")
+
+        if outer_nat == 3:
+            single_ip = measure(*TCP_MAPPING_TARGETS[:2])
+            unavailable = measure(STUN, f"{HUB}:3479")
+            result.update(singleIP=single_ip, unavailablePort=unavailable)
+            if single_ip["mapping"] != dict(zip(TCP_MAPPING_KEYS, ("same", "unknown"))) or single_ip["ecmp"] != "unknown":
+                raise RuntimeError("single-IP observation did not retain the port comparison")
+            if (unavailable["mapping"] != dict.fromkeys(TCP_MAPPING_KEYS, "unknown")
+                    or unavailable["observations"]["primary"]["mapped"] is None
+                    or unavailable["observations"][TCP_MAPPING_KEYS[0]]["state"] != "observer_unavailable"):
+                raise RuntimeError("unavailable alternate port did not retain the primary observation")
+
+    except Exception as error:
+        result["error"] = explain(error)
+    finally:
+        result["namespacesCleaned"] = trial.close()
+    result["passed"] = result["namespacesCleaned"] and "error" not in result
+    write_json(trial.evidence / "result.json", result)
+    print(f"{identifier}: passed={result['passed']} {result.get('error', '')}", flush=True)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
-    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw"), default="baseline")
+    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior"), default="baseline")
     args = parser.parse_args()
     run = args.run.resolve(strict=True)
     live = run / "live"
@@ -617,7 +847,19 @@ def main():
         parser.error("use nat-first-pair.sh to create the private run")
     if args.expect == "baseline" and args.sha256 != PACKAGE_SHA:
         parser.error("the baseline requires the published 160n archive")
+    if args.expect == "tcp-nat-behavior" and args.sha256 == PACKAGE_SHA:
+        parser.error("TCP mapping diagnostics requires a candidate archive and its SHA-256")
     release, build = release_build(args.archive, args.sha256, live)
+    if args.expect == "tcp-nat-behavior":
+        cases = [run_tcp_behavior_case(run, release, "nat2", 2),
+                 run_tcp_behavior_case(run, release, "nat3", 3),
+                 run_tcp_behavior_case(run, release, "nat4-step-3", 4),
+                 run_tcp_behavior_case(run, release, "hotspot-nat2-upstream-nat4", 4, hotspot=2),
+                 run_tcp_behavior_case(run, release, "hotspot-nat3-upstream-nat2", 2, hotspot=3)]
+        passed = all(row["passed"] for row in cases)
+        write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
+                   "archiveSHA256": args.sha256, "cases": cases})
+        return 0 if passed else 1
     if args.expect == "legacy-tcpraw":
         legacy = live / "legacy"
         legacy.mkdir()

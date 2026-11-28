@@ -141,69 +141,15 @@ struct Egress {
 impl Egress {
     async fn read(path: ObservedPath) -> Result<Self> {
         let local = *path.local.ip();
-        let interface =
-            tokio::task::spawn_blocking(move || interface(path.observer, local)).await??;
+        let route = discovery::tcp_ipv4_route(path.observer).await?;
+        ensure!(route.source == local, "TCP STUN 出口已改变");
         Ok(Self {
             observer: path.observer,
-            interface,
+            interface: route.interface,
             local,
             public: *path.mapped.ip(),
         })
     }
-}
-
-#[cfg(windows)]
-fn interface(observer: SocketAddrV4, local: Ipv4Addr) -> Result<u32> {
-    use windows_sys::Win32::{
-        NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
-        Networking::WinSock::{AF_INET, SOCKADDR_INET},
-    };
-    let mut target = SOCKADDR_INET::default();
-    target.Ipv4.sin_family = AF_INET;
-    target.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(observer.ip().octets());
-    let mut route = MIB_IPFORWARD_ROW2::default();
-    let mut source = SOCKADDR_INET::default();
-    // SAFETY: The output structs and IPv4 destination are valid for GetBestRoute2.
-    let valid = unsafe {
-        GetBestRoute2(
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            &target,
-            0,
-            &mut route,
-            &mut source,
-        ) == 0
-            && source.si_family == AF_INET
-            && source.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes() == local.octets()
-    };
-    ensure!(valid, "TCP STUN 出口已改变");
-    Ok(route.InterfaceIndex)
-}
-
-#[cfg(target_os = "linux")]
-fn interface(observer: SocketAddrV4, local: Ipv4Addr) -> Result<u32> {
-    let output = std::process::Command::new("ip")
-        .args(["-j", "route", "get", &observer.ip().to_string()])
-        .output()?;
-    ensure!(output.status.success(), "TCP STUN 出口查询失败");
-    let routes: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    let row = &routes[0];
-    let source: Ipv4Addr = row["prefsrc"]
-        .as_str()
-        .context("TCP STUN 出口缺少源地址")?
-        .parse()?;
-    ensure!(source == local, "TCP STUN 出口已改变");
-    let name = std::ffi::CString::new(row["dev"].as_str().context("TCP STUN 出口缺少接口")?)?;
-    // SAFETY: The interface name is NUL terminated for the duration of the call.
-    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-    ensure!(index != 0, "TCP STUN 出口接口已消失");
-    Ok(index)
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn interface(_observer: SocketAddrV4, _local: Ipv4Addr) -> Result<u32> {
-    anyhow::bail!("当前平台未提供 TCP 预测出口识别")
 }
 
 #[derive(Clone)]

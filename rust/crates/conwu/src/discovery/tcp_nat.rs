@@ -1,0 +1,296 @@
+use super::{
+    TCP_OBSERVER_ATTEMPT, TcpObservation, ipv4_route::TcpIpv4Route, observe_tcp_before, stun_tcp,
+    tcp_ipv4_route,
+};
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use tokio::time::{Instant, timeout};
+
+#[derive(Clone, Copy)]
+struct Observers {
+    primary: SocketAddrV4,
+    same_ip: Option<SocketAddrV4>,
+    different_ip: Option<SocketAddrV4>,
+}
+
+impl Observers {
+    fn parse(args: &[String]) -> Result<Self> {
+        let [first, others @ ..] = args else {
+            anyhow::bail!("TCP NAT 诊断需要至少一个 TCP STUN IPv4:端口");
+        };
+        ensure!(others.len() <= 2, "TCP NAT 诊断最多使用三个观测端点");
+        let primary = observer(first)?;
+        let mut same_ip = None;
+        let mut different_ip = None;
+        for text in others {
+            let other = observer(text)?;
+            if other.ip() == primary.ip() && other.port() != primary.port() && same_ip.is_none() {
+                same_ip = Some(other);
+            } else if other.ip() != primary.ip()
+                && other.port() == primary.port()
+                && different_ip.is_none()
+            {
+                different_ip = Some(other);
+            } else {
+                anyhow::bail!("与首个观测端点相比，后续端点只能各改变一次 IP 或端口");
+            }
+        }
+        Ok(Self {
+            primary,
+            same_ip,
+            different_ip,
+        })
+    }
+}
+
+fn observer(text: &str) -> Result<SocketAddrV4> {
+    let address = text.parse().context("TCP STUN 观测端点需要 IPv4:端口")?;
+    ensure!(valid(address), "TCP STUN 观测端点无效");
+    Ok(address)
+}
+
+fn valid(address: SocketAddrV4) -> bool {
+    address.port() != 0 && (1..224).contains(&address.ip().octets()[0])
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Observed,
+    PrimaryUnavailable,
+    RouteUnavailable,
+    RouteChanged,
+    ObserverUnavailable,
+    InvalidMapping,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Sample {
+    observer: SocketAddrV4,
+    mapped: Option<SocketAddrV4>,
+    state: State,
+}
+
+impl Sample {
+    fn unavailable(observer: SocketAddrV4, state: State) -> Self {
+        Self {
+            observer,
+            mapped: None,
+            state,
+        }
+    }
+
+    fn observed(observer: SocketAddrV4, mapped: SocketAddr) -> Self {
+        match mapped {
+            SocketAddr::V4(mapped) if valid(mapped) => Self {
+                observer,
+                mapped: Some(mapped),
+                state: State::Observed,
+            },
+            _ => Self::unavailable(observer, State::InvalidMapping),
+        }
+    }
+}
+
+struct Report {
+    local: Option<SocketAddrV4>,
+    interface: Option<u32>,
+    primary: Sample,
+    primary_check: Option<Sample>,
+    same_ip: Option<Sample>,
+    different_ip: Option<Sample>,
+}
+
+impl Report {
+    fn json(&self) -> Value {
+        let primary = self.primary.mapped;
+        let checked = self.primary_check.and_then(|sample| sample.mapped);
+        json!({
+            "ok": true, "schema": 1, "platform": std::env::consts::OS,
+            "local": self.local, "interface": self.interface,
+            "observations": {
+                "primary": self.primary, "primaryCheck": self.primary_check,
+                "sameIpDifferentPort": self.same_ip, "differentIpSamePort": self.different_ip,
+            },
+            "mapping": {
+                "sameIpDifferentPort": compare(primary, checked, self.same_ip),
+                "differentIpSamePort": compare(primary, checked, self.different_ip),
+            },
+            "filtering": {"sameIpDifferentPort": "unknown", "differentIpSamePort": "unknown"},
+            "ecmp": "unknown",
+        })
+    }
+}
+
+fn compare(
+    primary: Option<SocketAddrV4>,
+    checked: Option<SocketAddrV4>,
+    other: Option<Sample>,
+) -> &'static str {
+    let (Some(primary), Some(checked), Some(other)) =
+        (primary, checked, other.and_then(|sample| sample.mapped))
+    else {
+        return "unknown";
+    };
+    if primary != checked {
+        "unknown"
+    } else if primary == other {
+        "same"
+    } else {
+        "different"
+    }
+}
+
+async fn check_route(observer: SocketAddrV4, route: TcpIpv4Route) -> Result<(), State> {
+    let current = tcp_ipv4_route(observer)
+        .await
+        .map_err(|_| State::RouteUnavailable)?;
+    if current == route {
+        Ok(())
+    } else {
+        Err(State::RouteChanged)
+    }
+}
+
+async fn open(local: SocketAddrV4, observer: SocketAddrV4) -> Result<TcpObservation, State> {
+    let deadline = Instant::now() + TCP_OBSERVER_ATTEMPT;
+    let observation = observe_tcp_before(local.into(), observer.into(), Some(deadline))
+        .await
+        .map_err(|_| State::ObserverUnavailable)?;
+    if observation.local.ip() != IpAddr::V4(*local.ip())
+        || local.port() != 0 && observation.local.port() != local.port()
+    {
+        return Err(State::RouteChanged);
+    }
+    Ok(observation)
+}
+
+async fn measure_other(local: SocketAddrV4, observer: SocketAddrV4, route: TcpIpv4Route) -> Sample {
+    let measured = async {
+        check_route(observer, route).await?;
+        let observation = open(local, observer).await?;
+        check_route(observer, route).await?;
+        Ok(observation.mapped)
+    }
+    .await;
+    match measured {
+        Ok(mapped) => Sample::observed(observer, mapped),
+        Err(state) => Sample::unavailable(observer, state),
+    }
+}
+
+async fn recheck_primary(
+    primary: &mut TcpObservation,
+    observer: SocketAddrV4,
+    route: TcpIpv4Route,
+) -> Sample {
+    let checked = async {
+        check_route(observer, route).await?;
+        match timeout(TCP_OBSERVER_ATTEMPT, stun_tcp(&mut primary.stream)).await {
+            Ok(Ok(mapped)) => Ok(mapped),
+            _ => Err(State::ObserverUnavailable),
+        }
+    }
+    .await;
+    match checked {
+        Ok(mapped) => Sample::observed(observer, mapped),
+        Err(state) => Sample::unavailable(observer, state),
+    }
+}
+
+async fn measure(targets: Observers) -> Report {
+    let unavailable = |observer| Sample::unavailable(observer, State::PrimaryUnavailable);
+    let mut report = Report {
+        local: None,
+        interface: None,
+        primary: unavailable(targets.primary),
+        primary_check: None,
+        same_ip: targets.same_ip.map(unavailable),
+        different_ip: targets.different_ip.map(unavailable),
+    };
+    let Ok(route) = tcp_ipv4_route(targets.primary).await else {
+        report.primary.state = State::RouteUnavailable;
+        return report;
+    };
+    let mut primary = match open(SocketAddrV4::new(route.source, 0), targets.primary).await {
+        Ok(primary) => primary,
+        Err(state) => {
+            report.primary.state = state;
+            return report;
+        }
+    };
+    let SocketAddr::V4(local) = primary.local else {
+        report.primary.state = State::RouteChanged;
+        return report;
+    };
+    report.local = Some(local);
+    report.interface = Some(route.interface);
+    report.primary = Sample::observed(targets.primary, primary.mapped);
+    if report.primary.mapped.is_none() {
+        return report;
+    }
+    for sample in [&mut report.same_ip, &mut report.different_ip]
+        .into_iter()
+        .flatten()
+    {
+        *sample = measure_other(local, sample.observer, route).await;
+    }
+    if [report.same_ip, report.different_ip]
+        .into_iter()
+        .flatten()
+        .any(|sample| sample.mapped.is_some())
+    {
+        // Keep the primary TCP lease live across the comparisons and verify it again.
+        report.primary_check = Some(recheck_primary(&mut primary, targets.primary, route).await);
+    }
+    report
+}
+
+pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
+    Ok(measure(Observers::parse(args)?).await.json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoints(values: &[&str]) -> Result<Observers> {
+        Observers::parse(
+            &values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn observers_compare_one_target_dimension_at_a_time() -> Result<()> {
+        let one_ip = endpoints(&["192.0.2.2:3478", "192.0.2.2:1145"])?;
+        assert_eq!(one_ip.same_ip, Some("192.0.2.2:1145".parse()?));
+        assert_eq!(one_ip.different_ip, None);
+        let two_ips = endpoints(&["192.0.2.2:3478", "203.0.113.2:3478", "192.0.2.2:1145"])?;
+        assert_eq!(two_ips.same_ip, one_ip.same_ip);
+        assert_eq!(two_ips.different_ip, Some("203.0.113.2:3478".parse()?));
+        assert!(endpoints(&["192.0.2.2:3478", "203.0.113.2:1145"]).is_err());
+        assert!(endpoints(&["192.0.2.2:3478", "192.0.2.2:1145", "192.0.2.2:1145"]).is_err());
+        assert!(endpoints(&["192.0.2.2:0"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_unstable_evidence_leaves_mapping_unknown() -> Result<()> {
+        let observer = "192.0.2.2:1145".parse()?;
+        let primary = "198.51.100.1:41200".parse()?;
+        let different = "198.51.100.1:41203".parse()?;
+        let same = Some(Sample::observed(observer, SocketAddr::V4(primary)));
+        let changed = Some(Sample::observed(observer, SocketAddr::V4(different)));
+        assert_eq!(compare(Some(primary), Some(primary), same), "same");
+        assert_eq!(compare(Some(primary), Some(primary), changed), "different");
+        assert_eq!(compare(Some(primary), Some(different), changed), "unknown");
+        assert_eq!(compare(Some(primary), None, same), "unknown");
+        assert_eq!(compare(Some(primary), Some(primary), None), "unknown");
+        Ok(())
+    }
+}

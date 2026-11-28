@@ -71,6 +71,10 @@ Linux 隔离入口为 `bash rust/lab/nat-first-pair.sh`，在具有 netns 和 nf
    * 只配置一个协调器 IP 时退化为同 IP 换端口检测。若第二监听端口不可用，保存已取得的观察并标记端口比较未知。跨 IP 映射、过滤与 ECMP 均记未知。
    * 确认一端在 TCP 下为真 NAT1 或未退化的真 NAT2 时，对端随机 NAT4 直接跳过端口预测，走免预测单向直连。
 
+   手动映射诊断使用 `conwu diagnostics --tcp-nat <主观测IPv4:端口> [同IP换口端点] [同端口换IP端点]`。端点须支持 TCP STUN Binding。命令从系统分配一个临时本地端口，沿同一 IPv4 出口依次采样，并在原 TCP 连接上复查基准。JSON 保存每个观测端点、映射和采样状态。`same` 和 `different` 描述这次测量中的端点变化，缺测或基准失效时为 `unknown`。受控入站验证和 ECMP 判定接入前，对应字段为 `unknown`。
+
+   隔离回归使用 `bash rust/lab/nat-first-pair.sh --expect tcp-nat-behavior --archive <Linux候选包> --sha256 <候选包摘要>`。覆盖保号 NAT2／NAT3、步长 3 NAT4、热点 NAT2 串联上游 NAT4、热点 NAT3 串联上游 NAT2、单 IP 换口及第二端口不可达。映射对照核对客户端、热点出口和上游出口的 TCP SYN 端点。过滤使用单独的源端口租约与随机挑战，记录来自两个受控端点的 SYN 分别到达哪一层。
+
 2. **全六承载统一落实对端反射端口（Peer-Reflexive）即时学习**
    * 监听口一旦收到带合法协议特征或认证头的入站 SYN / 握手包，立刻锁定该包的真实源端口并反向回包，不死等预先下发的 `ordered_ports`。
    * 同步验收 WinDivert 和 Linux 抓包过滤器。使用同轮预期 IP、未预列源端口的合法握手，分别核对网卡可见、过滤器交付、用户态处理和最终成员认证，另测无关来源和迟到报文。
