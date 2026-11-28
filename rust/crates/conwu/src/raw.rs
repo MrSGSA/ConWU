@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -615,9 +615,28 @@ async fn connect_local(
     parent: &CancellationToken,
     purpose: &'static str,
 ) -> Result<Pipe> {
-    ensure!(remote.is_ipv4(), "数据报 TCP 承载当前只支持 IPv4");
     let ip = crate::discovery::local_route(remote)?;
-    let source = SocketAddr::new(ip, if port == 0 { free_tcp()? } else { port });
+    connect_from(engine, mode, remote, SocketAddr::new(ip, port), parent, purpose).await
+}
+
+pub(crate) async fn connect_from(
+    engine: &Engine,
+    mode: &str,
+    remote: SocketAddr,
+    mut source: SocketAddr,
+    parent: &CancellationToken,
+    purpose: &'static str,
+) -> Result<Pipe> {
+    ensure!(remote.is_ipv4() || mode == "phantun", "此原始承载当前只支持 IPv4");
+    ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
+    if source.port() == 0 {
+        let port = if source.is_ipv4() {
+            free_tcp()?
+        } else {
+            std::net::TcpListener::bind(source)?.local_addr()?.port()
+        };
+        source.set_port(port);
+    }
     let guard = Firewall::open(mode, false, source, remote)?;
     let (child, bridge, _) = spawn(engine, mode, false, source, remote, &[], Capture::Exact, purpose).await?;
     let socket = bind_bridge().await?;
@@ -630,6 +649,50 @@ async fn connect_local(
         &engine.tracker,
     ))
 }
+
+pub(crate) struct Ipv6Listener {
+    socket: Arc<UdpSocket>,
+    child: Helper,
+    control: Control,
+    firewall: Firewall,
+    port: socket2::Socket,
+}
+
+impl Ipv6Listener {
+    pub(crate) async fn open(engine: &Engine, mode: &str, port: u16) -> Result<Self> {
+        let source = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
+        // Reserve the port before installing the family-specific packet filter.
+        let reservation = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        reservation.set_only_v6(true)?;
+        reservation.bind(&source.into())?;
+        let socket = bind_bridge().await?;
+        let target = socket.local_addr()?;
+        let firewall = Firewall::open(mode, true, source, target)?;
+        let (child, _, control) = spawn(
+            engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收",
+        ).await?;
+        Ok(Self {
+            socket, child, control: control.context("IPv6 承载组件未提供会话状态")?,
+            firewall, port: reservation,
+        })
+    }
+
+    pub(crate) async fn serve(self, engine: &Arc<Engine>, mode: &str, stop: &CancellationToken) {
+        let Self { socket, child, control, firewall: _firewall, port: _reservation } = self;
+        let mut child = Some(child);
+        serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
+            &CancellationToken::new(), &engine.tracker).await;
+        stop.cancel();
+        if let Some(child) = child {
+            child.finish().await;
+        }
+    }
+}
+
 pub struct ClientObservation {
     pub local: SocketAddr,
     pub mapped: SocketAddr,
@@ -1292,10 +1355,21 @@ impl Firewall {
                     local.port().to_string(),
                 ]);
             } else {
-                rule.extend(["tcp".into(), "dport".into(), local.port().to_string()]);
+                let (family, address_field) = if local.is_ipv4() {
+                    ("ipv4", "ip")
+                } else {
+                    ("ipv6", "ip6")
+                };
+                rule.extend([
+                    "meta".into(), "nfproto".into(), family.into(),
+                    "tcp".into(), "dport".into(), local.port().to_string(),
+                ]);
+                if local.is_ipv6() && !local.ip().is_unspecified() {
+                    rule.extend([address_field.into(), "daddr".into(), local.ip().to_string()]);
+                }
                 if !server {
                     rule.extend([
-                        "ip".into(),
+                        address_field.into(),
                         "saddr".into(),
                         remote.ip().to_string(),
                         "tcp".into(),

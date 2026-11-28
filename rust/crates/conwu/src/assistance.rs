@@ -415,7 +415,7 @@ fn matches_source(s: &str, source: IpAddr) -> Result<()> {
 }
 
 fn direct_paths(input: &Value, mode: &str, source: IpAddr) -> Result<Option<DirectPaths>> {
-    if !conwu_core::code::stream_mode(mode) || input["DirectPaths"].as_u64() != Some(1) {
+    if !conwu_core::code::supports_coordinated_direct_paths(mode) || input["DirectPaths"].as_u64() != Some(1) {
         return Ok(None);
     }
     let lan = serde_json::from_value(input["LanEndpoints"].clone()).context("局域网候选无效")?;
@@ -1032,7 +1032,7 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
 pub(crate) fn room_host_paths(state: &Value) -> Result<Option<DirectPaths>> {
     if state["DirectPaths"].as_u64() != Some(1) { return Ok(None); }
     let mode = state["Mode"].as_str().unwrap_or("");
-    ensure!(conwu_core::code::stream_mode(mode), "此承载暂不支持协调直连候选");
+    ensure!(conwu_core::code::supports_coordinated_direct_paths(mode), "此承载暂不支持协调直连候选");
     let paths: DirectPaths = serde_json::from_value(state["HostPaths"].clone())?;
     ensure!(paths.valid(), "协调返回的主机直连候选无效");
     Ok(Some(paths))

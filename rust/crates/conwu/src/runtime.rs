@@ -869,17 +869,49 @@ impl Engine {
         let finished = CancellationToken::new();
         if !stream_mode(mode) {
             let stop = self.cancel.child_token();
-            let observation_error = crate::raw::listen(
+            let ipv6_listener = if mode == "phantun" {
+                match crate::raw::Ipv6Listener::open(self, mode, port).await {
+                    Ok(listener) => Some(listener),
+                    Err(error) => {
+                        tracing::debug!(reason = %crate::logging::redact(&error.to_string()), "Phantun IPv6 接收器未就绪");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let ipv6 = ipv6_listener.is_some();
+            let ipv4_finished = if ipv6 { CancellationToken::new() } else { finished.clone() };
+            let observation_error = match crate::raw::listen(
                 self,
                 mode,
                 port,
                 stun,
                 autonomous,
                 stop.clone(),
-                finished.clone(),
+                ipv4_finished.clone(),
                 require_observation,
             )
-            .await?;
+            .await {
+                Ok(error) => error,
+                Err(error) if ipv6 && !require_observation => {
+                    ipv4_finished.cancel();
+                    tracing::debug!(reason = %crate::logging::redact(&error.to_string()), "Phantun 使用 IPv6 接收器");
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(listener) = ipv6_listener {
+                let engine = self.clone();
+                let mode = mode.to_owned();
+                let cancel = stop.clone();
+                let finished = finished.clone();
+                self.tracker.spawn(async move {
+                    let _finished = finished.drop_guard();
+                    listener.serve(&engine, &mode, &cancel).await;
+                    ipv4_finished.cancelled().await;
+                });
+            }
             let observation_retry_at = observation_error.as_ref()
                 .map(|_| Instant::now() + FAKETCP_OBSERVATION_RETRY);
             self.listeners.lock().unwrap().insert(
@@ -890,7 +922,7 @@ impl Engine {
                     policy,
                     observation_error,
                     observation_retry_at,
-                    ipv6: false,
+                    ipv6,
                 },
             );
             return Ok(());
@@ -1614,8 +1646,10 @@ impl Engine {
         let follow_mapping = native_prepare && (follow_faketcp_stun || automatic);
         let native_port = n.settings.listen_port;
         let client = locator.connect().await?;
-        ensure!(client.endpoint.is_ipv4() || stream_mode(mode), "当前承载的协调配对需要 IPv4");
-        let direct_paths = (stream_mode(mode) && automatic).then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
+        let direct_path_mode = conwu_core::code::supports_coordinated_direct_paths(mode);
+        ensure!(client.endpoint.is_ipv4() || direct_path_mode, "当前承载的协调配对需要 IPv4");
+        let direct_paths = (direct_path_mode && automatic)
+            .then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
         let observe = async {
             if follow_mapping {
                 self.prepare_faketcp_receiver(&n.settings).await?;
@@ -2471,7 +2505,7 @@ impl Engine {
             let connected = running.metrics.read().unwrap().connected;
             let coordinated = n.settings.discovery_mode == "coordinator"
                 && !n.settings.existing_only() && !n.settings.service.is_empty();
-            let native_paths = coordinated && stream_mode(mode);
+            let direct_paths = coordinated && conwu_core::code::supports_coordinated_direct_paths(mode);
             let presence_only = running.reconnect.lock().unwrap().presence_delay().is_some();
             if coordinated && !connected && !n.paused && presence_only {
                 raw_reconnect.take();
@@ -2479,7 +2513,7 @@ impl Engine {
                 if observed.is_some_and(|path| discovery::local_route(path.observer).ok() != Some(path.local.ip())) {
                     running.reconnect.lock().unwrap().reset();
                 } else {
-                    let paths = native_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
+                    let paths = direct_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
                     self.announce_member(&running, &n, profile, &announced_endpoints, observed, paths.as_ref()).await;
                     let delay = running.reconnect.lock().unwrap().presence_delay();
                     if let Some(delay) = delay {
@@ -2518,10 +2552,10 @@ impl Engine {
                 }
             }
             let observed = *running.observed_tcp.read().unwrap();
-            let paths = native_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
+            let paths = direct_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
             let ipv4_available = paths.as_ref().is_none_or(|paths| paths.ipv6.is_none())
                 || discovery::direct_paths::ipv4_available(&n.settings.tcp_stun);
-            let fast_poll = if ipv4_available && native_paths && !connected && !n.paused {
+            let fast_poll = if ipv4_available && direct_paths && stream_mode(mode) && !connected && !n.paused {
                 let state = running.reconnect.lock().unwrap();
                 state.fast_native_poll().map(|wait| (wait, state.direct_paths()))
             } else { None };
@@ -2693,7 +2727,7 @@ impl Engine {
                 self.announce_member(&running, &n, profile, &own, mapping, paths.as_ref()).await;
                 if running.cancel.is_cancelled() { break; }
                 announced_endpoints.clone_from(&own);
-                if native_paths && !connected && remote_member(profile).is_some() {
+                if direct_paths && !connected && remote_member(profile).is_some() {
                     preferred_connected = self.reconnect_direct_paths(&running, &n, profile).await;
                 }
                 coordinator_available = preferred_connected || self.coordinate_member(&running, &n, profile, &own, mapping,
@@ -2979,7 +3013,7 @@ impl Engine {
                 "Mode":code.mode,"TcpPrediction":stream_mode(&code.mode),"RawHostPrediction":raw_retry,"RawMultiCandidate":true,"RawRoundSync":true
             });
             if raw_retry { input["RawPairRoles"] = json!(1); }
-            if stream_mode(&code.mode) {
+            if conwu_core::code::supports_coordinated_direct_paths(&code.mode) {
                 input["DirectPaths"] = json!(1);
                 input["LanEndpoints"] = json!([]);
             }

@@ -7,13 +7,14 @@ use fake_tcp::{Socket, Stack};
 use serde_json::json;
 use std::{
     io,
-    net::{SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
 use tokio::net::UdpSocket;
 
 const ABI: u32 = 1;
 const MAX_DATAGRAM: usize = 1460;
+const MAX_DATAGRAM_IPV6: usize = 1440;
 const IDLE: Duration = Duration::from_secs(180);
 
 fn udp_endpoint() -> io::Result<UdpSocket> {
@@ -32,8 +33,8 @@ fn udp_endpoint() -> io::Result<UdpSocket> {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub server: bool,
-    pub source: SocketAddrV4,
-    pub remote: SocketAddrV4,
+    pub source: SocketAddr,
+    pub remote: SocketAddr,
     pub parent: u32,
     pub protected_tcp_peer: Option<SocketAddrV4>,
     pub control_peer: std::sync::Arc<std::sync::RwLock<Option<SocketAddrV4>>>,
@@ -41,6 +42,18 @@ pub struct Config {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn invalid_address(endpoint: SocketAddr) -> bool {
+    endpoint.ip().is_multicast()
+        || match endpoint {
+            SocketAddr::V4(endpoint) => endpoint.ip().is_broadcast(),
+            SocketAddr::V6(endpoint) => {
+                endpoint.scope_id() != 0
+                    || endpoint.ip().is_unicast_link_local()
+                    || endpoint.ip().to_ipv4_mapped().is_some()
+            }
+        }
 }
 
 fn arguments() -> io::Result<Config> {
@@ -66,8 +79,8 @@ fn arguments() -> io::Result<Config> {
                 source = Some(
                     args.next()
                         .ok_or_else(|| invalid("missing source"))?
-                        .parse::<SocketAddrV4>()
-                        .map_err(|_| invalid("invalid IPv4 source"))?,
+                        .parse::<SocketAddr>()
+                        .map_err(|_| invalid("invalid source endpoint"))?,
                 );
             }
             "--remote" => {
@@ -77,8 +90,8 @@ fn arguments() -> io::Result<Config> {
                 remote = Some(
                     args.next()
                         .ok_or_else(|| invalid("missing remote"))?
-                        .parse::<SocketAddrV4>()
-                        .map_err(|_| invalid("invalid IPv4 remote"))?,
+                        .parse::<SocketAddr>()
+                        .map_err(|_| invalid("invalid remote endpoint"))?,
                 );
             }
             "--parent" => {
@@ -106,19 +119,20 @@ fn arguments() -> io::Result<Config> {
     if result.parent == 0
         || result.parent == std::process::id()
         || result.source.port() < 1024
-        || result.source.ip().is_multicast()
-        || result.source.ip().is_broadcast()
+        || invalid_address(result.source)
         || result.remote.port() == 0
         || result.remote.ip().is_unspecified()
-        || result.remote.ip().is_multicast()
-        || result.remote.ip().is_broadcast()
-        || result.server && !result.remote.ip().is_loopback()
+        || invalid_address(result.remote)
+        || result.server && (!result.remote.is_ipv4() || !result.remote.ip().is_loopback())
         || !result.server
-            && (result.source.ip().is_unspecified() || result.source.ip().is_loopback())
+            && (result.source.ip().is_unspecified() || result.source.ip().is_loopback()
+                || result.source.is_ipv4() != result.remote.is_ipv4())
     {
         return Err(invalid("invalid owned carrier endpoint"));
     }
-    if result.protected_tcp_peer.is_some_and(|peer| result.source.ip().is_unspecified() || peer.port()==0 || peer.ip().is_unspecified() || peer.ip().is_multicast() || peer.ip().is_broadcast()) {
+    if result.protected_tcp_peer.is_some_and(|peer| !result.source.is_ipv4()
+        || result.source.ip().is_unspecified() || peer.port()==0 || peer.ip().is_unspecified()
+        || peer.ip().is_multicast() || peer.ip().is_broadcast()) {
         return Err(invalid("invalid protected TCP tuple"));
     }
     Ok(result)
@@ -132,7 +146,7 @@ fn event(value: serde_json::Value) {
 
 fn info() -> serde_json::Value {
     json!({"component":"ConWU.Phantun", "abi":ABI, "wire":"phantun-0.8", "maxDatagram":MAX_DATAGRAM,
-        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1})
+        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"ipv6":true,"ipv6MaxDatagram":MAX_DATAGRAM_IPV6})
 }
 
 struct PeerLifetime(SocketAddr);
@@ -142,11 +156,16 @@ impl Drop for PeerLifetime {
     }
 }
 
-async fn forward_server(socket: Socket, target: SocketAddrV4, mut hello:tokio::sync::mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+fn max_datagram(endpoint: SocketAddr) -> usize {
+    if endpoint.is_ipv4() { MAX_DATAGRAM } else { MAX_DATAGRAM_IPV6 }
+}
+
+async fn forward_server(socket: Socket, target: SocketAddr, mut hello:tokio::sync::mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
     let udp = udp_endpoint()?;
     udp.connect(target).await?;
     let _lifetime = PeerLifetime(udp.local_addr()?);
     event(json!({"event":"peer-opened", "abi":ABI, "udp":udp.local_addr()?.to_string(), "peer":socket.remote_addr().to_string()}));
+    let max_datagram = max_datagram(socket.remote_addr());
     let mut from_udp = [0u8; 2048];
     let mut from_tcp = [0u8; 1500];
     let mut last_received = tokio::time::Instant::now();
@@ -157,7 +176,7 @@ async fn forward_server(socket: Socket, target: SocketAddrV4, mut hello:tokio::s
             _ = timer.tick() => { if last_received.elapsed()>Duration::from_secs(30){return Ok(());} },
             res = udp.recv(&mut from_udp) => {
                 let size = res?;
-                if size > MAX_DATAGRAM { continue; }
+                if size > max_datagram { continue; }
                 if socket.send(&from_udp[..size]).await.is_none() { return Ok(()); }
             },
             res = socket.recv(&mut from_tcp) => {
@@ -174,15 +193,19 @@ async fn run(config: Config) -> io::Result<()> {
     let parent_gone = parent::watch(config.parent)?;
     let (mut commands,input_stop) = input_commands()?;
     let device = platform::open(&config)?;
-    let mut stack = Stack::new(vec![device], *config.source.ip(), None);
+    let (ipv4, ipv6) = match config.source.ip() {
+        IpAddr::V4(address) => (address, None),
+        IpAddr::V6(address) => (Ipv4Addr::UNSPECIFIED, Some(address)),
+    };
+    let mut stack = Stack::new(vec![device], ipv4, ipv6);
     let mut capture_failure = stack.failures();
     if config.server {
         stack.listen(config.source.port());
         event(
-            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":true}),
+            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4()}),
         );
         let connector=stack.connector();
-        let mut peers=std::collections::HashMap::<SocketAddrV4,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
+        let mut peers=std::collections::HashMap::<SocketAddr,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
         let mut tasks=tokio::task::JoinSet::new();
         tokio::select! {
             _ = parent_gone => Ok(()),
@@ -195,6 +218,7 @@ async fn run(config: Config) -> io::Result<()> {
                         Some(Ok(peer))=tasks.join_next(),if !tasks.is_empty()=>{peers.remove(&peer);},
                         command=commands.recv()=>{
                             let Some(command)=command else{return Ok(());};
+                            if config.source.is_ipv6() { continue; }
                             match command {
                                 Command::Protect(peer,id)=>{
                                     *config.control_peer.write().unwrap()=Some(peer);
@@ -202,12 +226,13 @@ async fn run(config: Config) -> io::Result<()> {
                                 },
                                 Command::Punch(peer,greeting,probe)=>{
                                     if Some(peer)==*config.control_peer.read().unwrap(){continue;}
+                                    let peer = SocketAddr::V4(peer);
                                     if let Some(tx)=peers.get(&peer){let _=tx.try_send(greeting);continue;}
                                     if peers.len()>=64{continue;}
                                     let (tx,rx)=tokio::sync::mpsc::channel(8);let _=tx.try_send(greeting);peers.insert(peer,tx);
                                     let active=connector.clone();let target=config.remote;let port=config.source.port();
                                     tasks.spawn(async move{
-                                        let opened = active.connect_reporting_syn(peer.into(), port, || {
+                                        let opened = active.connect_reporting_syn(peer, port, || {
                                             if let Some(id) = probe {
                                                 let submitted = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
                                                 event(json!({"event":"syn-sent","abi":ABI,"peer":peer,"id":id,"submittedUs":submitted}));
@@ -222,7 +247,7 @@ async fn run(config: Config) -> io::Result<()> {
                             }
                         },
                         socket=stack.accept()=>{
-                            let SocketAddr::V4(peer)=socket.remote_addr() else {continue;};
+                            let peer = socket.remote_addr();
                             if peers.contains_key(&peer)||peers.len()>=64{continue;}
                             let (tx,rx)=tokio::sync::mpsc::channel(8);peers.insert(peer,tx);let target=config.remote;
                             tasks.spawn(async move{if let Err(error)=forward_server(socket,target,rx).await{event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));}peer});
@@ -239,17 +264,17 @@ async fn run(config: Config) -> io::Result<()> {
             json!({"event":"ready", "abi":ABI, "role":"client", "pid":std::process::id(), "source":config.source.to_string(), "udp":udp.local_addr()?.to_string()}),
         );
         let client = async {
+            let max_datagram = max_datagram(config.remote);
             let mut from_udp = [0u8; 2048];
             let (size, application) = loop {
                 let (size, application) = udp.recv_from(&mut from_udp).await?;
-                if application.ip().is_loopback() && size > 0 && size <= MAX_DATAGRAM {
+                if application.ip().is_loopback() && size > 0 && size <= max_datagram {
                     break (size, application);
                 }
             };
-            let remote = SocketAddr::V4(config.remote);
             let socket = tokio::time::timeout(
                 Duration::from_secs(8),
-                stack.connect_from(remote, config.source.port()),
+                stack.connect_from(config.remote, config.source.port()),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Phantun handshake deadline"))?
@@ -267,7 +292,7 @@ async fn run(config: Config) -> io::Result<()> {
                 tokio::select! {
                     res = udp.recv_from(&mut from_udp) => {
                         let (size, source) = res?;
-                        if source != application || size == 0 || size > MAX_DATAGRAM { continue; }
+                        if source != application || size == 0 || size > max_datagram { continue; }
                         if socket.send(&from_udp[..size]).await.is_none() { return Ok(()); }
                     },
                     res = socket.recv(&mut from_tcp) => {
@@ -285,7 +310,7 @@ async fn run(config: Config) -> io::Result<()> {
             reason = capture_failure.wait_for(Option::is_some) => Err(io::Error::other(reason.ok().and_then(|value|value.as_ref().cloned()).unwrap_or_else(||"Phantun capture stopped".into()))),
             result = client => result,
             _ = async { while let Some(command)=commands.recv().await {
-                if let Command::Protect(peer,id)=command {
+                if config.source.is_ipv4() && let Command::Protect(peer,id)=command {
                     *config.control_peer.write().unwrap()=Some(peer);
                     event(json!({"event":"protected","abi":ABI,"peer":peer.to_string(),"id":id}));
                 }

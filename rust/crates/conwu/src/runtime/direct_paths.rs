@@ -64,6 +64,19 @@ impl Engine {
             .and_then(|profile| profile.local_ip().ok())
             .map(IpAddr::from);
         let mut paths = DirectPaths::local(port, preferred, virtual_ip);
+        if mode == "phantun" {
+            let ipv4_source = self
+                .raw_controls
+                .lock()
+                .unwrap()
+                .get(&(mode.to_owned(), port))
+                .map(|control| control.source.ip());
+            paths.lan.retain(|endpoint| {
+                endpoint.is_ipv6()
+                    || ipv4_source
+                        .is_some_and(|source| source.is_unspecified() || source == endpoint.ip())
+            });
+        }
         if !ipv6 {
             paths.ipv6 = None;
             paths.lan.retain(SocketAddr::is_ipv4);
@@ -82,12 +95,27 @@ impl Engine {
         connect(
             paths,
             state["SharedLan"] == true,
-            PAIR_PATH_WINDOW,
+            if stream_mode(mode) {
+                PAIR_PATH_WINDOW
+            } else {
+                MEMBER_PATH_WINDOW
+            },
             stop,
             |peer, source| async move {
-                let socket = transport::tcp_open_from(peer, source).await?;
-                let mut pipe =
-                    transport::client_socket(mode, socket, "", true, &self.cancel).await?;
+                let mut pipe = if stream_mode(mode) {
+                    let socket = transport::tcp_open_from(peer, source).await?;
+                    transport::client_socket(mode, socket, "", true, &self.cancel).await?
+                } else {
+                    crate::raw::connect_from(
+                        self,
+                        mode,
+                        peer,
+                        source,
+                        &self.cancel,
+                        "LAN／IPv6 首配",
+                    )
+                    .await?
+                };
                 let ticket = rpc(&mut pipe, &mut request.clone(), stop)
                     .await?
                     .ticket
@@ -137,16 +165,21 @@ impl Engine {
                 let stop = running.cancel.child_token();
                 let cleanup = stop.clone().drop_guard();
                 let pin = profile.pair.transport_key_pin.as_deref().unwrap_or("");
-                let pipe = transport::connect_role_from(
-                    mode,
-                    peer,
-                    pin,
-                    source,
-                    !network.created_here,
-                    &self.identity,
-                    &stop,
-                )
-                .await?;
+                let pipe = if stream_mode(mode) {
+                    transport::connect_role_from(
+                        mode,
+                        peer,
+                        pin,
+                        source,
+                        !network.created_here,
+                        &self.identity,
+                        &stop,
+                    )
+                    .await?
+                } else {
+                    crate::raw::connect_from(self, mode, peer, source, &stop, "LAN／IPv6 成员重连")
+                        .await?
+                };
                 let pipe_closed = pipe.cancel.clone();
                 self.tracker.spawn(self.clone().serve(
                     pipe,

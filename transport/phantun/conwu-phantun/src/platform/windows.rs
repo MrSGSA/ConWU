@@ -17,19 +17,20 @@ pub struct Device {
 
 impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
+        let family = if config.source.is_ipv6() { "ipv6" } else { "ip" };
         let filter = if config.server {
             format!(
-                "inbound and ip and tcp and tcp.DstPort == {}{}",
+                "inbound and {family} and tcp and tcp.DstPort == {}{}",
                 config.source.port(),
                 if config.source.ip().is_unspecified() {
                     String::new()
                 } else {
-                    format!(" and ip.DstAddr == {}", config.source.ip())
+                    format!(" and {family}.DstAddr == {}", config.source.ip())
                 }
             )
         } else {
             format!(
-                "inbound and ip and tcp and ip.SrcAddr == {} and ip.DstAddr == {} and tcp.SrcPort == {} and tcp.DstPort == {}",
+                "inbound and {family} and tcp and {family}.SrcAddr == {} and {family}.DstAddr == {} and tcp.SrcPort == {} and tcp.DstPort == {}",
                 config.remote.ip(),
                 config.source.ip(),
                 config.remote.port(),
@@ -103,6 +104,10 @@ impl Device {
         }
         let mut packet = unsafe { WinDivertPacket::<NetworkLayer>::new(bytes.to_vec()) };
         packet.address.set_outbound(true);
+        if bytes.first().is_some_and(|byte| byte >> 4 == 6) {
+            packet.address.as_mut().set_ipv6(true);
+            packet.address.set_tcp_checksum(true);
+        }
         self.handle.send(&packet).map_err(io::Error::other)?;
         Ok(())
     }

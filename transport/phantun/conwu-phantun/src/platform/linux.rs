@@ -2,6 +2,7 @@ use crate::Config;
 use fake_tcp::tun::TunDevice;
 use std::{
     io, mem,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
 };
 use tokio::io::unix::AsyncFd;
@@ -38,18 +39,21 @@ fn option<T>(socket: i32, level: i32, name: i32, value: &T) -> io::Result<()> {
 
 impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
+        let ipv6 = config.source.is_ipv6();
+        let ethertype = if ipv6 { libc::ETH_P_IPV6 } else { libc::ETH_P_IP };
+        let protocol = (ethertype as u16).to_be();
         // SOCK_DGRAM at AF_PACKET exposes complete IP packets without Ethernet
         // headers, before the parent's owned kernel TCP-drop rule.
         let receive = fd(unsafe {
             libc::socket(
                 libc::AF_PACKET,
                 libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0x0800u16.to_be() as i32,
+                protocol as i32,
             )
         })?;
         let address = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as _,
-            sll_protocol: 0x0800u16.to_be(),
+            sll_protocol: protocol,
             ..unsafe { mem::zeroed() }
         };
         if unsafe {
@@ -86,27 +90,45 @@ impl Device {
             });
             instruction(code, 0x06, 0);
         }
-        instruction(&mut code, 0x30, 9);
+        fn match_ip(code: &mut Vec<libc::sock_filter>, ip: IpAddr, offset: u32) {
+            match ip {
+                IpAddr::V4(ip) => {
+                    instruction(code, 0x20, offset);
+                    equal(code, u32::from(ip));
+                }
+                IpAddr::V6(ip) => {
+                    for (index, word) in ip.octets().chunks_exact(4).enumerate() {
+                        instruction(code, 0x20, offset + 4 * index as u32);
+                        equal(code, u32::from_be_bytes(word.try_into().unwrap()));
+                    }
+                }
+            }
+        }
+        instruction(&mut code, 0x30, if ipv6 { 6 } else { 9 });
         equal(&mut code, libc::IPPROTO_TCP as u32);
-        instruction(&mut code, 0x28, 6);
-        code.push(libc::sock_filter {
-            code: 0x45,
-            jt: 0,
-            jf: 1,
-            k: 0x3fff,
-        });
-        instruction(&mut code, 0x06, 0);
-        instruction(&mut code, 0xb1, 0);
-        instruction(&mut code, 0x48, 2);
+        if ipv6 {
+            // Phantun sends TCP directly after the base IPv6 header.
+            instruction(&mut code, 0x28, 42);
+        } else {
+            instruction(&mut code, 0x28, 6);
+            code.push(libc::sock_filter {
+                code: 0x45,
+                jt: 0,
+                jf: 1,
+                k: 0x3fff,
+            });
+            instruction(&mut code, 0x06, 0);
+            instruction(&mut code, 0xb1, 0);
+            instruction(&mut code, 0x48, 2);
+        }
         equal(&mut code, config.source.port() as u32);
         if !config.source.ip().is_unspecified() {
-            instruction(&mut code, 0x20, 16);
-            equal(&mut code, u32::from_be_bytes(config.source.ip().octets()));
+            match_ip(&mut code, config.source.ip(), if ipv6 { 24 } else { 16 });
         }
         if !config.server {
-            instruction(&mut code, 0x20, 12);
-            equal(&mut code, u32::from_be_bytes(config.remote.ip().octets()));
-            instruction(&mut code, 0x48, 0);
+            match_ip(&mut code, config.remote.ip(), if ipv6 { 8 } else { 12 });
+            let (load, offset) = if ipv6 { (0x28, 40) } else { (0x48, 0) };
+            instruction(&mut code, load, offset);
             equal(&mut code, config.remote.port() as u32);
         }
         instruction(&mut code, 0x06, 65535);
@@ -120,19 +142,19 @@ impl Device {
             libc::SO_ATTACH_FILTER,
             &program,
         )?;
+        let (domain, level, header) = if ipv6 {
+            (libc::AF_INET6, libc::IPPROTO_IPV6, libc::IPV6_HDRINCL)
+        } else {
+            (libc::AF_INET, libc::IPPROTO_IP, libc::IP_HDRINCL)
+        };
         let transmit = fd(unsafe {
             libc::socket(
-                libc::AF_INET,
+                domain,
                 libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
                 libc::IPPROTO_RAW,
             )
         })?;
-        option(
-            transmit.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_HDRINCL,
-            &1i32,
-        )?;
+        option(transmit.as_raw_fd(), level, header, &1i32)?;
         // OwnedFd is never replaced or closed through another handle while
         // registered. This upholds Tokio's explicit I/O lifetime contract.
         let receive = unsafe { AsyncFd::register(receive) }.map_err(io::Error::other)?;
@@ -141,28 +163,30 @@ impl Device {
     }
 
     fn inject(&self, buffer: &[u8]) -> io::Result<()> {
-        if buffer.len() < 40 || buffer.len() > 1500 || buffer[0] >> 4 != 4 {
+        if buffer.len() > fake_tcp::packet::MAX_PACKET_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid Phantun IPv4 packet",
+                "Phantun packet too large",
             ));
         }
-        let address = libc::sockaddr_in {
-            sin_family: libc::AF_INET as _,
-            sin_port: 0,
-            sin_addr: libc::in_addr {
-                s_addr: u32::from_ne_bytes(buffer[16..20].try_into().unwrap()),
-            },
-            sin_zero: [0; 8],
+        let destination = match buffer.first().map(|byte| byte >> 4) {
+            Some(4) if buffer.len() >= 40 => {
+                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&buffer[16..20]).unwrap()))
+            }
+            Some(6) if buffer.len() >= 60 => {
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&buffer[24..40]).unwrap()))
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Phantun IP packet")),
         };
+        let address = socket2::SockAddr::from(SocketAddr::new(destination, 0));
         let count = unsafe {
             libc::sendto(
                 self.transmit.as_raw_fd(),
                 buffer.as_ptr() as *const _,
                 buffer.len(),
                 libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                &address as *const _ as *const _,
-                mem::size_of_val(&address) as _,
+                address.as_ptr().cast(),
+                address.len(),
             )
         };
         if count < 0 {

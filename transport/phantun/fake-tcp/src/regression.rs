@@ -158,6 +158,31 @@ async fn connect(client: &mut Stack, server: &mut Stack, port: u16) -> (Socket, 
     (result.0.expect("fixed-port handshake"), result.1)
 }
 
+#[tokio::test]
+async fn ipv6_fixed_source_port_exchanges_full_datagrams() {
+    let (mut client, mut server, _) = pair();
+    let from: std::net::SocketAddrV6 = "[2001:db8::1]:40001".parse().unwrap();
+    let to: SocketAddr = "[2001:db8::2]:40002".parse().unwrap();
+    client.local_ip6 = Some(*from.ip());
+    server.listen(to.port());
+
+    time::timeout(time::Duration::from_secs(5), async {
+        let (client, server) = tokio::join!(client.connect_from(to, from.port()), server.accept());
+        let client = client.expect("fixed-port IPv6 handshake");
+        assert_eq!(client.remote_addr(), to);
+        assert_eq!(server.remote_addr(), SocketAddr::V6(from));
+        let payload = [0x5a; 1440];
+        let mut buffer = [0; 1500];
+        for (sender, receiver) in [(&client, &server), (&server, &client)] {
+            sender.send(&payload).await.unwrap();
+            let size = receiver.recv(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], &payload);
+        }
+    })
+    .await
+    .expect("IPv6 exchange deadline");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_input_does_not_stop_stack_and_payload_remains_datagram_oriented() {
     let (mut client, mut server, inject) = pair();

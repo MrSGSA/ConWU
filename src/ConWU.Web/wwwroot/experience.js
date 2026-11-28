@@ -134,7 +134,7 @@ function updateInvitationDialog(){
  const code=invitationCode(),display=$('invitation-code');
  const dualStack=['tcp-only','https-only'].includes(n.status.settings?.pathSelection);
  const coordinated=n.status.settings?.discoveryMode==='coordinator'&&n.status.settings.connectionSource!=='existing'&&!!n.status.settings.service;
- $('invitation-code-length').textContent=code?(n.status.pairing?.coordinated?'协调 IPv4 · 16 位':code.length===36?'IPv6 · 36 位':'IPv4 · 16 位'):'';
+ $('invitation-code-length').textContent=code?(n.status.pairing?.coordinated?'协调 · 16 位':code.length===36?'IPv6 · 36 位':'IPv4 · 16 位'):'';
  $('invitation-family-field').hidden=!dualStack||coordinated;
  $('invitation-family').hidden=!dualStack||coordinated;
  $('invitation-family-hint').textContent=coordinated

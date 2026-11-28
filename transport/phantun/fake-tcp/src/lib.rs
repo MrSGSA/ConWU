@@ -483,7 +483,13 @@ impl Stack {
 
     /// Connect using the source port held exclusively by the ConWU parent.
     /// This never allocates a second kernel TCP socket or changes a NAT helper.
-    pub fn connector(&self) -> Connector { Connector { shared:self.shared.clone(),local_ip:self.local_ip } }
+    pub fn connector(&self) -> Connector {
+        Connector {
+            shared: self.shared.clone(),
+            local_ip: self.local_ip,
+            local_ip6: self.local_ip6,
+        }
+    }
     pub async fn connect_from(&self, addr: SocketAddr, port: u16) -> Option<Socket> {
         self.connector().connect_from(addr,port).await
     }
@@ -610,7 +616,11 @@ impl Stack {
 
 /// Active opens can run alongside the listener without borrowing its accept queue.
 #[derive(Clone)]
-pub struct Connector { shared:Arc<Shared>, local_ip:Ipv4Addr }
+pub struct Connector {
+    shared: Arc<Shared>,
+    local_ip: Ipv4Addr,
+    local_ip6: Option<Ipv6Addr>,
+}
 impl Connector {
     pub async fn connect_from(&self, addr: SocketAddr, port: u16) -> Option<Socket> {
         self.connect_reporting_syn(addr, port, || {}).await
@@ -619,10 +629,15 @@ impl Connector {
     pub async fn connect_reporting_syn(
         &self, addr: SocketAddr, port: u16, on_syn: impl FnOnce(),
     ) -> Option<Socket> {
-        if port == 0 || !addr.is_ipv4() {
+        if port == 0 {
             return None;
         }
-        let local = SocketAddr::new(IpAddr::V4(self.local_ip), port);
+        let ip = if addr.is_ipv4() {
+            IpAddr::V4(self.local_ip)
+        } else {
+            IpAddr::V6(self.local_ip6?)
+        };
+        let local = SocketAddr::new(ip, port);
         let tuple = AddrTuple::new(local, addr);
         let mut socket = {
             let mut tuples = self.shared.tuples.write().unwrap();
