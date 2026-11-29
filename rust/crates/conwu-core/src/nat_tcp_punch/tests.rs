@@ -143,13 +143,10 @@ fn formal_tcp_burst_reserves_three_consecutive_ports() -> io::Result<()> {
 
 #[test]
 fn fixed_carrier_anchors_use_the_next_neighbor_when_one_is_occupied() -> io::Result<()> {
-    for _ in 0..16 {
-        let middle = bind_tcp(LOOPBACK, false)?;
-        let port = middle.local_addr()?.as_socket_ipv4().unwrap().port();
-        if !(1026..=65533).contains(&port) {
-            continue;
-        }
-        let local = |p| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p));
+    let local = |p| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, p));
+    // Use a low loopback range for the deliberate release and rebind.
+    for port in (24002..24066).step_by(4) {
+        let Ok(middle) = bind_tcp(local(port), false) else { continue };
         let Ok(occupied) = bind_tcp(local(port - 1), false) else { continue };
         let Ok(lower) = bind_tcp(local(port - 2), false) else { continue };
         let Ok(upper) = bind_tcp(local(port + 1), false) else { continue };
