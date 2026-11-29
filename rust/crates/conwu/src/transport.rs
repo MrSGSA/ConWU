@@ -28,6 +28,8 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
+pub(crate) const PINNED_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
+
 const MAX: usize = 2048;
 fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     let mut c = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
@@ -82,7 +84,7 @@ fn build_coordinator_http(
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8));
+        .timeout(PINNED_HTTP_TIMEOUT);
     if !pin.is_empty() || bootstrap {
         builder = builder.use_preconfigured_tls(config);
     }

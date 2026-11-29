@@ -8,7 +8,8 @@ pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
 use super::{Engine, Running, remote_member};
 use crate::{
-    assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply},
+    assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply,
+        retry_pair_step, transient_signal},
     discovery::{self, StunLease, StunLeaseLost, TcpAddresses, TcpObservation},
     transport,
 };
@@ -788,7 +789,12 @@ impl Session<'_> {
             }
             Signal::Room { state, slot, .. } => {
                 let room = state["Room"].as_str().context("配对房间编号缺失")?;
-                let response = self.client.room(room, &update.room_message(state)).await?;
+                let message = update.room_message(state);
+                let response = if raw_pair_roles(state) {
+                    retry_pair_step("同步原始承载首配轮次", transient_signal, |_| self.client.room(room, &message)).await?
+                } else {
+                    self.client.room(room, &message).await?
+                };
                 let reply = RoomPredictionReply::read(state, &response, self.round, *slot)?;
                 let offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
                 let forecast = peer_attempt.and_then(|attempt| reply.forecasts.as_ref()?.get(attempt)?.clone());

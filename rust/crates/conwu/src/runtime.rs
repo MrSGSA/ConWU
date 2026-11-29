@@ -41,6 +41,9 @@ const RAW_CANDIDATE_HELPER_WAIT: Duration = Duration::from_secs(3);
 const RAW_CANDIDATE_RPC_WAIT: Duration = Duration::from_millis(470);
 const MIMIC_CANDIDATE_WINDOW: Duration = crate::assistance::MIMIC_OFFER_WINDOW;
 const FAKETCP_OBSERVATION_RETRY: Duration = Duration::from_secs(4);
+const PAIR_RPC_WAIT: Duration = Duration::from_secs(3);
+const PAIR_RPC_ATTEMPTS: u8 = 3;
+const RAW_APPROVAL_RPC_ATTEMPTS: u8 = 5;
 
 fn raw_candidate_attempts<C, T, F>(targets: impl futures_util::Stream<Item = C>, run: impl Fn(usize, C) -> F)
     -> impl futures_util::Stream<Item = T>
@@ -3081,7 +3084,12 @@ impl Engine {
             let room = state["Room"].as_str().unwrap();
             let input = json!({"Token": state["Token"], "Withdraw": true});
             let withdraw = retry_pair_step("撤回并刷新协调轮次", transient_signal, |_| client.room(room, &input));
-            let withdrawn = tokio::time::timeout(Duration::from_secs(4), withdraw).await;
+            let wait = if raw_retry && tcp_prediction::raw_pair_roles(&state) && !stop.is_cancelled() {
+                transport::PINNED_HTTP_TIMEOUT + Duration::from_secs(2)
+            } else {
+                Duration::from_secs(4)
+            };
+            let withdrawn = tokio::time::timeout(wait, withdraw).await;
             if let Ok(Ok(updated)) = withdrawn
                 && ["Room","Token","HostRoom","Commitment","Mode"].iter().all(|k| updated[*k] == state[*k])
             {
@@ -3879,12 +3887,17 @@ impl Engine {
         request.method = "poll".into();
         let verification = KeyExchange::sas(&shared);
         self.guest_state(id,json!({"active":true,"owner":false,"code":"","verification":verification,"candidate":ticket.candidate,"peerName":ticket.host_name,"expires":ticket.expires,"state":"等待目标主机核对校验码并批准","format":"compact","method":"direct","direct":true})).await;
+        let approval_attempts = if assistance.is_some() && raw_tcp_mode(&code.mode) {
+            RAW_APPROVAL_RPC_ATTEMPTS
+        } else {
+            PAIR_RPC_ATTEMPTS
+        };
         loop {
             ensure!(
                 ticket.expires > unix_seconds(),
                 "本次直连码已过期，请主机重新生成"
             );
-            let reply = rpc(&mut pipe, &mut request, stop).await?;
+            let reply = rpc_with_attempts(&mut pipe, &mut request, stop, PAIR_RPC_WAIT, approval_attempts).await?;
             let state = reply.state.context("缺少配对状态")?;
             ensure!(
                 state.rejoin_digest == rejoin_digest,
@@ -3908,7 +3921,7 @@ impl Engine {
                 while ciphertext.len() < total {
                     request.method = "chunk".into();
                     request.offset = ciphertext.len();
-                    let part = rpc(&mut pipe, &mut request, stop).await?;
+                    let part = rpc_with_attempts(&mut pipe, &mut request, stop, PAIR_RPC_WAIT, approval_attempts).await?;
                     ensure!(
                         part.total == total
                             && !part.part.is_empty()
@@ -4222,7 +4235,7 @@ pub async fn rpc(
     request: &mut Request,
     stop: &CancellationToken,
 ) -> Result<Reply> {
-    rpc_with_wait(pipe, request, stop, Duration::from_secs(3)).await
+    rpc_with_wait(pipe, request, stop, PAIR_RPC_WAIT).await
 }
 
 async fn rpc_with_wait(
@@ -4231,9 +4244,19 @@ async fn rpc_with_wait(
     stop: &CancellationToken,
     interval: Duration,
 ) -> Result<Reply> {
+    rpc_with_attempts(pipe, request, stop, interval, PAIR_RPC_ATTEMPTS).await
+}
+
+async fn rpc_with_attempts(
+    pipe: &mut Pipe,
+    request: &mut Request,
+    stop: &CancellationToken,
+    interval: Duration,
+    attempts: u8,
+) -> Result<Reply> {
     request.id = conwu_core::id();
     let frame = pairing::encode(request)?;
-    for _ in 0..3 {
+    for _ in 0..attempts {
         tokio::select! {
             _=stop.cancelled()=>anyhow::bail!("配对已取消"),
             r=pipe.tx.send(frame.clone())=>r.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "配对承载已关闭"))?
@@ -4264,4 +4287,30 @@ async fn rpc_with_wait(
         _ => "配对请求",
     };
     Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("等待主机回应超时（{stage}）")).into())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn raw_approval_retries_the_same_chunk_after_dropped_replies() -> Result<()> {
+    let (tx, mut to_host) = mpsc::channel(1);
+    let (from_host, rx) = mpsc::channel(1);
+    let stop = CancellationToken::new();
+    let mut pipe = Pipe { tx, rx, cancel: stop.child_token(), pin: String::new() };
+    let mut request = Request { method: "chunk".into(), offset: 800, ..Default::default() };
+    let host = async {
+        let first = to_host.recv().await.context("配对分片请求没有发出")?;
+        let received: Request = pairing::decode(&first)?;
+        assert_eq!((received.method.as_str(), received.offset), ("chunk", 800));
+        for _ in 1..RAW_APPROVAL_RPC_ATTEMPTS {
+            assert_eq!(to_host.recv().await.as_ref(), Some(&first));
+        }
+        let reply = Reply { id: received.id, part: "fragment".into(), total: 808, ..Default::default() };
+        from_host.send(pairing::encode(&reply)?).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let guest = rpc_with_attempts(&mut pipe, &mut request, &stop, Duration::from_millis(35), RAW_APPROVAL_RPC_ATTEMPTS);
+    let (reply, replied) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(guest, host) }).await?;
+    replied?;
+    assert_eq!(reply?.part, "fragment");
+    Ok(())
 }
