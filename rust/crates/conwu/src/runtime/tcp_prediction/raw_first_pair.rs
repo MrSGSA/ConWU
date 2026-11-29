@@ -30,6 +30,11 @@ fn first_pair_waits(plan: &SenderPlan, attempt: usize) -> (Duration, Duration) {
     }
 }
 
+fn role_wait(round_remaining: Duration) -> Duration {
+    let reserve = STANDARD_ATTEMPT_WINDOW.min(round_remaining / 2);
+    round_remaining - reserve
+}
+
 impl Engine {
     pub(super) async fn raw_first_pair_host(
         self: &Arc<Self>, id: &str, mode: &str, path: ObservedPath,
@@ -81,6 +86,7 @@ impl Engine {
         let window = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
             .filter(|window| !window.is_zero() && *window <= crate::assistance::TCP_PREDICTION_TTL)
             .context(RawRoundExpired)?;
+        let round_deadline = time::Instant::now() + window;
         let operation = StunLease::during(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
             |status| trace.stun_lease(status), async { Ok(()) }, |_| async {
                 let mut reflexive = match side {
@@ -123,7 +129,8 @@ impl Engine {
                 };
                 let prediction = estimate.as_ref().filter(|_| sender_ready);
                 let session = session.enable_dual(prediction);
-                let selection = session.plan(prediction).await?;
+                let remaining = round_deadline.saturating_duration_since(time::Instant::now());
+                let selection = session.plan(prediction, role_wait(remaining)).await?;
                 let Some(plan) = selection.filter(|plan| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
@@ -181,7 +188,7 @@ impl Engine {
         let result = tokio::select! {
             _ = stop.cancelled() => Err(anyhow::anyhow!("首配已取消")),
             _ = entry.retired.cancelled() => Err(ExitChanged.into()),
-            outcome = time::timeout(window, operation) =>
+            outcome = time::timeout_at(round_deadline, operation) =>
                 outcome.unwrap_or_else(|_| Err(RawRoundExpired.into())),
         };
         if let Some(receiver) = receiver { receiver.finish().await; }
@@ -192,6 +199,17 @@ impl Engine {
         }
         result
     }
+}
+
+#[cfg(test)]
+#[test]
+fn role_wait_accepts_late_participants_and_preserves_the_attempt_window() {
+    let remaining = crate::assistance::TCP_PREDICTION_TTL - Duration::from_secs(2);
+    let late_participant = Duration::from_secs(27);
+    assert!(role_wait(remaining) >= late_participant + RAW_ROOM_ROLE_POLL);
+    assert_eq!(remaining - role_wait(remaining), STANDARD_ATTEMPT_WINDOW);
+    assert_eq!(role_wait(Duration::from_secs(6)), Duration::from_secs(3));
+    assert_eq!(role_wait(Duration::ZERO), Duration::ZERO);
 }
 
 impl Session<'_> {

@@ -45,6 +45,7 @@ const ROOM_SIGNAL_GRACE: Duration = Duration::from_secs(8);
 const PLAN_WAIT: Duration = Duration::from_secs(15);
 const OFFER_WAIT: Duration = crate::assistance::NATIVE_OFFER_WAIT;
 const SIGNAL_POLL: Duration = Duration::from_millis(250);
+const RAW_ROOM_ROLE_POLL: Duration = Duration::from_millis(500);
 const PUBLISH_WAIT: Duration = Duration::from_millis(1500);
 const RAW_SAMPLE_WAIT: Duration = Duration::from_secs(20);
 const ANCHOR_REUSE_DELAY: Duration = Duration::from_secs(120);
@@ -811,25 +812,29 @@ impl Session<'_> {
         peer_attempt: Option<usize>,
         read: impl Fn(Feedback) -> Option<T>,
     ) -> Result<Option<T>> {
+        let interval = match self.signal {
+            Signal::Room { state, .. } if peer_attempt.is_none() && raw_pair_roles(state) => RAW_ROOM_ROLE_POLL,
+            _ => SIGNAL_POLL,
+        };
         let responses = async {
             loop {
                 if let Some(value) = read(self.signal(can_burst, role_hint, None, peer_attempt).await?) {
                     return Ok(Some(value));
                 }
-                time::sleep(SIGNAL_POLL).await;
+                time::sleep(interval).await;
             }
         };
         time::timeout(wait, responses).await.unwrap_or(Ok(None))
     }
 
-    async fn plan(&self, estimate: Option<&Estimate>) -> Result<Option<SenderPlan>> {
+    async fn plan(&self, estimate: Option<&Estimate>, wait: Duration) -> Result<Option<SenderPlan>> {
         let raw_pair = matches!(self.signal, Signal::Room { state, .. } if raw_pair_roles(state));
         let estimate = estimate.filter(|e| !raw_pair || e.raw_pair_sender(self.path));
         let can_burst = estimate.is_some_and(|e| e.budget().is_some());
         let role_hint = estimate.and_then(Estimate::role_hint);
         self.trace.stage(if can_burst { "offer_sender_role" } else { "offer_dial_only" });
         let Some((senders, dual)) = self
-            .poll(can_burst, role_hint, PLAN_WAIT, None, |reply| reply.senders.map(|senders| (senders, reply.dual)))
+            .poll(can_burst, role_hint, wait, None, |reply| reply.senders.map(|senders| (senders, reply.dual)))
             .await?
         else {
             self.trace.close("plan_timeout");
@@ -895,7 +900,7 @@ impl Session<'_> {
     }
 
     async fn run(&self, estimate: Option<Estimate>) -> Result<Option<TcpStream>> {
-        let Some(plan) = self.plan(estimate.as_ref()).await? else { return Ok(None); };
+        let Some(plan) = self.plan(estimate.as_ref(), PLAN_WAIT).await? else { return Ok(None); };
         if plan.senders.is_empty() && self.trace.random_rechecked() && matches!(self.signal, Signal::Room { .. }) {
             // Native first contact already tried the coordinated registered endpoints before prediction.
             self.trace.stage("ipv4_no_reliable_model");
@@ -970,7 +975,7 @@ impl Session<'_> {
         let estimate = estimate.filter(|entry| mode != "faketcp" || entry.raw_pair_sender(self.path));
         let plan = tokio::select! {
             _ = self.stop.cancelled() => return Ok(false),
-            plan = self.plan(estimate) => plan?,
+            plan = self.plan(estimate, PLAN_WAIT) => plan?,
         };
         let Some(plan) = plan else { return Ok(false); };
         let (can_burst, role_hint) = (plan.can_burst, plan.role_hint);

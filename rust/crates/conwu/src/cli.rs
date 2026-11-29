@@ -116,7 +116,7 @@ impl Client {
     pub async fn mutate(&self, mut command: Value) -> Result<Value> {
         let id = uuid::Uuid::new_v4().to_string();
         command["operationId"] = json!(id);
-        let mut result = self.call(command).await?;
+        let mut result = self.call_with_retry(command).await?;
         let until = tokio::time::Instant::now() + std::time::Duration::from_secs(150);
         while result["operation"]["completed"] != true {
             ensure!(
@@ -125,7 +125,7 @@ impl Client {
             );
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             result = self
-                .call(json!({"method":"status","operationId":id}))
+                .call_with_retry(json!({"method":"status","operationId":id}))
                 .await?;
         }
         ensure!(
@@ -137,6 +137,19 @@ impl Client {
             result["operation"]["error"]
         );
         Ok(result)
+    }
+
+    async fn call_with_retry(&self, command: Value) -> Result<Value> {
+        match self.call(command.clone()).await {
+            Err(error) if error.downcast_ref::<reqwest::Error>().is_some_and(|http| {
+                http.is_timeout() || http.is_request() || http.is_body() || http.is_decode()
+            }) => {
+                // The backend deduplicates submissions by operationId and request body.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                self.call(command).await
+            }
+            result => result,
+        }
     }
 }
 fn print(value: &Value) -> Result<()> {
@@ -209,7 +222,7 @@ pub async fn execute(mut args: Vec<String>) -> Result<()> {
         ensure!(result["ok"] == true, "{}", result["error"].as_str().unwrap_or("打洞诊断导出失败"));
         return print(&result);
     }
-    let state = client.call(json!({"method":"status"})).await?["status"].clone();
+    let state = client.call_with_retry(json!({"method":"status"})).await?["status"].clone();
     if first == "web" {
         let result = client.call(json!({"method":"open"})).await?;
         println!("{}", result["url"].as_str().context("缺少面板地址")?);
@@ -386,4 +399,52 @@ pub async fn execute(mut args: Vec<String>) -> Result<()> {
         );
     }
     print(&client.mutate(json!({"method":"network","networkId":id,"network":{"action":action,"confirmReplace":true,"expectedNetwork":selected["status"]["networkId"],"verification":pairing["verification"],"candidate":pairing["candidate"],"name":args.get(3).map(String::as_str).unwrap_or(""),"peerSlot":if verb=="remove"{value(3)?.parse::<u8>()?}else{0}}})).await?)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_mutation_reuses_the_operation_after_partial_responses() -> Result<()> {
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = listener.local_addr()?;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new().route("/api/local", post({
+        let calls = calls.clone();
+        move |Json(input): Json<Value>| {
+            let mut calls = calls.lock().unwrap();
+            let command = input["command"].clone();
+            let completed = command["method"] == "status";
+            calls.push(command);
+            let malformed = calls.len() % 2 != 0;
+            async move {
+                if malformed { return "{".into_response(); }
+                Json(json!({"ok":true,"operation":{"completed":completed}})).into_response()
+            }
+        }
+    }));
+    let stop = CancellationToken::new();
+    let check = async {
+        let _shutdown = stop.clone().drop_guard();
+        let client = Client { root: PathBuf::new(), origin: format!("http://{endpoint}"),
+            secret: json!("test"), http: crate::discovery::http_client()?, ipc: false };
+        assert_eq!(client.call_with_retry(json!({"method":"status"})).await?["ok"], true);
+        let result = client.mutate(json!({"method":"network","networkId":"test","network":{"action":"reconnect"}})).await?;
+        assert_eq!(result["operation"]["completed"], true);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(calls[2], calls[3]);
+        assert_eq!(calls[4], calls[5]);
+        assert_eq!(calls[2]["operationId"], calls[4]["operationId"]);
+        Ok::<_, anyhow::Error>(())
+    };
+    let serve = async {
+        axum::serve(listener, router).with_graceful_shutdown(stop.clone().cancelled_owned()).await
+    };
+    let (result, server) = tokio::join!(check, serve);
+    server?;
+    result
 }
