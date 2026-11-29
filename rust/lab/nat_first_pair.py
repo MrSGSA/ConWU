@@ -488,7 +488,11 @@ class Trial:
                 receiver = self.python_process(cleanup, 1 - side, ECHO, target, source)
                 if self.ready(receiver) != "ready":
                     raise RuntimeError("overlay echo not ready")
-                command(*self.ns(side, "python3", "-B", "-c", SEND, source, target), timeout=7)
+                try:
+                    command(*self.ns(side, "python3", "-B", "-c", SEND, source, target), timeout=7)
+                except subprocess.SubprocessError as error:
+                    direction = "host-to-guest" if side == 0 else "guest-to-host"
+                    raise RuntimeError(f"{direction} overlay exchange: {explain(error)}") from error
                 if receiver.wait(timeout=5) != 0:
                     raise RuntimeError("overlay echo receiver rejected payload")
 
@@ -596,6 +600,7 @@ class Trial:
             started = time.monotonic()
             self.network(side, ids[side], "reconnect")
             live = wait(f"{name} cold recovery", lambda: self.direct(ids, mode), RECOVERY)
+            phase.update(stage="cold_data", directSeconds=elapsed(started), paths=[self.view(row) for row in live])
             self.check_data(live)
             if any(row["networkId"] != identity for row in live):
                 raise RuntimeError("cold recovery changed identity")
@@ -726,7 +731,7 @@ def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_appr
             result["recovery"]["error"] = explain(error)
         elif result["fixtureVerified"]:
             result["first"]["error"] = explain(error)
-            if len(noise_sides) == 2:
+            if topology == "random-stop" or len(noise_sides) == 2:
                 # Keep capturing during the quiet interval after a terminal diagnostic.
                 time.sleep(1.2)
         else:
