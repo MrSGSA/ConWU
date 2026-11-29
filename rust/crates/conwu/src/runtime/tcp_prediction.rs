@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use conwu_core::{
+    code::stream_mode,
     identity::{Member, Profile},
     nat_tcp_punch::{
         burst::{AnchorSockets, Burst, BurstOptions, ConnectAttempt, PreparedAnchor, PreparedBurst},
@@ -45,7 +46,7 @@ const ROOM_SIGNAL_GRACE: Duration = Duration::from_secs(8);
 const PLAN_WAIT: Duration = Duration::from_secs(15);
 const OFFER_WAIT: Duration = crate::assistance::NATIVE_OFFER_WAIT;
 const SIGNAL_POLL: Duration = Duration::from_millis(250);
-const RAW_ROOM_ROLE_POLL: Duration = Duration::from_millis(500);
+const ROOM_ROLE_POLL: Duration = Duration::from_millis(500);
 const PUBLISH_WAIT: Duration = Duration::from_millis(1500);
 const RAW_SAMPLE_WAIT: Duration = Duration::from_secs(20);
 const ANCHOR_REUSE_DELAY: Duration = Duration::from_secs(120);
@@ -679,6 +680,15 @@ enum Signal<'a> {
 }
 
 impl Signal<'_> {
+    fn native_role_wait(self) -> Duration {
+        let Self::Room { state, .. } = self else { return PLAN_WAIT };
+        let Some(remaining) = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
+            .filter(|remaining| *remaining <= crate::assistance::TCP_PREDICTION_TTL) else { return PLAN_WAIT };
+        // A late role response still needs time for a native connection attempt.
+        let reserve = ATTEMPT_WINDOW.min(remaining / 2);
+        (PLAN_WAIT + ROOM_SIGNAL_GRACE).min(remaining - reserve)
+    }
+
     fn native_wait(self, base: Duration, dual: bool) -> Duration {
         if matches!(self, Self::Room { .. }) && !dual {
             // A role response can reach the dialer after the sender has opened its socket.
@@ -793,6 +803,8 @@ impl Session<'_> {
                 let message = update.room_message(state);
                 let response = if raw_pair_roles(state) {
                     retry_pair_step("同步原始承载首配轮次", transient_signal, |_| self.client.room(room, &message)).await?
+                } else if state["Mode"].as_str().is_some_and(stream_mode) {
+                    retry_pair_step("同步 TCP 首配轮次", transient_signal, |_| self.client.room(room, &message)).await?
                 } else {
                     self.client.room(room, &message).await?
                 };
@@ -813,7 +825,8 @@ impl Session<'_> {
         read: impl Fn(Feedback) -> Option<T>,
     ) -> Result<Option<T>> {
         let interval = match self.signal {
-            Signal::Room { state, .. } if peer_attempt.is_none() && raw_pair_roles(state) => RAW_ROOM_ROLE_POLL,
+            Signal::Room { state, .. } if peer_attempt.is_none() && (raw_pair_roles(state)
+                || state["Mode"].as_str().is_some_and(stream_mode)) => ROOM_ROLE_POLL,
             _ => SIGNAL_POLL,
         };
         let responses = async {
@@ -900,7 +913,7 @@ impl Session<'_> {
     }
 
     async fn run(&self, estimate: Option<Estimate>) -> Result<Option<TcpStream>> {
-        let Some(plan) = self.plan(estimate.as_ref(), PLAN_WAIT).await? else { return Ok(None); };
+        let Some(plan) = self.plan(estimate.as_ref(), self.signal.native_role_wait()).await? else { return Ok(None); };
         if plan.senders.is_empty() && self.trace.random_rechecked() && matches!(self.signal, Signal::Room { .. }) {
             // Native first contact already tried the coordinated registered endpoints before prediction.
             self.trace.stage("ipv4_no_reliable_model");

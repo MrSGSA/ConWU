@@ -20,6 +20,64 @@ fn native_room_keeps_the_socket_after_a_slow_role_reply() {
     assert!(signal.native_wait(ATTEMPT_WINDOW, false) > open_wait);
     assert_eq!(signal.native_wait(OPEN_WAIT, true), OPEN_WAIT);
     assert_eq!(signal.native_wait(OFFER_WAIT, true), OFFER_WAIT);
+    assert_eq!(signal.native_role_wait(), PLAN_WAIT);
+
+    let state = serde_json::json!({"PredictionWindowMilliseconds": 40_000});
+    let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
+    let late_participant = Duration::from_millis(9217);
+    assert!(signal.native_role_wait() >= late_participant + transport::PINNED_HTTP_TIMEOUT + ROOM_ROLE_POLL);
+    let state = serde_json::json!({"PredictionWindowMilliseconds": 6_000});
+    let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
+    assert_eq!(signal.native_role_wait(), Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn native_first_pair_retries_the_same_role_declaration() -> Result<()> {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use serde_json::{Value, json};
+
+    let round = Uuid::new_v4();
+    let local = SocketAddrV4::new(LOCAL, 44000);
+    let target = SocketAddrV4::new(LOCAL, 44001);
+    let state = json!({"Room":"123456","HostRoom":"234567","Token":"A".repeat(64),
+        "Commitment":"B".repeat(64),"Mode":"tcp","HostEndpoint":local,"GuestEndpoint":target,
+        "Expires":conwu_core::unix_seconds() + 120,"TcpPrediction":true,"PredictionWindowMilliseconds":40_000});
+    let mut reply = state.clone();
+    reply["Prediction"] = json!({"Round":round,"Senders":[],"Offers":[null,null]});
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new().route("/v1/punch-assist/123456", post({
+        let calls = calls.clone();
+        move |Json(request): Json<Value>| {
+            let mut calls = calls.lock().unwrap();
+            calls.push(request);
+            let first = calls.len() == 1;
+            let reply = reply.clone();
+            async move {
+                if first { StatusCode::BAD_GATEWAY.into_response() } else { Json(reply).into_response() }
+            }
+        }
+    }));
+    let listener = TcpListener::bind((LOCAL, 0)).await?;
+    let endpoint = listener.local_addr()?;
+    let client = Client::open(&format!("http://{endpoint}/"), "", false).await?;
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let observation = tokio::sync::Mutex::new(None);
+    let stop = CancellationToken::new();
+    let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
+    let session = Session {
+        trace: Trace::new(round, "first_pair", "host", "tcp"), components: std::path::Path::new("."),
+        client: &client, signal, round, plan_hash: None, stop: &stop,
+        path: ObservedPath { local, mapped: local, observer: SocketAddrV4::new(LOCAL, 3478) },
+        observation: &observation, target,
+    };
+    let result = session.plan(None, signal.native_role_wait()).await;
+    server.abort();
+    assert!(result?.context("未收到同一轮的角色回应")?.senders.is_empty());
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0]["PredictionUpdate"]["Round"], round.to_string());
+    Ok(())
 }
 
 #[tokio::test]

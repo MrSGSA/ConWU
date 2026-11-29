@@ -206,7 +206,7 @@ impl Engine {
 fn role_wait_accepts_late_participants_and_preserves_the_attempt_window() {
     let remaining = crate::assistance::TCP_PREDICTION_TTL - Duration::from_secs(2);
     let late_participant = Duration::from_secs(27);
-    assert!(role_wait(remaining) >= late_participant + RAW_ROOM_ROLE_POLL);
+    assert!(role_wait(remaining) >= late_participant + ROOM_ROLE_POLL);
     assert_eq!(remaining - role_wait(remaining), STANDARD_ATTEMPT_WINDOW);
     assert_eq!(role_wait(Duration::from_secs(6)), Duration::from_secs(3));
     assert_eq!(role_wait(Duration::ZERO), Duration::ZERO);

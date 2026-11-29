@@ -1880,8 +1880,8 @@ fn free_port(reserved: &[u16]) -> Result<u16> {
 #[tokio::test]
 async fn new_listener_avoids_occupied_and_recent_ports() -> Result<()> {
     let app = crate::tests::app().await?;
-    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
-    let preferred = occupied.local_addr()?.port();
+    let preferred = free_port(&[])?;
+    let _occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, preferred))?;
     let db = Database::default();
     let first = app.fresh_listen_port(&db, preferred, 44691)?;
     let second = app.fresh_listen_port(&db, preferred, 44691)?;
