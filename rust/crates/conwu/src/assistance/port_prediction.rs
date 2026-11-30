@@ -7,11 +7,15 @@ use conwu_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::SocketAddr, time::Instant};
+use std::{collections::BTreeMap, net::SocketAddr, time::{Duration, Instant}};
 use uuid::Uuid;
 
 const ROUNDS: usize = 2;
 pub(crate) const MAX_PORTS: usize = 16;
+pub(crate) const FORECAST_CAPABILITY: &str = "TcpForecastBarrier";
+const FORECAST_WINDOW: Duration = Duration::from_secs(7);
+const FORECAST_START_LEAD: Duration = Duration::from_millis(750);
+pub(crate) const ROOM_CANDIDATE_WINDOW: Duration = Duration::from_secs(12);
 
 pub(crate) fn raw_pair_roles(state: &Value) -> bool {
     state["RawPairRoles"].as_u64() == Some(1)
@@ -87,6 +91,88 @@ impl DualForecast {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) enum ForecastDecision {
+    AwaitRoles,
+    Sample,
+    Predict,
+    Ordinary,
+    Drift([i32; 2]),
+    End,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(crate) struct ForecastBarrierReply {
+    pub attempt: u8,
+    pub decision: ForecastDecision,
+    pub remaining_milliseconds: u64,
+    pub start_after_milliseconds: u64,
+}
+
+impl ForecastBarrierReply {
+    pub(crate) fn start_delay(&self, round_trip: Duration) -> Duration {
+        Duration::from_millis(self.start_after_milliseconds).saturating_sub(round_trip / 2)
+    }
+}
+
+pub(super) struct ForecastWindow {
+    pub now: Instant,
+    pub round_end: Instant,
+    pub attempt: Option<u8>,
+}
+
+#[derive(Default)]
+struct ForecastBarrier {
+    confirmed: [bool; 2],
+    deadline: Option<Instant>,
+    decision: Option<ForecastDecision>,
+    start: Option<Instant>,
+}
+
+impl ForecastBarrier {
+    fn advance(&mut self, slot: usize, window: &ForecastWindow, forecast: Option<&DualForecast>) -> ForecastBarrierReply {
+        let attempt = window.attempt.unwrap();
+        let latest = window.round_end - ROOM_CANDIDATE_WINDOW - FORECAST_START_LEAD;
+        self.confirmed[slot] = true;
+        let mut remaining = 0;
+        let decision = if let Some(decision) = self.decision {
+            decision
+        } else if window.now >= latest {
+            ForecastDecision::End
+        } else if self.deadline.is_some_and(|deadline| window.now >= deadline) {
+            ForecastDecision::Ordinary
+        } else if let Some(drift) = forecast.and_then(|forecast| forecast.drift) {
+            ForecastDecision::Drift(drift)
+        } else if forecast.is_some_and(|forecast| forecast.ports.is_empty()) {
+            ForecastDecision::Ordinary
+        } else if !self.confirmed.iter().all(|confirmed| *confirmed) {
+            remaining = latest.duration_since(window.now).as_millis() as u64;
+            ForecastDecision::AwaitRoles
+        } else {
+            let deadline = *self.deadline.get_or_insert_with(|| (window.now + FORECAST_WINDOW).min(latest));
+            if forecast.is_some() {
+                ForecastDecision::Predict
+            } else {
+                remaining = deadline.duration_since(window.now).as_millis() as u64;
+                ForecastDecision::Sample
+            }
+        };
+        if !matches!(decision, ForecastDecision::AwaitRoles | ForecastDecision::Sample) {
+            self.decision = Some(decision);
+        }
+        let start_after_milliseconds = if self.accepts_offer() {
+            self.start.get_or_insert(window.now + FORECAST_START_LEAD)
+                .saturating_duration_since(window.now).as_millis() as u64
+        } else { 0 };
+        ForecastBarrierReply { attempt, decision, remaining_milliseconds: remaining, start_after_milliseconds }
+    }
+
+    fn accepts_offer(&self) -> bool {
+        matches!(self.decision, Some(ForecastDecision::Predict | ForecastDecision::Ordinary))
+    }
+}
+
 impl PredictionUpdate {
     pub(crate) fn room_message(&self, state: &Value) -> Value {
         let key = if raw_pair_roles(state) { "RawPairRoleUpdate" } else { "PredictionUpdate" };
@@ -124,6 +210,7 @@ pub(super) struct RoomPrediction {
     ready: [Option<Declaration>; 2],
     offers: [Option<PredictionOffer>; ROUNDS],
     forecasts: [Option<DualForecast>; ROUNDS],
+    barriers: [ForecastBarrier; ROUNDS],
 }
 
 #[derive(Deserialize, Serialize)]
@@ -134,6 +221,8 @@ pub(crate) struct RoomPredictionReply {
     pub offers: [Option<PredictionOffer>; ROUNDS],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecasts: Option<[Option<DualForecast>; ROUNDS]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_barrier: Option<ForecastBarrierReply>,
 }
 
 impl RoomPredictionReply {
@@ -173,10 +262,12 @@ impl RoomPrediction {
         state: &mut Option<Self>,
         slot: usize,
         update: PredictionUpdate,
+        window: Option<ForecastWindow>,
     ) -> Result<RoomPredictionReply> {
         update.validate()?;
         if state.as_ref().is_none_or(|state| state.round != update.round) {
-            *state = Some(Self { round: update.round, ready: Default::default(), offers: Default::default(), forecasts: Default::default() });
+            *state = Some(Self { round: update.round, ready: Default::default(), offers: Default::default(),
+                forecasts: Default::default(), barriers: Default::default() });
         }
         let state = state.as_mut().unwrap();
         let declaration = update.declaration();
@@ -191,20 +282,46 @@ impl RoomPrediction {
             let legacy = sender_order(0, a, 1, b)?;
             Ok::<_, anyhow::Error>(if dual { vec![0, 1] } else { legacy })
         }).transpose()?;
+        let gated = dual && window.is_some();
+        let forecast = update.dual.and_then(|dual| dual.forecast);
+        let mut forecast_barrier = None;
+        if let Some(window) = window.filter(|window| window.attempt.is_some()) {
+            let attempt = usize::from(window.attempt.unwrap());
+            ensure!(gated && attempt < ROUNDS && update.offer.is_none(),
+                "此轮未确认预报同步或方向无效");
+            ensure!(state.barriers[..attempt].iter().all(|barrier| barrier.decision.is_some()),
+                "上一预报方向尚未结束");
+            if let Some(forecast) = &forecast {
+                ensure!(usize::from(forecast.attempt) == attempt && (forecast.ports.is_empty()
+                    || senders.as_ref().and_then(|plan| plan.get(attempt)) == Some(&(1 - slot as u8))
+                        && state.barriers[attempt].deadline.is_some()),
+                    "双端预测预报与本轮方向或角色不符");
+            }
+            let barrier = &mut state.barriers[attempt];
+            let pending = barrier.decision.is_none();
+            let reply = barrier.advance(slot, &window, forecast.as_ref());
+            if pending && reply.decision == ForecastDecision::Predict {
+                state.forecasts[attempt] = forecast.clone();
+            }
+            forecast_barrier = Some(reply);
+        } else {
+            ensure!(!gated || forecast.is_none(), "本轮预报必须通过同步窗口提交");
+        }
         if let Some(offer) = update.offer {
             let attempt = usize::from(offer.attempt);
             ensure!(
                 senders.as_ref().and_then(|plan| plan.get(attempt)) == Some(&(slot as u8)),
                 "端口预测发送角色无效"
             );
-            ensure!(!dual || state.forecasts[attempt].as_ref().is_some_and(|forecast| forecast.drift.is_none()),
+            ensure!(!dual || if gated { state.barriers[attempt].accepts_offer() }
+                    else { state.forecasts[attempt].as_ref().is_some_and(|forecast| forecast.drift.is_none()) },
                     "双端候选需要本轮可用预报");
             ensure!(
                 *state.offers[attempt].get_or_insert_with(|| offer.clone()) == offer,
                 "端口预测候选已提交"
             );
         }
-        if let Some(forecast) = update.dual.and_then(|dual| dual.forecast) {
+        if !gated && let Some(forecast) = forecast {
             let attempt = usize::from(forecast.attempt);
             ensure!(dual && senders.as_ref().and_then(|plan| plan.get(attempt)) == Some(&(1 - slot as u8)),
                 "双端预测预报发布者与本轮角色不符");
@@ -224,7 +341,7 @@ impl RoomPrediction {
                 .filter(|&&sender| usize::from(sender) == slot)
                 .and(state.forecasts[attempt].as_ref()).cloned()
         }));
-        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts })
+        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts, forecast_barrier })
     }
 }
 
@@ -554,6 +671,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coordinator_deadline_beats_late_forecasts_and_reserves_candidate_time() {
+        let start = Instant::now();
+        let round_end = start + TCP_PREDICTION_TTL;
+        let window = |now| ForecastWindow { now, round_end, attempt: Some(0) };
+        let mut barrier = ForecastBarrier::default();
+        assert_eq!(barrier.advance(0, &window(start), None).decision, ForecastDecision::AwaitRoles);
+        let confirmed = start + Duration::from_millis(1500);
+        assert_eq!(barrier.advance(1, &window(confirmed), None).remaining_milliseconds, 7000);
+        let late = DualForecast { attempt: 0, ports: vec![], drift: Some([1, 342]) };
+        assert_eq!(barrier.advance(1, &window(confirmed + FORECAST_WINDOW), Some(&late)).decision,
+            ForecastDecision::Ordinary);
+        assert_eq!(barrier.advance(0, &window(confirmed + FORECAST_WINDOW), None).decision,
+            ForecastDecision::Ordinary);
+        let mut barrier = ForecastBarrier::default();
+        let latest = round_end - ROOM_CANDIDATE_WINDOW - FORECAST_START_LEAD;
+        assert_eq!(barrier.advance(0, &window(latest), None).decision, ForecastDecision::End);
+        assert_eq!(barrier.advance(1, &window(latest), None).decision, ForecastDecision::End);
+    }
+
+    #[test]
+    fn late_role_confirmation_and_empty_forecast_share_the_ordinary_candidate_stage() -> Result<()> {
+        let start = Instant::now();
+        let round_end = start + TCP_PREDICTION_TTL;
+        let round = Uuid::new_v4();
+        let role = PredictionUpdate {
+            round, can_burst: true, offer: None, role_hint: Some(PredictionRole::Sequential),
+            plan_hash: Some("a".repeat(64)), dual: Some(DualPrediction { forecast: None }),
+        };
+        let mut room = None;
+        let window = |milliseconds, attempt| Some(ForecastWindow {
+            now: start + Duration::from_millis(milliseconds), round_end, attempt,
+        });
+        RoomPrediction::update(&mut room, 0, role.clone(), window(0, None))?;
+        RoomPrediction::update(&mut room, 1, role.clone(), window(0, None))?;
+        let early = RoomPrediction::update(&mut room, 0, role.clone(), window(0, Some(0)))?
+            .forecast_barrier.unwrap();
+        assert_eq!(early.decision, ForecastDecision::AwaitRoles);
+        let late = RoomPrediction::update(&mut room, 1, role.clone(), window(1500, Some(0)))?
+            .forecast_barrier.unwrap();
+        assert_eq!(late.decision, ForecastDecision::Sample);
+        assert_eq!(late.remaining_milliseconds, 7000);
+
+        let decline = PredictionUpdate {
+            dual: Some(DualPrediction { forecast: Some(DualForecast { attempt: 0, ports: vec![], drift: None }) }),
+            ..role.clone()
+        };
+        // The old sender's 3.5-second wait would already have ended.
+        let first = RoomPrediction::update(&mut room, 1, decline, window(3680, Some(0)))?;
+        let second = RoomPrediction::update(&mut room, 0, role.clone(), window(3900, Some(0)))?;
+        let first = first.forecast_barrier.unwrap();
+        let second = second.forecast_barrier.unwrap();
+        assert_eq!(first.decision, ForecastDecision::Ordinary);
+        assert_eq!(second.decision, ForecastDecision::Ordinary);
+        assert_eq!(first.start_after_milliseconds, 750);
+        assert_eq!(second.start_after_milliseconds, 530);
+        assert_eq!(second.start_delay(Duration::from_millis(80)), Duration::from_millis(490));
+        let candidate = PredictionOffer { attempt: 0, ports: vec![42000] };
+        RoomPrediction::update(&mut room, 0, PredictionUpdate { offer: Some(candidate.clone()), ..role.clone() },
+            window(4500, None))?;
+        let received = RoomPrediction::update(&mut room, 1, role.clone(), window(4650, None))?;
+        assert_eq!(received.offers[0], Some(candidate));
+
+        let drift = PredictionUpdate {
+            dual: Some(DualPrediction { forecast: Some(DualForecast {
+                attempt: 1, ports: vec![], drift: Some([1, 342]),
+            }) }),
+            ..role.clone()
+        };
+        for (slot, update) in [(1, drift), (0, role)] {
+            let result = RoomPrediction::update(&mut room, slot, update, window(16000, Some(1)))?;
+            assert_eq!(result.forecast_barrier.unwrap().decision, ForecastDecision::Drift([1, 342]));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dual_forecast_requires_both_capabilities_and_is_bound_to_the_dialer() -> Result<()> {
         let round = Uuid::new_v4();
         let declaration = PredictionUpdate {
@@ -565,15 +758,15 @@ mod tests {
             ..declaration.clone()
         };
         let mut room = None;
-        assert!(RoomPrediction::update(&mut room, 0, declaration.clone())?.forecasts.is_none());
-        assert!(RoomPrediction::update(&mut room, 1, PredictionUpdate { dual: None, ..declaration.clone() })?.forecasts.is_none());
-        assert!(RoomPrediction::update(&mut room, 1, update.clone()).is_err());
+        assert!(RoomPrediction::update(&mut room, 0, declaration.clone(), None)?.forecasts.is_none());
+        assert!(RoomPrediction::update(&mut room, 1, PredictionUpdate { dual: None, ..declaration.clone() }, None)?.forecasts.is_none());
+        assert!(RoomPrediction::update(&mut room, 1, update.clone(), None).is_err());
         let mut room = None;
-        RoomPrediction::update(&mut room, 0, declaration.clone())?;
-        assert!(RoomPrediction::update(&mut room, 1, declaration.clone())?.forecasts.is_some());
-        assert!(RoomPrediction::update(&mut room, 0, update.clone()).is_err());
-        assert!(RoomPrediction::update(&mut room, 1, update)?.forecasts.unwrap()[0].is_none());
-        let reply = RoomPrediction::update(&mut room, 0, declaration)?;
+        RoomPrediction::update(&mut room, 0, declaration.clone(), None)?;
+        assert!(RoomPrediction::update(&mut room, 1, declaration.clone(), None)?.forecasts.is_some());
+        assert!(RoomPrediction::update(&mut room, 0, update.clone(), None).is_err());
+        assert!(RoomPrediction::update(&mut room, 1, update, None)?.forecasts.unwrap()[0].is_none());
+        let reply = RoomPrediction::update(&mut room, 0, declaration, None)?;
         assert_eq!(reply.forecasts.unwrap()[0].as_ref().unwrap().ports, [42000, 42003, 42006]);
         Ok(())
     }
@@ -588,12 +781,12 @@ mod tests {
         let strided = make(PredictionRole::Strided, "a");
         for slot in [0, 1] {
             let mut room = None;
-            assert!(RoomPrediction::update(&mut room, slot, sequential.clone())?.senders.is_none());
-            assert_eq!(RoomPrediction::update(&mut room, 1 - slot, strided.clone())?.senders, Some(vec![(1 - slot) as u8]));
+            assert!(RoomPrediction::update(&mut room, slot, sequential.clone(), None)?.senders.is_none());
+            assert_eq!(RoomPrediction::update(&mut room, 1 - slot, strided.clone(), None)?.senders, Some(vec![(1 - slot) as u8]));
         }
         let mut room = None;
-        RoomPrediction::update(&mut room, 0, sequential)?;
-        assert!(RoomPrediction::update(&mut room, 1, make(PredictionRole::Strided, "b")).is_err());
+        RoomPrediction::update(&mut room, 0, sequential, None)?;
+        assert!(RoomPrediction::update(&mut room, 1, make(PredictionRole::Strided, "b"), None).is_err());
         Ok(())
     }
 
@@ -601,9 +794,9 @@ mod tests {
     fn dial_only_peers_wait_for_both_declarations_before_stopping() -> Result<()> {
         let update = PredictionUpdate { round: Uuid::new_v4(), ..Default::default() };
         let mut room = None;
-        assert!(RoomPrediction::update(&mut room, 0, update.clone())?.senders.is_none());
-        assert_eq!(RoomPrediction::update(&mut room, 1, update.clone())?.senders, Some(vec![]));
-        assert_eq!(RoomPrediction::update(&mut room, 0, update)?.senders, Some(vec![]));
+        assert!(RoomPrediction::update(&mut room, 0, update.clone(), None)?.senders.is_none());
+        assert_eq!(RoomPrediction::update(&mut room, 1, update.clone(), None)?.senders, Some(vec![]));
+        assert_eq!(RoomPrediction::update(&mut room, 0, update, None)?.senders, Some(vec![]));
         Ok(())
     }
 

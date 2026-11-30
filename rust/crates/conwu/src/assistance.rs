@@ -19,7 +19,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod port_prediction;
-pub(crate) use port_prediction::{DualForecast, DualPrediction, MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, RoomPredictionReply, raw_pair_roles};
+pub(crate) use port_prediction::{DualForecast, DualPrediction, FORECAST_CAPABILITY, ForecastBarrierReply,
+    ForecastDecision, MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, ROOM_CANDIDATE_WINDOW,
+    RoomPredictionReply, raw_pair_roles};
 pub(crate) const NATIVE_OFFER_WAIT: Duration = Duration::from_secs(4);
 pub(crate) const NATIVE_OPEN_WAIT: Duration = Duration::from_millis(6500);
 pub(crate) const NATIVE_ATTEMPT_WINDOW: Duration = Duration::from_secs(7);
@@ -275,6 +277,7 @@ struct Participant {
     prediction: bool,
     raw_round_sync: bool,
     raw_pair_roles_v1: bool,
+    forecast_barrier_v1: bool,
     direct_paths: Option<DirectPaths>,
 }
 struct Room {
@@ -330,6 +333,12 @@ impl Room {
     fn raw_pair_roles_v1(&self) -> bool {
         self.probe_hash.is_some() && self.stable_raw_round() && self.owner.raw_pair_roles_v1
             && self.guest.as_ref().is_some_and(|guest| guest.raw_pair_roles_v1)
+    }
+
+    fn forecast_barrier_v1(&self) -> bool {
+        self.owner.forecast_barrier_v1
+            && self.guest.as_ref().is_some_and(|guest| guest.forecast_barrier_v1)
+            && (self.raw_pair_roles_v1() || self.predicts())
     }
 
     fn prediction_window(&self) -> Option<Duration> {
@@ -534,6 +543,7 @@ impl Assist {
                     prediction,
                     raw_round_sync: input["RawRoundSync"] == true,
                     raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
+                    forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
                     direct_paths: paths,
                 },
                 guest: None,
@@ -608,6 +618,7 @@ impl Assist {
                     prediction,
                     raw_round_sync: input["RawRoundSync"] == true,
                     raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
+                    forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
                     direct_paths: paths,
                 });
             }
@@ -703,8 +714,15 @@ impl Assist {
             } else {
                 ensure!(r.predicts() && active, "首次配对的端口预测轮次无效或过期");
             }
+            let attempt = input.get("ForecastAttempt").map(|value|
+                serde_json::from_value(value.clone())).transpose()?;
+            let supports_barrier = r.forecast_barrier_v1();
+            ensure!(attempt.is_none() || supports_barrier, "当前房间未协商预报同步");
+            let window = supports_barrier.then(|| port_prediction::ForecastWindow {
+                now: Instant::now(), round_end: r.start.unwrap() + TCP_PREDICTION_TTL, attempt,
+            });
             let result = port_prediction::RoomPrediction::update(
-                &mut r.prediction, if owner { 0 } else { 1 }, update,
+                &mut r.prediction, if owner { 0 } else { 1 }, update, window,
             )?;
             let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
             let mut response = room_state(&key, r, participant);
@@ -1018,6 +1036,9 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
         "RawHostPort":r.raw_host_port,"RawGuestReady":r.raw_guest_ready,"ProbePlan":r.probe,"ProbeHash":r.probe_hash,"ShortCode":r.probe.is_some()});
     if dynamic {
         state["RawPairRoles"] = json!(1);
+    }
+    if r.forecast_barrier_v1() {
+        state[FORECAST_CAPABILITY] = json!(1);
     }
     if p.direct_paths.is_some() && let Some(host_paths) = &r.owner.direct_paths
         && r.guest.as_ref().is_none_or(|guest| guest.direct_paths.is_some())

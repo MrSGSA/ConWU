@@ -19,6 +19,20 @@ fn lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn normalize_endpoint(endpoint: SocketAddr) -> SocketAddr {
+    match endpoint {
+        SocketAddr::V6(address) => address.ip().to_ipv4_mapped().map_or(endpoint,
+            |ip| SocketAddr::new(ip.into(), address.port())),
+        SocketAddr::V4(_) => endpoint,
+    }
+}
+
+pub(crate) fn on_link_lan(peer: SocketAddr) -> bool {
+    lan_ip(peer.ip()) && local_route(peer).ok().is_some_and(|source| {
+        local_subnets().iter().any(|subnet| subnet.ip == source && subnet.contains_peer(peer.ip()))
+    })
+}
+
 pub(crate) fn ipv4_available(observers: &[String]) -> bool {
     local_route(SocketAddr::from(([192, 0, 2, 1], 3478))).is_ok()
         || observers

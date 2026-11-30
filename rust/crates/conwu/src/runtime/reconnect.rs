@@ -1,11 +1,11 @@
-use crate::{discovery::direct_paths::DirectPaths, model::Settings, runtime::remote_member};
+use crate::{discovery::direct_paths::{DirectPaths, normalize_endpoint}, model::Settings, runtime::remote_member};
 use conwu_core::{identity::Profile, metadata::Snapshot};
 use std::{net::SocketAddr, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const RETRY_DELAYS: [u64; 5] = [2, 4, 8, 15, 15];
+const RETRY_DELAYS: [u64; 5] = [2, 4, 8, 16, 32];
 const RESAMPLE_DELAY: u64 = 2;
 const BACKGROUND_RETRY_DELAY: u64 = 15;
 const NATIVE_RESAMPLE_DELAYS: [u64; 5] = [2, 4, 4, 8, 15];
@@ -13,6 +13,38 @@ const ABSENT_PEER_SLOWDOWN: Duration = Duration::from_secs(60);
 const LONG_OUTAGE: Duration = Duration::from_secs(300);
 const LONG_RETRY_DELAY: Duration = Duration::from_secs(60);
 const PRESENCE_POLL: Duration = Duration::from_secs(5);
+
+pub(super) fn worker_retry_delay(failures: &mut usize) -> Duration {
+    let delay = RETRY_DELAYS.get(*failures).map_or(LONG_RETRY_DELAY, |&seconds| Duration::from_secs(seconds));
+    *failures = (*failures + 1).min(RETRY_DELAYS.len());
+    delay
+}
+
+pub(super) struct ListenerRetry {
+    failures: usize,
+    due: Instant,
+    starting: bool,
+}
+
+impl Default for ListenerRetry {
+    fn default() -> Self { Self { failures: 0, due: Instant::now(), starting: false } }
+}
+
+impl ListenerRetry {
+    pub(super) fn begin(&mut self, now: Instant) -> bool {
+        if self.starting || now < self.due { return false; }
+        self.due = now + worker_retry_delay(&mut self.failures);
+        self.starting = true;
+        true
+    }
+
+    pub(super) fn finished(&mut self) { self.starting = false; }
+    pub(super) fn wake(&mut self) { self.due = Instant::now(); }
+    pub(super) fn authenticated(&mut self) {
+        self.failures = 0;
+        self.wake();
+    }
+}
 
 pub(super) fn same_local_settings(previous: &Settings, next: &Settings) -> bool {
     let mut previous = previous.clone();
@@ -58,19 +90,31 @@ impl PeerPresence {
         }
         let envelope = snapshot.nodes.iter().find(|node| node.slot == peer.slot && node.device == peer.device)?;
         let announcement = envelope.open(profile, &peer).ok()?;
-        let mut endpoints: Vec<_> = announcement.existing_endpoints.into_iter().flatten()
-            .chain([announcement.endpoint]).filter_map(|endpoint| endpoint.parse().ok()).collect();
-        endpoints.sort_unstable();
-        endpoints.dedup();
+        let endpoints = effective_endpoints(announcement.existing_endpoints.into_iter().flatten()
+            .chain([announcement.endpoint]).filter_map(|endpoint| endpoint.parse().ok()));
         let direct_paths = announcement.direct_paths.and_then(|value| serde_json::from_value::<DirectPaths>(value).ok())
-            .filter(DirectPaths::valid);
+            .filter(DirectPaths::valid).map(|mut paths| {
+                paths.lan.sort_unstable();
+                paths.lan.dedup();
+                paths
+            });
         Some(Self { revision: envelope.revision, device: peer.device, boot: announcement.boot_id,
             endpoints, paused: announcement.connection_paused, direct_paths, expires: announcement.expires })
     }
 }
 
+fn effective_endpoints(endpoints: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut endpoints: Vec<_> = endpoints.into_iter().map(normalize_endpoint)
+        .filter(|endpoint| !endpoint.ip().is_unspecified() && endpoint.port() != 0).collect();
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    endpoints
+}
+
 pub(super) struct Reconnect {
     peer: Option<PeerPresence>,
+    fallback_endpoints: Vec<SocketAddr>,
+    fallback_boot: Option<Uuid>,
     epoch: CancellationToken,
     failures: usize,
     due: Instant,
@@ -89,7 +133,8 @@ pub(super) struct Reconnect {
 impl Default for Reconnect {
     fn default() -> Self {
         let now = Instant::now();
-        Self { peer: None, epoch: CancellationToken::new(), failures: 0,
+        Self { peer: None, fallback_endpoints: Vec::new(), fallback_boot: None,
+            epoch: CancellationToken::new(), failures: 0,
             due: now, peer_ready: now, failure_started: None, presence_only: false,
             round: None, finished: None, native_resamples: 0,
             fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false }
@@ -100,11 +145,9 @@ impl Reconnect {
     pub(super) fn reset(&mut self) {
         self.epoch.cancel();
         self.epoch = CancellationToken::new();
-        self.failures = 0;
         let now = Instant::now();
         self.due = now;
         self.peer_ready = now;
-        self.failure_started = None;
         self.presence_only = false;
         self.round = None;
         self.finished = None;
@@ -129,8 +172,24 @@ impl Reconnect {
         (changed, restarted)
     }
 
+    pub(super) fn update_fallback(&mut self, endpoints: &[SocketAddr], boot: Option<Uuid>) -> bool {
+        let endpoints = effective_endpoints(endpoints.iter().copied());
+        let endpoint_changed = !endpoints.is_empty() && endpoints != self.fallback_endpoints;
+        let boot_changed = boot.is_some() && boot != self.fallback_boot;
+        if endpoint_changed { self.fallback_endpoints = endpoints; }
+        if boot_changed { self.fallback_boot = boot; }
+        if endpoint_changed || boot_changed { self.reset(); }
+        endpoint_changed || boot_changed
+    }
+
     pub(super) fn delay(&self) -> Duration {
         self.due.saturating_duration_since(Instant::now())
+    }
+
+    pub(super) fn worker_failed(&mut self, request: &CancellationToken) {
+        if request.is_cancelled() { return; }
+        let delay = worker_retry_delay(&mut self.failures);
+        self.schedule(delay, false);
     }
 
     pub(super) fn direct_paths(&self) -> Option<DirectPaths> {
@@ -213,28 +272,28 @@ impl Reconnect {
                 let delay = NATIVE_RESAMPLE_DELAYS.get(self.native_resamples).copied().unwrap_or(BACKGROUND_RETRY_DELAY);
                 self.native_resamples = (self.native_resamples + 1).min(NATIVE_RESAMPLE_DELAYS.len());
                 self.fast_native_poll = delay <= 4;
-                delay
+                Duration::from_secs(delay)
             }
             RoundOutcome::Cooldown => {
                 self.failures = RETRY_DELAYS.len();
-                BACKGROUND_RETRY_DELAY
+                Duration::from_secs(BACKGROUND_RETRY_DELAY)
             }
-            RoundOutcome::CandidatesTried | RoundOutcome::RawTimedOut if self.failures < RETRY_DELAYS.len() => {
-                let delay = RETRY_DELAYS[self.failures];
-                self.failures += 1;
-                delay
-            }
-            _ if self.failures >= RETRY_DELAYS.len() => BACKGROUND_RETRY_DELAY,
-            RoundOutcome::Resample => RESAMPLE_DELAY,
-            RoundOutcome::CandidatesTried | RoundOutcome::RawTimedOut => BACKGROUND_RETRY_DELAY,
+            RoundOutcome::CandidatesTried | RoundOutcome::RawTimedOut => worker_retry_delay(&mut self.failures),
+            RoundOutcome::Resample if self.failures >= RETRY_DELAYS.len() => LONG_RETRY_DELAY,
+            RoundOutcome::Resample => Duration::from_secs(RESAMPLE_DELAY),
         };
+        self.schedule(delay, matches!(outcome, RoundOutcome::Cooldown));
+        tracing::debug!(%round, ?outcome, effective_rounds = self.failures,
+            delay = self.delay().as_secs_f64(), "成员重连轮次结束");
+    }
+
+    fn schedule(&mut self, delay: Duration, presence_only: bool) {
         let now = Instant::now();
         let long_failure = now.duration_since(*self.failure_started.get_or_insert(now)) >= LONG_OUTAGE;
-        let delay = if long_failure { LONG_RETRY_DELAY } else { Duration::from_secs(delay) };
+        let delay = if long_failure { LONG_RETRY_DELAY } else { delay };
         self.due = now + delay;
-        self.presence_only = long_failure || matches!(outcome, RoundOutcome::Cooldown);
+        self.presence_only = delay == LONG_RETRY_DELAY || presence_only;
         self.fast_native_poll &= !long_failure;
-        tracing::debug!(%round, ?outcome, effective_rounds = self.failures, delay = delay.as_secs(), "成员重连轮次结束");
     }
 
     pub(super) fn connected(&mut self) {
@@ -338,7 +397,7 @@ mod tests {
         assert!(reconnect.fast_native_poll().is_none());
         assert_eq!(reconnect.update_peer(presence(2, Uuid::new_v4(), 41000)), (true, true));
         assert_eq!(reconnect.delay(), Duration::ZERO);
-        assert!(reconnect.failure_started.is_none());
+        assert!(reconnect.failure_started.is_some());
     }
 
     #[test]
@@ -358,11 +417,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resumes_with_backoff_and_resets_on_endpoint_or_boot_change() {
+    async fn resumes_immediately_on_endpoint_or_boot_change() {
         let mut reconnect = Reconnect::default();
         let boot = Uuid::new_v4();
         assert_eq!(reconnect.update_peer(presence(1, boot, 41000)), (true, false));
-        for (index, delay) in [2, 4, 8, 15, 15, 15].into_iter().enumerate() {
+        for (index, delay) in [2, 4, 8, 16, 32, 60].into_iter().enumerate() {
             let round = Uuid::new_v4();
             let (request, _) = reconnect.report();
             assert!(reconnect.begin(round, Some(boot), &request));
@@ -376,7 +435,7 @@ mod tests {
         let (prior, _) = reconnect.report();
         assert_eq!(reconnect.update_peer(presence(2, boot, 41001)), (true, false));
         assert!(prior.is_cancelled());
-        assert_eq!(reconnect.failures, 0);
+        assert_eq!(reconnect.failures, 5);
         assert!(reconnect.report().1.is_none());
         assert_eq!(reconnect.update_peer(presence(1, boot, 41000)), (false, false));
         let next = Uuid::new_v4();
@@ -384,6 +443,68 @@ mod tests {
         let (request, _) = reconnect.report();
         assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
         assert!(reconnect.begin(Uuid::new_v4(), Some(next), &request));
+        reconnect.connected();
+        assert_eq!(reconnect.failures, 0);
+        assert!(reconnect.failure_started.is_none());
+    }
+
+    #[test]
+    fn discovery_notifications_wake_backoff_only_for_changed_effective_values() {
+        let mut reconnect = Reconnect::default();
+        let boot = Uuid::new_v4();
+        let a: SocketAddr = "192.0.2.3:41000".parse().unwrap();
+        let b: SocketAddr = "192.0.2.4:41000".parse().unwrap();
+        assert!(reconnect.update_fallback(&[a, b], Some(boot)));
+        let (request, _) = reconnect.report();
+        reconnect.worker_failed(&request);
+        let mapped = "[::ffff:192.0.2.3]:41000".parse().unwrap();
+        assert!(!reconnect.update_fallback(&[b, a, mapped, "0.0.0.0:0".parse().unwrap()], Some(boot)));
+        assert!(!reconnect.update_fallback(&[], None));
+        assert!(!request.is_cancelled());
+        assert!(!reconnect.delay().is_zero());
+        assert!(reconnect.update_fallback(&[a], Some(boot)));
+        assert!(request.is_cancelled());
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+        assert_eq!(reconnect.failures, 1);
+        let (request, _) = reconnect.report();
+        reconnect.worker_failed(&request);
+        assert!(reconnect.update_fallback(&[a], Some(Uuid::new_v4())));
+        assert!(request.is_cancelled());
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+        assert_eq!(reconnect.failures, 2);
+    }
+
+    #[test]
+    fn raw_worker_failures_and_listener_rebuilds_share_the_capped_schedule() {
+        let mut reconnect = Reconnect::default();
+        let mut listener = ListenerRetry::default();
+        let boot = Uuid::new_v4();
+        let mut now = Instant::now();
+        reconnect.update_peer(presence(1, boot, 41000));
+        let (request, _) = reconnect.report();
+        for seconds in [2, 4, 8, 16, 32, 60, 60] {
+            assert!(listener.begin(now));
+            assert!(!listener.begin(now + Duration::from_secs(seconds)));
+            listener.finished();
+            assert!(!listener.begin(now + Duration::from_secs(seconds) - Duration::from_millis(1)));
+            reconnect.worker_failed(&request);
+            assert!(reconnect.delay() <= Duration::from_secs(seconds));
+            assert!(reconnect.delay() > Duration::from_millis(seconds * 1000 - 200));
+            assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
+            now += Duration::from_secs(seconds);
+            reconnect.due = Instant::now();
+        }
+        reconnect.worker_failed(&request);
+        assert!(reconnect.delay() >= Duration::from_secs(59));
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41000)), (false, false));
+        assert!(!request.is_cancelled());
+        assert!(reconnect.delay() >= Duration::from_secs(59));
+        assert_eq!(reconnect.update_peer(presence(3, boot, 41001)), (true, false));
+        assert!(request.is_cancelled());
+        assert_eq!(reconnect.delay(), Duration::ZERO);
+        assert_eq!(reconnect.failures, 5);
+        reconnect.worker_failed(&request);
+        assert_eq!(reconnect.delay(), Duration::ZERO);
     }
 
     #[tokio::test]

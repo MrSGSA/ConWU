@@ -23,6 +23,7 @@ use tokio_util::task::TaskTracker;
 const BRIDGE_QUEUE: usize = 128;
 const MAX_DATAGRAM: usize = 2048;
 const BRIDGE_RECEIVE_BUFFER: usize = 256 * 1024;
+pub(crate) const HELPER_EXIT_BUDGET: Duration = Duration::from_secs(6);
 // The padding must leave room in a 1280-byte packet for IP, TCP, and worker framing.
 pub(crate) const FAKETCP_HEARTBEAT_LEN: &str = "1144";
 
@@ -60,8 +61,14 @@ impl Helper {
                 return;
             }
         }
-        let _ = self.process.kill().await;
+        terminate_helper(&mut self.process).await;
     }
+}
+
+async fn terminate_helper(process: &mut Child) {
+    // kill_on_drop remains the last resort if the OS has not reaped it.
+    let _ = process.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), process.wait()).await;
 }
 
 async fn wait_for_helper(child: &mut Option<Helper>) {
@@ -258,6 +265,7 @@ async fn spawn(
     stun: &[String],
     capture: Capture,
     purpose: &'static str,
+    stop: &CancellationToken,
 ) -> Result<(Helper, SocketAddr, Option<Control>)> {
     let executable = engine.components.join(format!(
         "{}{}",
@@ -438,13 +446,13 @@ async fn spawn(
     });
     let ready = tokio::select! {
         _ = engine.cancel.cancelled() => Err(anyhow::anyhow!("承载组件启动已取消")),
+        _ = stop.cancelled() => Err(anyhow::anyhow!("承载组件启动已取消")),
         result = ready => result.unwrap_or_else(|_| Err(anyhow::anyhow!("等待承载组件报告就绪超时"))),
     };
     let ready = match ready {
         Ok(ready) => ready,
         Err(error) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_helper(&mut child).await;
             return Err(error);
         }
     };
@@ -597,8 +605,11 @@ pub async fn connect(
     remote: SocketAddr,
     port: u16,
     parent: &CancellationToken,
-) -> Result<Pipe> {
-    connect_ref(engine, mode, remote, port, parent, "已配对网络重连").await
+) -> Result<(Pipe, CancellationToken)> {
+    let released = CancellationToken::new();
+    let pipe = connect_local(engine, mode, remote, port, parent,
+        "已配对网络重连", Some(released.clone())).await?;
+    Ok((pipe, released))
 }
 pub async fn connect_ref(
     engine: &Engine,
@@ -608,15 +619,7 @@ pub async fn connect_ref(
     parent: &CancellationToken,
     purpose: &'static str,
 ) -> Result<Pipe> {
-    connect_local(engine, mode, remote, port, parent, purpose)
-        .await
-        .map_err(|source| {
-            LocalCarrierError {
-                mode: mode.into(),
-                source: Arc::new(source),
-            }
-            .into()
-        })
+    connect_local(engine, mode, remote, port, parent, purpose, None).await
 }
 async fn connect_local(
     engine: &Engine,
@@ -625,9 +628,18 @@ async fn connect_local(
     port: u16,
     parent: &CancellationToken,
     purpose: &'static str,
+    released: Option<CancellationToken>,
 ) -> Result<Pipe> {
-    let ip = crate::discovery::local_route(remote)?;
-    connect_from(engine, mode, remote, SocketAddr::new(ip, port), parent, purpose).await
+    async {
+        let ip = crate::discovery::local_route(remote)?;
+        connect_from(engine, mode, remote, SocketAddr::new(ip, port), parent, purpose, released).await
+    }.await.map_err(|source| {
+            LocalCarrierError {
+                mode: mode.into(),
+                source: Arc::new(source),
+            }
+            .into()
+        })
 }
 
 pub(crate) async fn connect_direct_from(
@@ -639,7 +651,7 @@ pub(crate) async fn connect_direct_from(
     purpose: &'static str,
 ) -> Result<Pipe> {
     if mode != "faketcp" {
-        return connect_from(engine, mode, remote, source, parent, purpose).await;
+        return connect_from(engine, mode, remote, source, parent, purpose, None).await;
     }
     let stop = parent.child_token();
     let cleanup = stop.clone().drop_guard();
@@ -665,6 +677,7 @@ async fn connect_from(
     mut source: SocketAddr,
     parent: &CancellationToken,
     purpose: &'static str,
+    released: Option<CancellationToken>,
 ) -> Result<Pipe> {
     ensure!(remote.is_ipv4() || matches!(mode, "phantun" | "mimic" | "tcpraw"), "此原始承载当前只支持 IPv4");
     ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
@@ -677,15 +690,25 @@ async fn connect_from(
         source.set_port(port);
     }
     let guard = Firewall::open(mode, false, source, remote)?;
-    let (child, bridge, _) = spawn(engine, mode, false, source, remote, &[], Capture::Exact, purpose).await?;
-    let socket = bind_bridge().await?;
-    socket.connect(bridge).await?;
+    let (child, bridge, _) = spawn(engine, mode, false, source, remote, &[], Capture::Exact, purpose, parent).await?;
+    let socket = match async {
+        let socket = bind_bridge().await?;
+        socket.connect(bridge).await?;
+        Ok::<_, anyhow::Error>(socket)
+    }.await {
+        Ok(socket) => socket,
+        Err(error) => {
+            child.finish().await;
+            return Err(error);
+        }
+    };
     Ok(udp_pipe_with_helper(
         socket,
         parent,
         Some(child),
         Some(guard),
         &engine.tracker,
+        released,
     ))
 }
 
@@ -727,7 +750,7 @@ impl Ipv6Listener {
         };
         let firewall = Firewall::open(mode, true, source, target)?;
         let (child, _, control) = spawn(
-            engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收",
+            engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收", stop,
         ).await?;
         let control = control.context("IPv6 承载组件未提供会话状态")?;
         Ok(Self { socket, backend: Ipv6Backend::Worker { child, control, firewall, reservation } })
@@ -853,7 +876,7 @@ impl CandidateReceiver {
         stop: &CancellationToken,
     ) -> Result<Pipe> {
         self.socket.connect(bridge).await?;
-        Ok(udp_pipe_with_helper(self.socket.clone(), stop, self.child.take(), self.guard.take(), &engine.tracker))
+        Ok(udp_pipe_with_helper(self.socket.clone(), stop, self.child.take(), self.guard.take(), &engine.tracker, None))
     }
 
     pub(crate) fn serve_member(
@@ -920,7 +943,7 @@ impl ClientObservation {
         let socket = bind_bridge().await?;
         let (child, _, control) = spawn(
             engine, "mimic", true, self.local, socket.local_addr()?, &[self.observer.to_string()],
-            Capture::Peer(ip), "首次配对多候选",
+            Capture::Peer(ip), "首次配对多候选", &engine.cancel,
         ).await?;
         let control = control.context("Mimic 多候选控制不可用")?;
         Ok(CandidateReceiver { socket, control, peer_scope: Some(ip), child: Some(child), guard: None })
@@ -976,7 +999,7 @@ impl ClientObservation {
         let guard = Firewall::open_for_peer(mode, true, self.local, peer, peer_scope)?;
         if mode != "tcpraw" { guard.protect(self.local, self.observer)?; }
         let (child, _, control) = spawn(engine, mode, true, self.local, socket.local_addr()?,
-            &[self.observer.to_string()], capture, "同源配对接收器").await?;
+            &[self.observer.to_string()], capture, "同源配对接收器", &engine.cancel).await?;
         Ok(CandidateReceiver { socket, control: control.context("同源接收器缺少控制句柄")?,
             peer_scope, child: Some(child), guard: Some(guard) })
     }
@@ -1098,11 +1121,11 @@ impl ClientObservation {
     ) -> Result<Pipe> {
         let (child, bridge, _) = spawn(
             engine, mode, false, self.local, remote, &[self.observer.to_string()],
-            capture, "首次配对",
+            capture, "首次配对", parent,
         ).await?;
         let socket = bind_bridge().await?;
         socket.connect(bridge).await?;
-        Ok(udp_pipe_with_helper(socket, parent, Some(child), Some(guard), &engine.tracker))
+        Ok(udp_pipe_with_helper(socket, parent, Some(child), Some(guard), &engine.tracker, None))
     }
 }
 pub(crate) async fn bind_bridge() -> Result<Arc<UdpSocket>> {
@@ -1120,7 +1143,7 @@ pub(crate) fn udp_pipe(
     parent: &CancellationToken,
     tracker: &TaskTracker,
 ) -> Pipe {
-    udp_pipe_with_helper(socket, parent, None, None, tracker)
+    udp_pipe_with_helper(socket, parent, None, None, tracker, None)
 }
 
 fn forward_datagram(queue: &mpsc::Sender<Vec<u8>>, bytes: &[u8]) -> bool {
@@ -1142,18 +1165,41 @@ fn oversized_datagram(_error: &io::Error) -> bool {
     false
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn carrier_release_waits_for_a_worker_ignoring_graceful_stop() -> Result<()> {
+    let mut command = Command::new("sleep");
+    let child = command.arg("60").kill_on_drop(true).spawn()?;
+    let pid = child.id().unwrap();
+    let (commands, _ignored) = mpsc::channel(1);
+    let helper = Helper { process: child, commands: Some(commands) };
+    let released = CancellationToken::new();
+    let tracker = TaskTracker::new();
+    let pipe = udp_pipe_with_helper(bind_bridge().await?, &CancellationToken::new(),
+        Some(helper), None, &tracker, Some(released.clone()));
+    assert!(!released.is_cancelled());
+    pipe.cancel.cancel();
+    tokio::time::timeout(HELPER_EXIT_BUDGET, released.cancelled()).await?;
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    tracker.close();
+    tracker.wait().await;
+    Ok(())
+}
+
 fn udp_pipe_with_helper(
     socket: Arc<UdpSocket>,
     parent: &CancellationToken,
     mut child: Option<Helper>,
     guard: Option<Firewall>,
     tracker: &TaskTracker,
+    released: Option<CancellationToken>,
 ) -> Pipe {
     let (tx, mut outgoing) = mpsc::channel::<Vec<u8>>(BRIDGE_QUEUE);
     let (incoming, rx) = mpsc::channel(BRIDGE_QUEUE);
     let cancel = parent.child_token();
     let stop = cancel.clone();
     tracker.spawn(async move {
+        let _released = released.map(CancellationToken::drop_guard);
         let _guard = guard;
         let mut buffer = [0u8; MAX_DATAGRAM + 1];
         loop {
@@ -1258,6 +1304,7 @@ pub async fn listen(
             if autonomous { stun } else { &[] },
             Capture::Exact,
             "网络接收",
+            &stop,
         )
         .await?;
         (Some(child), control)

@@ -20,7 +20,7 @@ type Joined = (Pipe, Ticket, SocketAddr);
 
 const FINAL_OFFER_WAIT: Duration = PINNED_HTTP_TIMEOUT.saturating_add(Duration::from_secs(4));
 const FINAL_ATTEMPT_WINDOW: Duration = FINAL_OFFER_WAIT.saturating_add(Duration::from_secs(6));
-const STANDARD_ATTEMPT_WINDOW: Duration = Duration::from_secs(12);
+const STANDARD_ATTEMPT_WINDOW: Duration = crate::assistance::ROOM_CANDIDATE_WINDOW;
 
 fn first_pair_waits(plan: &SenderPlan, attempt: usize) -> (Duration, Duration) {
     if !plan.dual && attempt + 1 == plan.senders.len() {
@@ -153,10 +153,16 @@ impl Engine {
                 for (attempt, &sender) in plan.senders.iter().enumerate() {
                     let burst = sender == plan.local_slot;
                     trace.attempt(attempt, if burst { "burst" } else { "dial" });
+                    let synchronized = if session.synchronized_forecast(&plan) {
+                        Some(session.prepare_dual(&plan, burst, attempt).await?)
+                    } else { None };
                     let (_, attempt_window) = first_pair_waits(&plan, attempt);
                     let deadline = time::Instant::now() + attempt_window;
                     let step = async {
-                        let dual = session.prepare_dual(&plan, burst, attempt).await?;
+                        let dual = match synchronized {
+                            Some(result) => result,
+                            None => session.prepare_dual(&plan, burst, attempt).await?,
+                        };
                         if matches!(&dual, DualAttempt::Deferred) {
                             deferred += 1;
                             return Ok(None);
@@ -314,6 +320,7 @@ impl Session<'_> {
                     engine.join_raw_candidates(observed, mode, state, peer, targets, request, self.stop,
                         trace, attempt, reflexive).await?
                 };
+                trace.outer_path(OuterPath::read(selected.2));
                 trace.close("ticket_handoff");
                 Ok(Some(selected))
             }
@@ -381,6 +388,107 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         axum::serve(listener, router).with_graceful_shutdown(stop.clone().cancelled_owned()).await
     };
     let (result, server) = tokio::join!(check, serve);
+    server?;
+    result
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_forecast_decline_releases_both_clients_into_ordinary_candidates() -> Result<()> {
+    use axum::{Json, Router, extract::Path, response::IntoResponse, routing::post};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let service = listener.local_addr()?;
+    // Keep the STUN listener open without responding. This exhausts only the
+    // local sampling budget and gives the dialer an empty report to publish.
+    let observer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let observation_endpoint = observer.local_addr()?;
+    let coordinator = Arc::new(crate::assistance::Assist::default());
+    let host: SocketAddr = "127.0.0.1:43010".parse()?;
+    let guest: SocketAddr = "127.0.0.1:43011".parse()?;
+    let plan = ProbePlan::new("phantun", observation_endpoint);
+    let hash = plan.hash()?;
+    let host_state = coordinator.request("create", &serde_json::json!({
+        "Endpoint":host, "HostRoom":"123456", "Mode":"phantun", "Commitment":"A".repeat(64),
+        "ProbePlan":plan, "ProbeHash":hash, "RawHostPrediction":true, "RawMultiCandidate":true,
+        "RawRoundSync":true, "RawPairRoles":1, "TcpForecastBarrier":1,
+    }), host.ip())?;
+    let room = host_state["Room"].as_str().unwrap();
+    let guest_state = coordinator.request("join", &serde_json::json!({
+        "Code":room, "Mode":"phantun", "RequestId":conwu_core::id(), "Commitment":"B".repeat(64),
+        "RawHostPrediction":true, "RawMultiCandidate":true, "RawRoundSync":true,
+        "RawPairRoles":1, "TcpForecastBarrier":1,
+    }), guest.ip())?;
+    let guest_state = coordinator.request(room, &serde_json::json!({
+        "Token":guest_state["Token"], "Endpoint":guest, "Ready":true, "ProbeHash":hash,
+    }), guest.ip())?;
+    let host_state = coordinator.request(room, &serde_json::json!({
+        "Token":host_state["Token"], "Ready":true,
+    }), host.ip())?;
+    let round = serde_json::from_value(host_state["Round"].clone())?;
+    assert_eq!(host_state["TcpForecastBarrier"], 1);
+    let stop = CancellationToken::new();
+    let router = Router::new().route("/v1/punch-assist/{room}", post(
+        move |Path(room): Path<String>, Json(input): Json<Value>| {
+            let coordinator = coordinator.clone();
+            async move {
+                if input["RawPairRoleUpdate"]["Dual"]["Forecast"].is_object() {
+                    time::sleep(Duration::from_millis(450)).await;
+                }
+                match coordinator.request(&room, &input, host.ip()) {
+                    Ok(reply) => Json(reply).into_response(),
+                    Err(error) => (axum::http::StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"Error":error.to_string()}))).into_response(),
+                }
+            }
+        },
+    ));
+    let check = async {
+        let _shutdown = stop.clone().drop_guard();
+        let client = Client::open(&format!("http://{service}/"), "", false).await?;
+        let observation = tokio::sync::Mutex::new(None);
+        let session = |state, slot, local, peer| Session {
+            trace: Trace::new(round, "first_pair", "test", "phantun"),
+            components: std::path::Path::new(""),
+            client: &client, signal: Signal::Room { state, slot, supports_dual: true },
+            round, plan_hash: Some(hash.clone()),
+            path: ObservedPath::new(local, local, observation_endpoint).unwrap(),
+            observation: &observation, target: peer, stop: &stop,
+        };
+        let localhost = |endpoint| match endpoint { SocketAddr::V4(endpoint) => endpoint, _ => unreachable!() };
+        let left = session(&host_state, 0, host, localhost(guest));
+        let right = session(&guest_state, 1, guest, localhost(host));
+        let hint = Some(PredictionRole::Sequential);
+        left.signal(true, hint, None, None).await?;
+        let ready = right.signal(true, hint, None, None).await?;
+        assert!(ready.dual);
+        let senders = ready.senders.context("双方角色未确认")?;
+        let first = SenderPlan { senders: senders.clone(), local_slot: 0, can_burst: true, role_hint: hint, dual: true };
+        let second = SenderPlan { senders, local_slot: 1, can_burst: true, role_hint: hint, dual: true };
+        let start = time::Instant::now();
+        let sender = async {
+            assert!(matches!(left.prepare_dual(&first, true, 0).await?, DualAttempt::Normal));
+            let released = time::Instant::now();
+            left.signal(true, hint, Some(PredictionOffer { attempt: 0, ports: vec![43101] }), None).await?;
+            Ok::<_, anyhow::Error>(released)
+        };
+        let dialer = async {
+            time::sleep(Duration::from_millis(1500)).await;
+            assert!(matches!(right.prepare_dual(&second, false, 0).await?, DualAttempt::Normal));
+            let released = time::Instant::now();
+            let offer = right.first_pair_offer(&second, 0).await?.context("普通候选未收到")?;
+            assert_eq!(offer.ports, [43101]);
+            Ok::<_, anyhow::Error>(released)
+        };
+        let (first, second) = time::timeout(Duration::from_secs(9), async {
+            tokio::try_join!(sender, dialer)
+        }).await??;
+        assert!(first.duration_since(start) > DUAL_FORECAST_WAIT);
+        assert!(first.max(second).duration_since(first.min(second)) < Duration::from_millis(500));
+        Ok::<_, anyhow::Error>(())
+    };
+    let serve = axum::serve(listener, router).with_graceful_shutdown(stop.clone().cancelled_owned());
+    let (result, server) = tokio::join!(check, async { serve.await });
     server?;
     result
 }

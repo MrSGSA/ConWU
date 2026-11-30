@@ -6,7 +6,7 @@ mod raw_first_pair;
 pub(super) use crate::assistance::raw_pair_roles;
 pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
-use super::{Engine, Running, remote_member};
+use super::{Engine, OuterPath, Route, Running, remote_member};
 use crate::{
     assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply,
         retry_pair_step, transient_signal},
@@ -704,6 +704,8 @@ struct Feedback {
     offer: Option<PredictionOffer>,
     dual: bool,
     forecast: Option<DualForecast>,
+    forecast_barrier: Option<crate::assistance::ForecastBarrierReply>,
+    round_trip: Duration,
 }
 
 struct SenderPlan {
@@ -729,7 +731,15 @@ pub(super) fn member_link_verified(running: &Running, endpoint: Option<SocketAdd
     })
 }
 
-async fn wait_for_member_link(running: &Running, deadline: time::Instant, endpoint: Option<SocketAddr>) -> bool {
+fn authenticated_outer_path(running: &Running) -> Option<OuterPath> {
+    let guard = running.peer.lock().unwrap();
+    let peer = guard.as_ref()?;
+    let usable = |route: &&Route| route.verified && !route.cancel.is_cancelled();
+    peer.chosen.as_ref().and_then(|id| peer.routes.get(id)).filter(usable)
+        .or_else(|| peer.routes.values().find(usable)).and_then(|route| route.outer_path)
+}
+
+pub(super) async fn wait_for_member_link(running: &Running, deadline: time::Instant, endpoint: Option<SocketAddr>) -> bool {
     loop {
         if member_link_verified(running, endpoint) { return true; }
         let now = time::Instant::now();
@@ -772,12 +782,12 @@ impl Session<'_> {
         offer: Option<PredictionOffer>,
         peer_attempt: Option<usize>,
     ) -> Result<Feedback> {
-        self.signal_update(can_burst, role_hint, offer, peer_attempt, None).await
+        self.signal_update(can_burst, role_hint, offer, peer_attempt, None, None).await
     }
 
     async fn signal_update(
         &self, can_burst: bool, role_hint: Option<PredictionRole>, offer: Option<PredictionOffer>,
-        peer_attempt: Option<usize>, forecast: Option<DualForecast>,
+        peer_attempt: Option<usize>, forecast: Option<DualForecast>, forecast_attempt: Option<usize>,
     ) -> Result<Feedback> {
         let supports_dual = can_burst && matches!(self.signal,
             Signal::Room { supports_dual: true, .. } | Signal::Member { supports_dual: true, .. });
@@ -796,22 +806,32 @@ impl Session<'_> {
                     reply.peer_forecast(&profile.pair.network, peer, self.target.into(), &profile.pair.mode, attempt)?.cloned()
                 } else { None };
                 let dual = supports_dual && reply.supports_dual();
-                Ok(Feedback { senders: reply.senders, offer, dual, forecast })
+                Ok(Feedback { senders: reply.senders, offer, dual, forecast, forecast_barrier: None,
+                    round_trip: Duration::ZERO })
             }
             Signal::Room { state, slot, .. } => {
                 let room = state["Room"].as_str().context("配对房间编号缺失")?;
-                let message = update.room_message(state);
-                let response = if raw_pair_roles(state) {
-                    retry_pair_step("同步原始承载首配轮次", transient_signal, |_| self.client.room(room, &message)).await?
+                let mut message = update.room_message(state);
+                if let Some(attempt) = forecast_attempt {
+                    message["ForecastAttempt"] = serde_json::json!(attempt);
+                }
+                let request = || async {
+                    let sent = time::Instant::now();
+                    let response = self.client.room(room, &message).await?;
+                    Ok((response, sent.elapsed()))
+                };
+                let (response, round_trip) = if raw_pair_roles(state) {
+                    retry_pair_step("同步原始承载首配轮次", transient_signal, |_| request()).await?
                 } else if state["Mode"].as_str().is_some_and(stream_mode) {
-                    retry_pair_step("同步 TCP 首配轮次", transient_signal, |_| self.client.room(room, &message)).await?
+                    retry_pair_step("同步 TCP 首配轮次", transient_signal, |_| request()).await?
                 } else {
-                    self.client.room(room, &message).await?
+                    request().await?
                 };
                 let reply = RoomPredictionReply::read(state, &response, self.round, *slot)?;
                 let offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
                 let forecast = peer_attempt.and_then(|attempt| reply.forecasts.as_ref()?.get(attempt)?.clone());
-                Ok(Feedback { senders: reply.senders, offer, dual: supports_dual && reply.forecasts.is_some(), forecast })
+                Ok(Feedback { senders: reply.senders, offer, dual: supports_dual && reply.forecasts.is_some(),
+                    forecast, forecast_barrier: reply.forecast_barrier, round_trip })
             }
         }
     }
@@ -877,9 +897,77 @@ impl Session<'_> {
         Ok(Some(SenderPlan { senders, local_slot, can_burst, role_hint, dual }))
     }
 
+    fn synchronized_forecast(&self, plan: &SenderPlan) -> bool {
+        plan.dual && matches!(self.signal, Signal::Room { state, .. }
+            if state[crate::assistance::FORECAST_CAPABILITY] == 1)
+    }
+
+    async fn prepare_room_forecast(&self, plan: &SenderPlan, sender: bool, attempt: usize) -> Result<DualAttempt> {
+        use crate::assistance::ForecastDecision;
+        let operation = async {
+            let mut sample = None;
+            let mut report = None;
+            loop {
+                let reply = self.signal_update(plan.can_burst, plan.role_hint, None, Some(attempt),
+                    report.take(), Some(attempt)).await?;
+                let barrier = reply.forecast_barrier.context("协调器未返回预报同步状态")?;
+                ensure!(usize::from(barrier.attempt) == attempt, "预报同步方向不符");
+                if matches!(barrier.decision, ForecastDecision::Predict | ForecastDecision::Ordinary) {
+                    time::sleep(barrier.start_delay(reply.round_trip)).await;
+                }
+                match barrier.decision {
+                    ForecastDecision::AwaitRoles => {}
+                    ForecastDecision::Sample if !sender && sample.is_none() => {
+                        let remaining = Duration::from_millis(barrier.remaining_milliseconds);
+                        let limit = (DUAL_FORECAST_WAIT / 2).min(remaining);
+                        let observed = time::timeout(limit, forecast_ports(self.path, self.stop))
+                            .await.ok().flatten().unwrap_or_default();
+                        report = Some(DualForecast { attempt: attempt as u8,
+                            ports: observed.ports.clone(), drift: observed.drift });
+                        sample = Some(observed);
+                        continue;
+                    }
+                    ForecastDecision::Sample => {}
+                    ForecastDecision::Predict if sender => {
+                        let port = reply.forecast.and_then(|forecast| forecast.ports.first().copied())
+                            .context("同步预报未提供候选端口")?;
+                        self.trace.stage("dual_forecast_used");
+                        return Ok(DualAttempt::Burst(SocketAddrV4::new(*self.target.ip(), port)));
+                    }
+                    ForecastDecision::Predict => {
+                        let observed = sample.context("本端尚未提交同步预报")?;
+                        self.trace.stage("dual_forecast_sent");
+                        return Ok(DualAttempt::Dial { _leases: observed.leases });
+                    }
+                    ForecastDecision::Ordinary => {
+                        self.trace.stage("dual_forecast_declined");
+                        return Ok(DualAttempt::Normal);
+                    }
+                    ForecastDecision::Drift(gaps) => {
+                        self.trace.dual_drift(attempt, gaps);
+                        return Ok(DualAttempt::Deferred);
+                    }
+                    ForecastDecision::End => {
+                        self.trace.stage("forecast_budget_exhausted");
+                        return Err(crate::assistance::RawRoundExpired.into());
+                    }
+                }
+                time::sleep(SIGNAL_POLL).await;
+            }
+        };
+        tokio::select! {
+            _ = self.stop.cancelled() => anyhow::bail!("同步预报已取消"),
+            result = time::timeout(crate::assistance::TCP_PREDICTION_TTL, operation) =>
+                result.unwrap_or_else(|_| Err(crate::assistance::RawRoundExpired.into())),
+        }
+    }
+
     async fn prepare_dual(&self, plan: &SenderPlan, sender: bool, attempt: usize) -> Result<DualAttempt> {
         if !plan.dual {
             return Ok(DualAttempt::Normal);
+        }
+        if self.synchronized_forecast(plan) {
+            return self.prepare_room_forecast(plan, sender, attempt).await;
         }
         if sender {
             let forecast = self.poll(plan.can_burst, plan.role_hint, DUAL_FORECAST_WAIT, Some(attempt), |reply| reply.forecast)
@@ -899,7 +987,7 @@ impl Session<'_> {
             .await.ok().flatten().unwrap_or_default();
         let enabled = !ports.is_empty();
         self.signal_update(plan.can_burst, plan.role_hint, None, None,
-                           Some(DualForecast { attempt: attempt as u8, ports, drift })).await?;
+                           Some(DualForecast { attempt: attempt as u8, ports, drift }), None).await?;
         if let Some(drift) = drift {
             self.trace.dual_drift(attempt, drift);
             Ok(DualAttempt::Deferred)
@@ -926,11 +1014,17 @@ impl Session<'_> {
         let open_wait = self.signal.native_wait(OPEN_WAIT, plan.dual);
         let attempt_window = self.signal.native_wait(ATTEMPT_WINDOW, plan.dual);
         for (attempt, &sender) in plan.senders.iter().enumerate() {
-            let next = time::Instant::now() + attempt_window;
             let sending = sender == plan.local_slot;
             self.trace.attempt(attempt, if sending { "burst" } else { "dial" });
+            let synchronized = if self.synchronized_forecast(&plan) {
+                Some(self.prepare_dual(&plan, sending, attempt).await?)
+            } else { None };
+            let next = time::Instant::now() + attempt_window;
             let operation = async {
-                let dual = self.prepare_dual(&plan, sending, attempt).await?;
+                let dual = match synchronized {
+                    Some(result) => result,
+                    None => self.prepare_dual(&plan, sending, attempt).await?,
+                };
                 if matches!(&dual, DualAttempt::Deferred) {
                     deferred += 1;
                     return Ok(None);
@@ -1125,8 +1219,11 @@ impl Session<'_> {
                                     }
                                 });
                             }
-                        } else if mode != "faketcp" {
-                            let _ = engine.dial_reserved(&n.id, target.into(), running).await;
+                        } else if mode != "faketcp"
+                            && let Ok(Some(dial)) = engine.dial_reserved(&n.id, target.into(), running).await
+                        {
+                            let authenticated = dial.authenticate_until(running, self.stop, next).await;
+                            return Ok(authenticated || member_link_verified(running, None));
                         }
                         Ok(wait_for_member_link(running, next, None).await)
                     }).await
@@ -1225,8 +1322,8 @@ impl Session<'_> {
                     ensure!(mapping.local == SocketAddr::V4(self.path.local), "FakeTCP 同源接收器已改变");
                     let greeting = running.member_greeting(profile)?;
                     mapping.punch_registered(peer, !network.created_here, &greeting).await?;
-                } else {
-                    engine.dial_reserved(&network.id, peer, running).await?;
+                } else if let Some(dial) = engine.dial_reserved(&network.id, peer, running).await? {
+                    return Ok(dial.authenticate_until(running, self.stop, deadline).await);
                 }
                 Ok(wait_for_member_link(running, deadline, Some(peer)).await)
             });
@@ -1284,7 +1381,7 @@ impl Session<'_> {
                     engine.tracker.spawn(async move {
                         server.serve(pipe, "faketcp".into(), target, Some(id)).await;
                     });
-                    return Ok(Some(guard));
+                    return Ok((Some(guard), None));
                 }
                 if let Some(receiver) = isolated {
                     let control = &receiver.control;
@@ -1301,18 +1398,23 @@ impl Session<'_> {
                     }
                     let greeting = running.member_greeting(network.profile.as_ref().unwrap())?;
                     control.punch(target, &greeting).await?;
-                    return Ok(None);
+                    return Ok((None, None));
                 }
-                engine.dial_reserved(&network.id, target, running).await.map(|()| None)
+                engine.dial_reserved(&network.id, target, running).await.map(|dial| (None, dial))
             };
             match time::timeout_at(deadline, open).await {
-                Ok(Ok(guard)) => {
-                    if guard.is_some() {
+                Ok(Ok((guard, dial))) => {
+                    let started = guard.is_some() || dial.is_some();
+                    if started {
                         self.trace.socket(attempt, self.path.local.into(), target, "bridge_ready", None);
                     }
                     let deadline = (time::Instant::now() + mesh_wait).min(round_deadline);
-                    let ready = wait_for_member_link(running, deadline, Some(target)).await;
-                    if guard.is_some() {
+                    let ready = if let Some(dial) = dial {
+                        dial.authenticate_until(running, self.stop, deadline).await
+                    } else {
+                        wait_for_member_link(running, deadline, Some(target)).await
+                    };
+                    if started {
                         let stage = if ready { "mesh_verified" } else { "mesh_deadline" };
                         self.trace.socket(attempt, self.path.local.into(), target, stage, None);
                     }
@@ -1894,6 +1996,7 @@ impl Engine {
             if conwu_core::code::raw_tcp_mode(mode) {
                 let connected = session.run_raw(self, running, &network, &entry, estimate.as_ref(), None).await?;
                 if connected {
+                    trace.outer_path(authenticated_outer_path(running));
                     trace.stage("mesh_authenticated");
                     trace.close("success");
                 } else {
@@ -1911,7 +2014,10 @@ impl Engine {
             }
             if trace.neither_can_burst() {
                 let connected = session.dial_registered_peer(self, running, &network, OPEN_WAIT + Duration::from_secs(2), None).await?;
-                if connected { trace.stage("mesh_authenticated"); }
+                if connected {
+                    trace.outer_path(authenticated_outer_path(running));
+                    trace.stage("mesh_authenticated");
+                }
                 trace.close(if connected { "success" } else { "registered_endpoint_timeout" });
                 return Ok(connected);
             }

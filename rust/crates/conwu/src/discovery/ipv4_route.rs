@@ -9,6 +9,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 pub(crate) struct TcpIpv4Route {
     pub(crate) source: Ipv4Addr,
     pub(crate) interface: u32,
+    pub(crate) gateway: Option<Ipv4Addr>,
 }
 
 pub(crate) async fn tcp_ipv4_route(observer: SocketAddrV4) -> Result<TcpIpv4Route> {
@@ -43,10 +44,13 @@ fn query(observer: SocketAddrV4) -> Result<TcpIpv4Route> {
         );
         Ipv4Addr::from(source.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())
     };
-    Ok(TcpIpv4Route {
-        source,
-        interface: route.InterfaceIndex,
-    })
+    // SAFETY: GetBestRoute2 initialized the address union and we check its family.
+    let gateway = unsafe {
+        (route.NextHop.si_family == AF_INET)
+            .then(|| Ipv4Addr::from(route.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()))
+            .filter(|ip| !ip.is_unspecified())
+    };
+    Ok(TcpIpv4Route { source, interface: route.InterfaceIndex, gateway })
 }
 
 #[cfg(target_os = "linux")]
@@ -65,7 +69,8 @@ fn query(observer: SocketAddrV4) -> Result<TcpIpv4Route> {
     // SAFETY: The interface name is NUL terminated for the duration of the call.
     let interface = unsafe { libc::if_nametoindex(name.as_ptr()) };
     ensure!(interface != 0, "TCP STUN 出口接口已消失");
-    Ok(TcpIpv4Route { source, interface })
+    let gateway = row["gateway"].as_str().map(str::parse).transpose()?;
+    Ok(TcpIpv4Route { source, interface, gateway })
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

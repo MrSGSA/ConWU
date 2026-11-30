@@ -195,6 +195,7 @@ impl Engine {
         }
         drop(prepared);
         if authenticated {
+            trace.outer_path(authenticated_outer_path(running));
             trace.stage("mesh_authenticated");
             trace.close("success");
             return Ok(true);

@@ -92,6 +92,10 @@ pub(crate) struct Summary {
     network_id: Option<String>,
     pub(crate) flow: &'static str,
     transport: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outer_path: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outer_remote_endpoint: Option<SocketAddr>,
     role: &'static str,
     regime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +135,8 @@ impl Trace {
                 flow,
                 role,
                 transport: mode.to_owned(),
+                outer_path: None,
+                outer_remote_endpoint: None,
                 regime: None,
                 preserves_ports: None,
                 local_port_pools: None,
@@ -157,8 +163,15 @@ impl Trace {
     pub(crate) fn elapsed(&self) -> i64 {
         self.start.elapsed().as_millis() as i64
     }
+    pub(in crate::runtime) fn outer_path(&self, path: Option<crate::runtime::OuterPath>) {
+        if let Some(path) = path {
+            let mut data = self.inner.lock().unwrap();
+            data.outer_path = Some(path.kind);
+            data.outer_remote_endpoint = Some(path.endpoint);
+        }
+    }
     #[cfg(test)]
-    pub(super) fn snapshot(&self) -> serde_json::Value {
+    pub(in crate::runtime) fn snapshot(&self) -> serde_json::Value {
         serde_json::to_value(&*self.inner.lock().unwrap()).expect("serializable round")
     }
     pub(crate) fn set_round(&self, round: Uuid) {
