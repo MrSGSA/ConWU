@@ -429,13 +429,17 @@ mod windows {
                 None => programs.join("StreamLink"),
             };
             let executable = std::env::current_exe().ok()?;
-            let expected = installed.join("app/ConWU.exe").canonicalize().ok()?;
+            let installed = installed.canonicalize().ok()?;
             let actual = executable.canonicalize().ok()?;
-            actual
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&expected.to_string_lossy())
-                .then_some(executable)
+            is_installed_tray(&installed, &actual).then_some(executable)
         }
+    }
+    fn is_installed_tray(installed: &Path, executable: &Path) -> bool {
+        ["ConWU.exe", r"app\ConWU.exe"].iter().any(|entry| {
+            executable
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&installed.join(entry).to_string_lossy())
+        })
     }
     fn has_split_administrator_token() -> bool {
         let mut token = std::ptr::null_mut();
@@ -677,6 +681,16 @@ mod windows {
             drop(context);
             Ok(())
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn administrator_restart_accepts_both_installed_tray_entry_points() {
+        let installed = Path::new(r"C:\Program Files\StreamLink");
+        assert!(is_installed_tray(installed, &installed.join("conwu.exe")));
+        assert!(is_installed_tray(installed, &installed.join(r"app\ConWU.exe")));
+        assert!(!is_installed_tray(installed, &installed.join(r"app\ConWU.Service.exe")));
+        assert!(!is_installed_tray(installed, Path::new(r"D:\temp\ConWU.exe")));
     }
 
     #[cfg(test)]
