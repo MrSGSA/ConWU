@@ -80,6 +80,8 @@ enum Command {
         data: PathBuf,
         #[arg(long)]
         no_open: bool,
+        #[arg(long, hide = true, requires = "no_open")]
+        wait_for_tray: bool,
     },
     #[command(external_subcommand)]
     Manage(Vec<String>),
@@ -176,6 +178,7 @@ fn environment_command() -> Result<Command> {
             Command::Tray {
                 data: cli::default_data(),
                 no_open: false,
+                wait_for_tray: false,
             }
         }
         #[cfg(not(windows))]
@@ -234,7 +237,11 @@ async fn run(command: Command) -> Result<()> {
         #[cfg(windows)]
         Command::Msi { action, arguments } => installer::execute(&action, &arguments).await?,
         #[cfg(windows)]
-        Command::Tray { data, no_open } => crate::tray::client(data, !no_open).await?,
+        Command::Tray {
+            data,
+            no_open,
+            wait_for_tray,
+        } => crate::tray::client(data, !no_open, wait_for_tray).await?,
         Command::AuthorizeUi { data, sid } => {
             anyhow::ensure!(
                 sid.starts_with("S-1-")

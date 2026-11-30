@@ -2,10 +2,10 @@
 pub fn start(
     panel: std::sync::Arc<crate::web::Panel>,
 ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
-    tokio::task::spawn_blocking(move || windows::run(windows::Context::Embedded(panel)))
+    tokio::task::spawn_blocking(move || windows::run(windows::Context::Embedded(panel), false))
 }
 #[cfg(windows)]
-pub async fn client(data: std::path::PathBuf, open: bool) -> anyhow::Result<()> {
+pub async fn client(data: std::path::PathBuf, open: bool, wait_for_tray: bool) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Handle::current();
     if open {
         let response = service_link(&data).await?;
@@ -15,8 +15,10 @@ pub async fn client(data: std::path::PathBuf, open: bool) -> anyhow::Result<()> 
                 .ok_or_else(|| anyhow::anyhow!("面板地址缺失"))?,
         )?;
     }
-    tokio::task::spawn_blocking(move || windows::run(windows::Context::Service { data, runtime }))
-        .await?
+    tokio::task::spawn_blocking(move || {
+        windows::run(windows::Context::Service { data, runtime }, wait_for_tray)
+    })
+    .await?
 }
 #[cfg(windows)]
 async fn service_link(data: &std::path::Path) -> anyhow::Result<serde_json::Value> {
@@ -338,13 +340,23 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
 mod windows {
     use crate::web::Panel;
     use anyhow::{Result, ensure};
-    use std::sync::Arc;
+    use std::{
+        os::windows::ffi::OsStrExt,
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
     use windows_sys::Win32::{
         Foundation::*,
-        System::LibraryLoader::GetModuleHandleW,
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenElevationType, TokenElevationTypeLimited},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{GetCurrentProcess, OpenProcessToken},
+        },
         UI::{Shell::*, WindowsAndMessaging::*},
     };
     const CALLBACK: u32 = WM_APP + 31;
+    const RESTART_ADMIN: usize = 3;
     static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     pub enum Context {
         Embedded(Arc<Panel>),
@@ -403,6 +415,82 @@ mod windows {
                 Self::Service { data, .. } => crate::control::name(data).unwrap_or_default(),
             }
         }
+        fn administrator_restart_program(&self) -> Option<PathBuf> {
+            let Self::Service { data, .. } = self else { return None };
+            if !cfg!(all(feature = "production", feature = "local-install"))
+                || data != &crate::cli::default_data()
+                || !has_split_administrator_token()
+            {
+                return None;
+            }
+            let programs = PathBuf::from(std::env::var_os("ProgramFiles")?);
+            let installed = match crate::instance::validation() {
+                Some(id) => programs.join("StreamLink-Validation").join(id).join("msi"),
+                None => programs.join("StreamLink"),
+            };
+            let executable = std::env::current_exe().ok()?;
+            let expected = installed.join("app/ConWU.exe").canonicalize().ok()?;
+            let actual = executable.canonicalize().ok()?;
+            actual
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&expected.to_string_lossy())
+                .then_some(executable)
+        }
+    }
+    fn has_split_administrator_token() -> bool {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let mut elevation_type = 0i32;
+        let mut size = 0;
+        let read = unsafe {
+            let read = GetTokenInformation(
+                token,
+                TokenElevationType,
+                (&mut elevation_type as *mut i32).cast(),
+                std::mem::size_of_val(&elevation_type) as u32,
+                &mut size,
+            );
+            CloseHandle(token);
+            read
+        };
+        read != 0 && elevation_type == TokenElevationTypeLimited
+    }
+    fn restart_as_administrator(owner: HWND, executable: &Path) -> std::io::Result<bool> {
+        let program: Vec<_> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
+        let verb = wide("runas");
+        let arguments = match crate::instance::validation() {
+            Some(id) => format!("--validation-instance {id} tray --no-open --wait-for-tray"),
+            None => "tray --no-open --wait-for-tray".into(),
+        };
+        let parameters = wide(&arguments);
+        let mut request: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        request.cbSize = std::mem::size_of_val(&request) as u32;
+        request.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+        request.hwnd = owner;
+        request.lpVerb = verb.as_ptr();
+        request.lpFile = program.as_ptr();
+        request.lpParameters = parameters.as_ptr();
+        request.nShow = SW_SHOWNORMAL;
+        if unsafe { ShellExecuteExW(&mut request) } != 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            return Ok(false);
+        }
+        Err(error)
+    }
+    fn tray_lease(name: &str, wait: Duration) -> Result<Option<crate::desktop::TrayLease>> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let lease = crate::desktop::TrayLease::acquire(name)?;
+            if lease.is_some() || Instant::now() >= deadline {
+                return Ok(lease);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
     }
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
@@ -451,8 +539,15 @@ mod windows {
                     } else if lparam as u32 == WM_RBUTTONUP {
                         let menu = unsafe { CreatePopupMenu() };
                         if !menu.is_null() {
+                            let administrator = panel.administrator_restart_program();
                             unsafe {
                                 AppendMenuW(menu, MF_STRING, 1, wide("打开 ConWU").as_ptr());
+                                if administrator.is_some() {
+                                    AppendMenuW(
+                                        menu, MF_STRING, RESTART_ADMIN,
+                                        wide("以管理员身份重启 Projection").as_ptr(),
+                                    );
+                                }
                                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                                 AppendMenuW(menu, MF_STRING, 2, wide("退出 ConWU").as_ptr());
                                 let mut point: POINT = std::mem::zeroed();
@@ -473,6 +568,22 @@ mod windows {
                                 } else if selection == 2 {
                                     panel.exit();
                                     DestroyWindow(hwnd);
+                                } else if selection as usize == RESTART_ADMIN
+                                    && let Some(executable) = administrator
+                                {
+                                    match restart_as_administrator(hwnd, &executable) {
+                                        Ok(true) => {
+                                            panel.exit();
+                                            DestroyWindow(hwnd);
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            MessageBoxW(
+                                                hwnd, wide(&format!("无法以管理员身份重启 Projection\n{error}")).as_ptr(),
+                                                wide("ConWU").as_ptr(), MB_OK | MB_ICONERROR,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -498,7 +609,7 @@ mod windows {
         }
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
-    pub fn run(panel: Context) -> Result<()> {
+    pub fn run(panel: Context, wait_for_tray: bool) -> Result<()> {
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             let name = wide("ConWURustExperimentTray");
@@ -507,7 +618,9 @@ mod windows {
                 r"Local\ConWU.Tray.{}",
                 identity.rsplit('.').next().unwrap_or("foreground")
             );
-            let Some(_lease) = crate::desktop::TrayLease::acquire(&lease_name)? else {
+            let wait = if wait_for_tray { Duration::from_secs(15) } else { Duration::ZERO };
+            let Some(_lease) = tray_lease(&lease_name, wait)? else {
+                ensure!(!wait_for_tray, "原 ConWU 托盘未退出，管理员启动超时");
                 return Ok(());
             };
             let title = wide(&identity);
@@ -555,11 +668,37 @@ mod windows {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            if let Some(projection) = projection { projection.abort(); }
+            if let (Some(projection), Context::Service { runtime, .. }) = (projection, context.as_ref()) {
+                projection.abort();
+                let _ = runtime.block_on(projection);
+            }
             Shell_NotifyIconW(NIM_DELETE, &icon);
             UnregisterClassW(name.as_ptr(), instance);
             drop(context);
             Ok(())
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn tray_restart_waits_for_the_old_reservation() -> Result<()> {
+        let name = format!(r"Local\ConWU.Tray.Test.{}", uuid::Uuid::new_v4().simple());
+        let (ready, initialized) = std::sync::mpsc::channel();
+        let (close, requested) = std::sync::mpsc::channel();
+        let previous = std::thread::spawn({
+            let name = name.clone();
+            move || {
+                let _lease = crate::desktop::TrayLease::acquire(&name).unwrap().unwrap();
+                ready.send(()).unwrap();
+                requested.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        });
+        initialized.recv()?;
+        assert!(tray_lease(&name, Duration::ZERO)?.is_none());
+        close.send(())?;
+        assert!(tray_lease(&name, Duration::from_secs(3))?.is_some());
+        previous.join().unwrap();
+        Ok(())
     }
 }
