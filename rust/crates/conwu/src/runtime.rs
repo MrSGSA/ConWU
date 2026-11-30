@@ -351,10 +351,6 @@ fn outer_path_normalizes_ipv4_mapped_ipv6_before_recording() {
 
 struct CarrierDial {
     endpoint: SocketAddr,
-    worker: Option<CarrierWorker>,
-}
-
-struct CarrierWorker {
     cancel: CancellationToken,
     released: CancellationToken,
     cleanup: DropGuard,
@@ -364,25 +360,17 @@ impl CarrierDial {
     async fn authenticate_until(
         self, running: &Running, request: &CancellationToken, deadline: tokio::time::Instant,
     ) -> bool {
-        let exited = async {
-            match &self.worker {
-                Some(worker) => worker.cancel.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         let authenticated = tokio::select! {
             _ = request.cancelled() => false,
-            _ = exited => false,
+            _ = self.cancel.cancelled() => false,
             result = tcp_prediction::wait_for_member_link(running, deadline, Some(self.endpoint)) => result,
         } || tcp_prediction::member_link_verified(running, Some(self.endpoint));
-        if let Some(worker) = self.worker {
-            if authenticated {
-                worker.cleanup.disarm();
-            } else {
-                worker.cancel.cancel();
-                if tokio::time::timeout(crate::raw::HELPER_EXIT_BUDGET, worker.released.cancelled()).await.is_err() {
-                    tracing::warn!("承载工作器未在回收预算内退出");
-                }
+        if authenticated {
+            self.cleanup.disarm();
+        } else {
+            self.cancel.cancel();
+            if tokio::time::timeout(crate::raw::HELPER_EXIT_BUDGET, self.released.cancelled()).await.is_err() {
+                tracing::warn!("承载工作器未在回收预算内退出");
             }
         }
         authenticated
@@ -1169,8 +1157,8 @@ impl Engine {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
                         !dial.authenticate_until(&running, &request, deadline).await
                     }
-                    // A live or pending route suppressed this dial. Let the
-                    // ordinary discovery timer run instead of polling again.
+                    // A pending route or a shared listener owns this path.
+                    // Let the discovery timer run and the next round proceed.
                     Ok(None) => return,
                     Err(_) => true,
                 };
@@ -1226,7 +1214,7 @@ impl Engine {
                     mapping
                         .punch(endpoint, !config.created_here, &greeting, false)
                         .await?;
-                    return Ok(Some(CarrierDial { endpoint, worker: None }));
+                    return Ok(None);
                 }
                 // A normal client can still reach the peer's explicit/UPnP
                 // receiver when STUN is temporarily unavailable locally.
@@ -1243,7 +1231,7 @@ impl Engine {
             if let Some(control) = control {
                 let greeting = running.member_greeting(profile)?;
                 control.punch(endpoint, &greeting).await?;
-                return Ok(Some(CarrierDial { endpoint, worker: None }));
+                return Ok(None);
             }
         }
         let mut carrier_dial = None;
@@ -1271,7 +1259,7 @@ impl Engine {
             .await?;
             let cancel = pipe.cancel.clone();
             let cleanup = cancel.clone().drop_guard();
-            carrier_dial = Some(CarrierDial { endpoint, worker: Some(CarrierWorker { cancel, released, cleanup }) });
+            carrier_dial = Some(CarrierDial { endpoint, cancel, released, cleanup });
             pipe
         };
         let server = self.clone();
