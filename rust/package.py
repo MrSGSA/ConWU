@@ -257,7 +257,8 @@ def main():
     source_files = sources()
     source_digest = hashlib.sha256(encode({name: hashlib.sha256(data).hexdigest()
                                          for name, (data, _) in sorted(source_files.items())})).hexdigest()
-    prefix = f"ConWU-{VERSION}" if args.production else f"conwu-rust-{VERSION}"
+    release_version = read(ROOT / 'rust/release-version.txt').decode('ascii').strip() if args.production else VERSION
+    prefix = f"ConWU-{release_version}" if args.production else f"conwu-rust-{release_version}"
     source_name = prefix + "-source.zip"
     source_zip = zipped(source_files)
     save(source_name, source_zip)
@@ -273,7 +274,7 @@ def main():
     if args.validation_instance:
         command += ['--validation-instance', args.validation_instance]
     info = json.loads(subprocess.check_output(command + ['build-info'], text=True, encoding='utf-8'))
-    if info['version'] != VERSION or info['product'] != product or info['labApi'] or info['production'] != args.production:
+    if info['version'] != release_version or info['product'] != product or info['labApi'] or info['production'] != args.production:
         raise ValueError('Executable build identity/features do not match this package')
     if args.production and not info['localInstall']:
         raise ValueError('Production candidate must support local installation')
@@ -346,7 +347,7 @@ def main():
                  "linux-build-info.txt", "windows-build-info.txt")):
         item = ROOT / "out" / name
         if item.is_file(): files["evidence/" + name] = (read(item), 0o644)
-    files[".conwu-rust-package"] = (encode({"product": product, "version": VERSION,
+    files[".conwu-rust-package"] = (encode({"product": product, "version": release_version,
         "os": args.platform, "arch": "x86_64", "experimental": not args.production,
         "features": [name for name, enabled in [('production', info['production']), ('local-install', info['localInstall'])] if enabled],
         "sourceTreeSha256": source_digest, "sourceArchive": source_name,

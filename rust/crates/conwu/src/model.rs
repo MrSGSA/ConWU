@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DISPLAY_VERSION: &str = env!("CONWU_DISPLAY_VERSION");
 pub const PROJECTION_PORT: u16 = 46424;
 pub const TCP_STUN: &[&str] = &[
     "fwa.lifesizecloud.com:3478",

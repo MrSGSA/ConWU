@@ -1,6 +1,15 @@
 use std::{env, fs, path::PathBuf, process::Command};
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../..");
+    println!("cargo:rerun-if-changed=../../release-version.txt");
+    let cargo_version = env::var("CARGO_PKG_VERSION").unwrap();
+    let production = env::var_os("CARGO_FEATURE_PRODUCTION").is_some();
+    let version = if production {
+        include_str!("../../release-version.txt").trim()
+    } else {
+        &cargo_version
+    };
+    println!("cargo:rustc-env=CONWU_DISPLAY_VERSION={version}");
     println!("cargo:rerun-if-changed={}",root.join("src/ConWU.Web/wwwroot").display());
     println!("cargo:rerun-if-env-changed=CONWU_LINK_NO_MMAP");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
@@ -24,14 +33,10 @@ fn main() {
         .canonicalize()
         .unwrap();
     println!("cargo:rerun-if-changed={}", icon.display());
-    let version = env::var("CARGO_PKG_VERSION").unwrap();
-    let numbers = version
-        .split('-')
-        .next()
-        .unwrap()
-        .split('.')
-        .collect::<Vec<_>>()
-        .join(",");
+    let mut numbers = version.split(['-', '+']).next().unwrap().replace('.', ",");
+    if numbers.matches(',').count() == 2 {
+        numbers.push_str(",0");
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let source = out.join("conwu.rc");
     let resource = out.join("conwu.res");
@@ -39,8 +44,8 @@ fn main() {
         r#"#include <winver.h>
 101 ICON "{}"
 1 VERSIONINFO
-FILEVERSION {},0
-PRODUCTVERSION {},0
+FILEVERSION {}
+PRODUCTVERSION {}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS {}
 FILEOS 0x40004L

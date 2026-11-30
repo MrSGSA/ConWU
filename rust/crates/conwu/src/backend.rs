@@ -1,6 +1,6 @@
 use crate::{
     discovery,
-    model::{Configuration, Database, Network, Settings, VERSION},
+    model::{Configuration, DISPLAY_VERSION, Database, Network, Settings},
     pkarr,
     runtime::{self, Engine, Event},
     store::Store,
@@ -77,7 +77,7 @@ impl App {
             logs,
             entry_resolutions: RwLock::new(json!([])),
             update: RwLock::new(
-                json!({"currentVersion":VERSION,"platform":std::env::consts::OS,"state":"NotChecked","message":if cfg!(feature="production"){"尚未检查更新"}else{"Rust 实验分支"},"updateAvailable":false}),
+                json!({"currentVersion":DISPLAY_VERSION,"platform":std::env::consts::OS,"state":"NotChecked","message":if cfg!(feature="production"){"尚未检查更新"}else{"Rust 实验分支"},"updateAvailable":false}),
             ),
             local_update: RwLock::new(local_update),
             desktop: RwLock::new(
@@ -1796,7 +1796,7 @@ impl App {
     }
 }
 fn base_status(db: &Database) -> Value {
-    json!({"version":VERSION,"deviceName":db.device_name,"virtualIp":"","state":"等待创建或加入网络","serviceReady":true,"networkEnabled":false,"directPeers":0,"totalPeers":0,"peers":[],"logLevel":db.log_level,"settingsPatchVersion":1,"networkId":"","isOwner":false,"canManageNetwork":false,"networkDirect":true,"networkPaused":false,"settings":Settings::default(),"logs":[],"logEntries":[],"platform":std::env::consts::OS,"personalFeatureEdition":true,"entryResolutions":[],"inactiveEntrySlots":[]})
+    json!({"version":DISPLAY_VERSION,"deviceName":db.device_name,"virtualIp":"","state":"等待创建或加入网络","serviceReady":true,"networkEnabled":false,"directPeers":0,"totalPeers":0,"peers":[],"logLevel":db.log_level,"settingsPatchVersion":1,"networkId":"","isOwner":false,"canManageNetwork":false,"networkDirect":true,"networkPaused":false,"settings":Settings::default(),"logs":[],"logEntries":[],"platform":std::env::consts::OS,"personalFeatureEdition":true,"entryResolutions":[],"inactiveEntrySlots":[]})
 }
 fn public_operation(value: &Value) -> Value {
     let mut v = value.clone();

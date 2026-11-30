@@ -272,7 +272,7 @@ async fn run(command: Command) -> Result<()> {
         }
         Command::Version => println!(
             "ConWU {} · Rust{}",
-            model::VERSION,
+            model::DISPLAY_VERSION,
             if cfg!(feature = "production") {
                 ""
             } else {
@@ -281,7 +281,7 @@ async fn run(command: Command) -> Result<()> {
         ),
         Command::BuildInfo => println!(
             "{}",
-            serde_json::json!({"version":model::VERSION,"product":instance::product(),"production":cfg!(feature="production"),"localInstall":cfg!(feature="local-install"),"labApi":cfg!(feature="lab-api"),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH})
+            serde_json::json!({"version":model::DISPLAY_VERSION,"product":instance::product(),"production":cfg!(feature="production"),"localInstall":cfg!(feature="local-install"),"labApi":cfg!(feature="lab-api"),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH})
         ),
         Command::Panel { data } => {
             #[cfg(windows)]
@@ -395,7 +395,7 @@ async fn run(command: Command) -> Result<()> {
             app.log(
                 "INFO",
                 if cfg!(feature = "production") {
-                    "ConWU 后台已启动"
+                    concat!("ConWU ", env!("CONWU_DISPLAY_VERSION"), " 后台已启动")
                 } else {
                     "ConWU Rust 实验后台已启动；使用独立数据目录"
                 },

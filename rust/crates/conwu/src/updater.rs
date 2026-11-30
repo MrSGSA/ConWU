@@ -95,7 +95,7 @@ pub fn prepare(
         nonce: hex::encode(conwu_core::crypto::random::<32>()),
         parent: std::process::id(),
         version: version.into(),
-        previous_version: crate::model::VERSION.into(),
+        previous_version: crate::model::DISPLAY_VERSION.into(),
         package: package.canonicalize()?,
         sha256: sha256.into(),
         program,
