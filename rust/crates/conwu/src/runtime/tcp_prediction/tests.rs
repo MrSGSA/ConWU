@@ -639,6 +639,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     let dial_only = Estimate {
         preserves_ports: false,
         pools: None,
+        stale: Default::default(),
         rechecked_random: false,
         samples: 6, domain: PortDomain::default(), alternate_domain: None,
         regime: if mode == "tcp" { NatRegime::Random }
@@ -742,6 +743,7 @@ async fn egress_changes_discard_the_cached_nat_profile() -> Result<()> {
     *original.profile.lock().await = Some(Estimate {
         preserves_ports: false,
         pools: None,
+        stale: Default::default(),
         rechecked_random: false,
         samples: 6,
         domain: PortDomain::default(),
@@ -766,6 +768,104 @@ async fn egress_changes_discard_the_cached_nat_profile() -> Result<()> {
 }
 
 #[test]
+fn invalidated_warmup_uses_live_anchors_for_all_in_flight_snapshots() {
+    let model = Estimate {
+        stale: Default::default(), preserves_ports: false, samples: 6, pools: None,
+        domain: PortDomain::default(), alternate_domain: None, rechecked_random: false,
+        regime: NatRegime::BoundedRandom { min: 23788, max: 23830 },
+    };
+    let pending = model.clone();
+    let fresh = Estimate { stale: Default::default(), ..model.clone() };
+    let observation = MappingObservation { l1: 47999, l_mid: 48000, l2: 48001, p1: 23810, p2: Some(23812) };
+    let path = ObservedPath { local: SocketAddrV4::new(LOCAL, 48000),
+        mapped: SocketAddrV4::new(LOCAL, 47900), observer: SocketAddrV4::new(LOCAL, 3478) };
+    let timing = BurstTiming { first_us: 0, middle_us: 530, last_us: 1000 };
+    for synchronized in [false, true] {
+        let ports = rank_raw_candidates(path, observation, Some(&model), 47900, timing, synchronized);
+        assert_eq!(ports[0], 23811);
+        assert_eq!(ports.len(), 16);
+        assert_eq!(ports.last(), Some(&47900));
+    }
+    let moved = MappingObservation { p1: 23710, p2: Some(23600), ..observation };
+    assert_eq!(&model.candidates(moved)[..4], &[23709, 23711, 23599, 23601]);
+    assert_eq!(pending.candidates(observation),
+        rank_live_anchors(model.domain, observation, 16, None));
+    assert!(!fresh.stale.load(std::sync::atomic::Ordering::Acquire));
+    assert_ne!(fresh.candidates(observation), pending.candidates(observation));
+}
+
+#[test]
+fn synchronized_quiet_counter_uses_the_middle_allocation_despite_late_helper_submission() {
+    let anchors = MappingObservation { l1: 47999, l_mid: 48000, l2: 48001, p1: 42069, p2: Some(42075) };
+    let timing = BurstTiming { first_us: 0, middle_us: 955, last_us: 1000 };
+    let estimate = Estimate {
+        stale: Default::default(), samples: 6, preserves_ports: false, domain: PortDomain::default(),
+        alternate_domain: None, pools: None, rechecked_random: false,
+        regime: NatRegime::Sequential { beta: PortCoupling::Independent },
+    };
+    assert_eq!(estimate.burst_candidates(anchors, timing, true)[0], 42072);
+    let reverse = MappingObservation { p1: 42075, p2: Some(42069), ..anchors };
+    assert_eq!(estimate.burst_candidates(reverse, timing, true)[0], 42072);
+    assert_eq!(estimate.burst_candidates(anchors, timing, false)[0], 42074);
+    let block = Estimate { regime: NatRegime::BoundedRandom { min: 42048, max: 42110 }, ..estimate };
+    assert_eq!(block.burst_candidates(anchors, timing, true)[0], 42074);
+}
+
+#[tokio::test]
+async fn a_silent_resample_leaves_live_anchors_available_and_the_next_sample_replaces_them() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind((LOCAL, 0)).await?;
+    let observer = ipv4(listener.local_addr()?);
+    let public = Ipv4Addr::new(203, 0, 113, 5);
+    let cache = Cache::default();
+    let entry = cache.entry(Egress { observer, local: LOCAL, public, interface: 1 });
+    let path = ObservedPath { local: SocketAddrV4::new(LOCAL, 48000),
+        mapped: SocketAddrV4::new(public, 23820), observer };
+    let stale = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    *entry.profile.lock().await = Some(Estimate { stale: stale.clone(), samples: 6, preserves_ports: false,
+        domain: PortDomain::default(), alternate_domain: None, pools: None, rechecked_random: false,
+        regime: NatRegime::BoundedRandom { min: 23788, max: 23830 } });
+    let stop = CancellationToken::new();
+    let _cleanup = stop.clone().drop_guard();
+    let prior = time::timeout(RESAMPLE_WAIT + Duration::from_secs(1), entry.estimate(path, &stop, None, None))
+        .await??.context("silent warmup should retain the live-anchor snapshot")?;
+    assert!(Arc::ptr_eq(&prior.stale, &stale));
+    let responder = stop.clone();
+    let server = tokio::spawn(async move {
+        let mut next = 32000u16;
+        let mut clients = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = responder.cancelled() => break,
+                Some(_) = clients.join_next(), if !clients.is_empty() => {},
+                socket = listener.accept() => {
+                    let (mut stream, _) = socket?;
+                    let port = next;
+                    next += 1;
+                    clients.spawn(async move {
+                        let mut request = [0; 20];
+                        stream.read_exact(&mut request).await?;
+                        let mut reply = request.to_vec();
+                        reply[..4].copy_from_slice(&[1,1,0,12]);
+                        reply.extend_from_slice(&[0,1,0,8,0,1]);
+                        reply.extend_from_slice(&port.to_be_bytes());
+                        reply.extend_from_slice(&public.octets());
+                        stream.write_all(&reply).await
+                    });
+                }
+            }
+        }
+        Ok::<_, std::io::Error>(())
+    });
+    let fresh = entry.estimate(path, &stop, None, None).await?.context("new warmup missing")?;
+    assert!(!Arc::ptr_eq(&fresh.stale, &stale));
+    assert!(!fresh.stale.load(std::sync::atomic::Ordering::Acquire));
+    stop.cancel();
+    server.await??;
+    Ok(())
+}
+
+#[test]
 fn prediction_budget_distinguishes_regular_phase_shift_and_pba() {
     let observation = MappingObservation {
         l1: 52731,
@@ -777,6 +877,7 @@ fn prediction_budget_distinguishes_regular_phase_shift_and_pba() {
     let model = Estimate {
         preserves_ports: false,
         pools: None,
+        stale: Default::default(),
         rechecked_random: false,
         samples: 6,
         domain: PortDomain::default(),
@@ -830,6 +931,7 @@ fn fixed_carrier_port_tests_both_wrap_domains_after_campus_warmup() {
     let estimate = Estimate {
         preserves_ports: false,
         pools: None,
+        stale: Default::default(),
         rechecked_random: false,
         samples: 6,
         domain: estimator.domain(),
@@ -848,6 +950,7 @@ fn matching_neighbors_remove_false_wrap_candidates_in_the_campus_example() {
     let model = Estimate {
         preserves_ports: false,
         pools: None,
+        stale: Default::default(),
         rechecked_random: false,
         samples: 6,
         domain: PortDomain::default(),
@@ -869,6 +972,7 @@ fn mimic_campus_round_covers_all_five_internal_stride_points_and_their_residuals
     let model = Estimate {
         preserves_ports: false,
         pools: None,
+        stale: Default::default(),
         rechecked_random: false,
         samples: 6, domain: PortDomain::default(), alternate_domain: None,
         regime: NatRegime::Strided { beta: PortCoupling::Coupled, stride: 129, residuals: vec![0, 1] },

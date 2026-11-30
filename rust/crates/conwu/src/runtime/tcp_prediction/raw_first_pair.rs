@@ -74,6 +74,7 @@ impl Engine {
         let alternate = self.current(id).and_then(|network|
             network.config.read().unwrap().settings.tcp_nat_alternate(path.observer, *target.ip()));
         let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode).for_network(id);
+        trace.paths(state.get("LocalPathSummary"));
         let mut log = RoundLog::new(trace.clone(), &self.events);
         if mode == "mimic" { log.watch_mimic(&self.components, path.local.into(), peer); }
         let session = Session {
@@ -135,7 +136,7 @@ impl Engine {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
                     let registered = match (side, receiver.as_mut()) {
-                        (Participant::Host(id), _) => self.punch_unpaired(id, peer, None).await.map(|()| None),
+                        (Participant::Host(id), _) => self.punch_unpaired_round(id, peer, None, round).await.map(|()| None),
                         (Participant::Guest(_, _, request), Some(prepared)) => {
                             self.join_receiver_candidates(prepared, &trace, &mut None, state,
                                 peer, request, stop, 0, true, async { Ok(vec![peer]) }).await.map(Some)
@@ -242,7 +243,7 @@ impl Session<'_> {
             let mut guard = None;
             if let Some(mapping) = fake {
                 guard = Some(Firewall::open(mode, false, self.path.local.into(), peer)?);
-                attachment = Some(mapping.prepare_burst(peer, true).await?);
+                attachment = Some(mapping.prepare_worker(peer, true, false, true, Some(self.round)).await?);
             }
             let punch = RawPunch {
                 mode, path: self.path, peer, client: guest.is_some(), fake,
@@ -284,7 +285,7 @@ impl Session<'_> {
                     let mut delivered = false;
                     for (index, target) in targets.into_iter().enumerate() {
                         if index > 0 { time::sleep(RAW_CANDIDATE_INTERVAL).await; }
-                        match engine.punch_unpaired(id, target, None).await {
+                        match engine.punch_unpaired_round(id, target, None, self.round).await {
                             Ok(()) => { delivered = true; trace.socket(attempt, self.path.local.into(), target, "punch_queued", None); }
                             Err(error) => trace.error(&error),
                         }

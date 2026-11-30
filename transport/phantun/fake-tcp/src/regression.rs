@@ -286,10 +286,15 @@ async fn simultaneous_open_keeps_original_sequences_and_delivers_datagrams() {
     left.shared.tuples.write().unwrap().insert(AddrTuple::new(a,b),txa);
     right.shared.tuples.write().unwrap().insert(AddrTuple::new(b,a),txb);
     let (mut sent_a, mut sent_b) = (false, false);
+    let (mut response_a, mut response_b) = (false, false);
     let (a, b) = time::timeout(time::Duration::from_secs(5), async {
-        tokio::join!(sa.connect(|| sent_a = true), sb.connect(|| sent_b = true))
+        tokio::join!(
+            sa.connect(|| sent_a = true, |event| response_a |= matches!(event, HandshakeObservation::Response)),
+            sb.connect(|| sent_b = true, |event| response_b |= matches!(event, HandshakeObservation::Response)),
+        )
     }).await.unwrap();
     assert!(sent_a && sent_b);
+    assert!(response_a && response_b);
     assert!(a.is_some()&&b.is_some());
     assert_eq!(sa.seq.load(Ordering::Relaxed),1);assert_eq!(sb.seq.load(Ordering::Relaxed),1);
     sa.send(b"left").await.unwrap();sb.send(b"right").await.unwrap();

@@ -14,6 +14,8 @@ exec unshare --mount --net --propagation private /bin/bash -c '
     mount -t tmpfs -o mode=0700,size=16m conwu-run /run
     mount -t tmpfs -o mode=0700,size=192m conwu-state "$run/live"
     mkdir /run/netns "$run/live/tmp"
-    export TMPDIR="$run/live/tmp" PYTHONDONTWRITEBYTECODE=1
+    mkdir /run/conwu-tmp
+    mount --bind "$run/live/tmp" /run/conwu-tmp
+    export TMPDIR=/run/conwu-tmp PYTHONDONTWRITEBYTECODE=1
     exec nice -n 10 python3 -B "$root/rust/lab/nat_first_pair.py" --run "$run" "$@"
 ' conwu-first-pair "$root" "$run" "$@"

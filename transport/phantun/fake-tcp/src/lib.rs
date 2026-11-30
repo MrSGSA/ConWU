@@ -312,11 +312,11 @@ impl Socket {
         }
     }
 
-    async fn connect(&mut self, on_syn: impl FnOnce()) -> Option<()> {
+    async fn connect(&mut self, on_syn: impl FnOnce(), mut observe: impl FnMut(HandshakeObservation)) -> Option<()> {
         // Keep the original ISN across crossed SYNs and retransmissions. Both
         // ends may actively open the tuple while retaining their own wire.
         let mut on_syn = Some(on_syn);
-        for _ in 0..RETRIES {
+        for attempt in 0..RETRIES {
             let flags = if matches!(self.state, State::SynReceived) {
                 tcp::TcpFlags::SYN | tcp::TcpFlags::ACK
             } else { self.state = State::SynSent; tcp::TcpFlags::SYN };
@@ -324,9 +324,17 @@ impl Socket {
             if let Some(report) = on_syn.take() {
                 report();
             }
-            let Ok(Ok(buf)) = time::timeout(TIMEOUT, self.incoming.recv_async()).await else { continue; };
+            let buf = match time::timeout(TIMEOUT, self.incoming.recv_async()).await {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(_)) => return None,
+                Err(_) => {
+                    if attempt + 1 == RETRIES { observe(HandshakeObservation::Timeout); }
+                    continue;
+                }
+            };
             let Some((_, packet)) = parse_ip_packet(&buf) else { continue; };
             let flags = packet.get_flags();
+            observe(if flags & tcp::TcpFlags::RST != 0 { HandshakeObservation::Reset } else { HandshakeObservation::Response });
             if flags & (tcp::TcpFlags::RST | tcp::TcpFlags::FIN) != 0 { return None; }
             let expected = self.seq.load(Ordering::Relaxed).wrapping_add(1);
             if flags == tcp::TcpFlags::SYN {
@@ -478,7 +486,7 @@ impl Stack {
                 assert!(tuples.insert(tuple, incoming).is_none());
             }
 
-            return sock.connect(|| {}).await.map(|_| sock);
+            return sock.connect(|| {}, |_| {}).await.map(|_| sock);
         }
 
         error!(
@@ -622,6 +630,8 @@ impl Stack {
 }
 
 /// Active opens can run alongside the listener without borrowing its accept queue.
+pub enum HandshakeObservation { Response, Reset, Timeout }
+
 #[derive(Clone)]
 pub struct Connector {
     shared: Arc<Shared>,
@@ -635,6 +645,12 @@ impl Connector {
 
     pub async fn connect_reporting_syn(
         &self, addr: SocketAddr, port: u16, on_syn: impl FnOnce(),
+    ) -> Option<Socket> {
+        self.connect_observed(addr, port, on_syn, |_| {}).await
+    }
+
+    pub async fn connect_observed(
+        &self, addr: SocketAddr, port: u16, on_syn: impl FnOnce(), observe: impl FnMut(HandshakeObservation),
     ) -> Option<Socket> {
         if port == 0 {
             return None;
@@ -662,6 +678,6 @@ impl Connector {
             tuples.insert(tuple, incoming);
             socket
         };
-        socket.connect(on_syn).await.map(|_| socket)
+        socket.connect(on_syn, observe).await.map(|_| socket)
     }
 }

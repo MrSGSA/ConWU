@@ -68,6 +68,7 @@ impl BurstSyn {
     }
 }
 pub struct Session {
+    pub(crate) round_stats: std::sync::OnceLock<crate::native_map::round_counts::Observations>,
     owner: Arc<Owner>,
     descriptor: Descriptor,
     active: AtomicBool,
@@ -104,6 +105,7 @@ impl Session {
         let sent = conwu_core::nat_tcp_punch::burst::submission_micros();
         let kind = *kind as usize;
         state.burst_syn = BurstSyn::Idle;
+        if let Some(stats) = self.round_stats.get() { stats.mark(crate::native_map::round_counts::SYN); }
         state.sent += 1;
         state.wire[kind] += 1;
         Ok(sent)
@@ -194,6 +196,9 @@ impl Session {
         }
         let sent = self.owner.io.inject(bytes)?;
         if sent {
+            if p.flags == 2 && let Some(stats) = self.round_stats.get() {
+                stats.mark(crate::native_map::round_counts::SYN);
+            }
             s.sent += 1;
             s.wire[kind as usize] += 1;
         }
@@ -228,6 +233,10 @@ impl Session {
             }
         }
         if allowed {
+            if packet.flags & 7 != 0 && let Some(stats) = self.round_stats.get() {
+                use crate::native_map::round_counts::{RESET, RESPONSE};
+                stats.mark(if packet.flags & 4 != 0 { RESET | RESPONSE } else { RESPONSE });
+            }
             s.received += 1;
             if self.input.try_send(bytes.to_vec()).is_err() {
                 s.drops += 1;
@@ -353,6 +362,7 @@ impl Owner {
         let (input, output) = mpsc::channel(64);
         let id = descriptor.attach;
         let session = Arc::new(Session {
+            round_stats: Default::default(),
             state: Mutex::new(State {
                 peer: descriptor.peer,
                 hypotheses: HashMap::new(),

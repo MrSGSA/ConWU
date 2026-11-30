@@ -87,6 +87,8 @@ pub(super) struct Tuple {
 
 #[derive(Serialize)]
 pub(crate) struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paths: Option<serde_json::Value>,
     pub(crate) round: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     network_id: Option<String>,
@@ -130,6 +132,7 @@ impl Trace {
         Self {
             start: Instant::now(),
             inner: Arc::new(Mutex::new(Summary {
+                paths: None,
                 round,
                 network_id: None,
                 flow,
@@ -170,6 +173,9 @@ impl Trace {
             data.outer_remote_endpoint = Some(path.endpoint);
         }
     }
+    pub(in crate::runtime) fn paths(&self, paths: Option<&serde_json::Value>) {
+        self.inner.lock().unwrap().paths = paths.cloned();
+    }
     #[cfg(test)]
     pub(in crate::runtime) fn snapshot(&self) -> serde_json::Value {
         serde_json::to_value(&*self.inner.lock().unwrap()).expect("serializable round")
@@ -177,7 +183,7 @@ impl Trace {
     pub(crate) fn set_round(&self, round: Uuid) {
         self.inner.lock().unwrap().round = round;
     }
-    pub(super) fn round(&self) -> Uuid {
+    pub(in crate::runtime) fn round(&self) -> Uuid {
         self.inner.lock().unwrap().round
     }
     pub(super) fn started_unix_ms(&self) -> i64 {

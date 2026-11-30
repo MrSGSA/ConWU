@@ -29,6 +29,7 @@ enum Phase {
     Established,
 }
 struct Flow {
+    stats: crate::round_counts::Observations,
     generation:u64,
     local: SocketAddr,
     remote: SocketAddr,
@@ -310,6 +311,7 @@ mod tests {
             admission_at: Instant::now(),
             admissions: 0,
             handshake_stages: HashMap::new(),
+            round_counts: crate::round_counts::RoundCounts::new(event),
             dropped: 0,
             send_warning_at: None,
         };
@@ -673,6 +675,7 @@ impl Flow {
         let isn = rand::random();
         Self {
             generation:rand::random(),
+            stats: Default::default(),
             local,
             remote,
             phase,
@@ -745,6 +748,7 @@ struct Observation {
     at: Option<Instant>,
 }
 enum Message {
+    RoundPunch(SocketAddr, String, Option<String>),
     Punch(SocketAddr, Vec<u8>),
     Probe(SocketAddr, String),
     PairProbe(SocketAddr, String, String),
@@ -757,6 +761,7 @@ enum Message {
     Closed(SocketAddr,u64),
 }
 struct Engine {
+    round_counts: crate::round_counts::RoundCounts,
     config: Config,
     device: Arc<dyn TunDevice>,
     flows: HashMap<SocketAddr, Flow>,
@@ -831,6 +836,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         admission_at: Instant::now(),
         admissions: 0,
         handshake_stages: HashMap::new(),
+        round_counts: crate::round_counts::RoundCounts::new(event),
         dropped: 0,
         send_warning_at: None,
     };
@@ -855,7 +861,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         }));
     }
     event(
-        json!({"event":"ready","abi":1,"carrier":config.carrier.name(),"backend":device.name(),"role":if config.server{"server"}else{"client"},"pid":std::process::id(),"source":config.source.to_string(),"udp":engine.udp.as_ref().and_then(|s|s.local_addr().ok()).map(|s|s.to_string()),"synConfirmation":true}),
+        json!({"event":"ready","abi":1,"carrier":config.carrier.name(),"backend":device.name(),"role":if config.server{"server"}else{"client"},"pid":std::process::id(),"source":config.source.to_string(),"udp":engine.udp.as_ref().and_then(|s|s.local_addr().ok()).map(|s|s.to_string()),"synConfirmation":true,"roundSummary":1}),
     );
     let work = async {
         let mut buffer = [0u8; 65535];
@@ -886,17 +892,24 @@ fn input_commands() -> io::Result<(mpsc::Receiver<Message>, tokio::sync::oneshot
             if !matches!(size, Ok(1..=512)) || !line.ends_with(b"\n") { break; }
             let Ok(command) = serde_json::from_slice::<serde_json::Value>(&line) else { break; };
             let kind = command["command"].as_str();
-            if !matches!(kind, Some("punch" | "probe" | "protect" | "pair-probe" | "discard-pair-probe"))
+            if !matches!(kind, Some("punch" | "probe" | "protect" | "pair-probe" | "discard-pair-probe" | "round-punch" | "round-probe"))
                 || command.as_object().is_none_or(|object| match kind {
                     Some("punch") => !(2..=3).contains(&object.len()),
-                    Some("discard-pair-probe" | "pair-probe") => object.len() != 4,
+                    Some("discard-pair-probe" | "pair-probe" | "round-probe") => object.len() != 4,
                     _ => object.len() != 3,
                 }) { break; }
             let Some(peer) = command["peer"].as_str().and_then(|value| value.parse::<SocketAddrV4>().ok()) else { break; };
             if peer.port() == 0 || peer.ip().is_unspecified()
                 || peer.ip().is_loopback() || peer.ip().is_multicast() || peer.ip().is_broadcast()
                 { break; }
-            let message = if kind == Some("punch") {
+            let message = if matches!(kind, Some("round-punch" | "round-probe")) {
+                let Some(round) = command["round"].as_str().filter(|id| crate::round_counts::valid_id(id)) else { break; };
+                let probe = if kind == Some("round-probe") {
+                    let Some(id) = command["id"].as_str().filter(|id| crate::round_counts::valid_id(id)) else { break; };
+                    Some(id.to_owned())
+                } else { None };
+                Message::RoundPunch(peer.into(),round.to_owned(),probe)
+            } else if kind == Some("punch") {
                 let hello = if command.as_object().unwrap().len()==3 {
                     let Some(text)=command["hello"].as_str().filter(|s| !s.is_empty()&&s.len()<=256&&s.len()%2==0&&s.bytes().all(|b| b.is_ascii_hexdigit())) else {break;};
                     (0..text.len()).step_by(2).map(|i|u8::from_str_radix(&text[i..i+2],16).unwrap()).collect()
@@ -1049,7 +1062,10 @@ impl Engine {
         };
         let (sent, injected) = self.send(flow, flags, seq, &options, &[])?;
         if sent && flow.phase != Phase::Established {
-            if flags == SYN { self.report_handshake(flow.remote, 1, "sent-syn", injected); }
+            if flags == SYN {
+                flow.stats.mark(crate::round_counts::SYN);
+                self.report_handshake(flow.remote, 1, "sent-syn", injected);
+            }
             else if flags == SYN | ACK { self.report_handshake(flow.remote, 2, "sent-syn-ack", injected); }
             else if flags == ACK { self.report_handshake(flow.remote, 4, "sent-ack", None); }
         }
@@ -1159,6 +1175,11 @@ impl Engine {
             return Ok(());
         }
         let key = segment.remote;
+        if let Some(flow) = self.flows.get(&key).filter(|f| f.phase != Phase::Established) {
+            let flags = if segment.flags & RST != 0 { crate::round_counts::RESPONSE | crate::round_counts::RESET }
+                else { crate::round_counts::RESPONSE };
+            flow.stats.mark(flags);
+        }
         if self.config.peer_ip.is_some() || self.handshake_stages.contains_key(&key) {
             self.report_handshake(key, 128, "received-first", None);
             if segment.flags & RST != 0 { self.report_handshake(key, 8, "received-rst", None); }
@@ -1403,6 +1424,9 @@ impl Engine {
         Ok(())
     }
     fn punch(&mut self, peer: SocketAddr, hello: Vec<u8>, probe: Option<String>) -> io::Result<()> {
+        self.punch_for_round(peer,hello,probe,None)
+    }
+    fn punch_for_round(&mut self, peer: SocketAddr, hello: Vec<u8>, probe: Option<String>, round: Option<&str>) -> io::Result<()> {
         if !self.config.server
             || peer.is_ipv4() != self.config.source.is_ipv4()
             || self.config.source.ip().is_unspecified()
@@ -1411,6 +1435,7 @@ impl Engine {
             || hello.len() > 128
         {
             reject_probe(peer, probe, "invalid_or_protected_target", None);
+            if let Some(id) = round { self.round_counts.command(id,peer,false,true); }
             return Ok(());
         }
         // Empty TCP ACKs can outlive the old encrypted path across a restart.
@@ -1424,6 +1449,10 @@ impl Engine {
             }
         }
         if let Some(mut flow) = self.flows.remove(&peer) {
+            if let Some(id) = round {
+                let stats = self.round_counts.command(id,peer,true,false);
+                if !flow.stats.tracked() { flow.stats = stats; }
+            }
             if self.config.carrier == Carrier::Mimic && flow.phase != Phase::Established
                 && let Some(id) = probe.as_ref() {
                 flow.prediction = true;
@@ -1444,11 +1473,13 @@ impl Engine {
         }
         if !self.admit() {
             reject_probe(peer, probe, "flow_limit", None);
+            if let Some(id) = round { self.round_counts.command(id,peer,false,true); }
             return Ok(());
         }
         let mimic = self.config.carrier == Carrier::Mimic;
         let phase = if mimic { Phase::SynSent } else { Phase::Kernel };
         let mut flow = Flow::new(self.config.source, peer, phase);
+        if let Some(id) = round { flow.stats = self.round_counts.command(id,peer,false,false); }
         flow.pending = (!hello.is_empty()).then_some(hello);
         if mimic {
             flow.prediction = probe.is_some();
@@ -1461,7 +1492,7 @@ impl Engine {
                 reject_probe(peer, probe, "submission_failed", None);
             }
         } else {
-            self.kernel_connect(peer, flow.generation, probe);
+            self.kernel_connect(peer, flow.generation, probe, flow.stats.clone());
         }
         self.flows.insert(peer, flow);
         Ok(())
@@ -1469,8 +1500,9 @@ impl Engine {
 
     async fn message(&mut self, message: Message) -> io::Result<()> {
         match message {
+            Message::RoundPunch(peer, round, probe) => self.punch_for_round(peer, Vec::new(), probe, Some(&round))?,
             Message::PairProbe(peer, round, id) => {
-                self.punch(peer, Vec::new(), Some(id.clone()))?;
+                self.punch_for_round(peer, Vec::new(), Some(id.clone()),Some(&round))?;
                 if let Some(flow) = self.flows.get_mut(&peer)
                     && flow.probe_owner.as_deref() == Some(&id) {
                     flow.probe_owner = Some(round);
@@ -1519,7 +1551,7 @@ impl Engine {
                         let isn = flow.isn;
                         self.control(&mut flow, SYN, isn)?;
                     } else {
-                        self.kernel_connect(key,flow.generation,None);
+                        self.kernel_connect(key,flow.generation,None,flow.stats.clone());
                     }
                     self.flows.insert(key, flow);
                 }
@@ -1601,7 +1633,7 @@ impl Engine {
         }
         Ok(())
     }
-    fn kernel_connect(&mut self,key:SocketAddr,generation:u64,mut probe:Option<String>) {
+    fn kernel_connect(&mut self,key:SocketAddr,generation:u64,mut probe:Option<String>, stats: crate::round_counts::Observations) {
         let tx=self.tx.clone();let local=self.config.source;
         let assisted=self.config.protected_tcp_peer.is_some();
         self.tasks.push(tokio::spawn(async move{
@@ -1612,6 +1644,7 @@ impl Engine {
                 let mut connect = std::pin::pin!(socket.connect(key));
                 let connect = std::future::poll_fn(|cx| {
                     let result = std::future::Future::poll(connect.as_mut(), cx);
+                    if !matches!(&result, std::task::Poll::Ready(Err(_))) { stats.mark(crate::round_counts::SYN); }
                     if !matches!(&result, std::task::Poll::Ready(Err(_)))
                         && let Some(id) = probe.take()
                     {
@@ -1623,7 +1656,11 @@ impl Engine {
                     .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"kernel TCP handshake deadline"))??;
                 prepare_system(&stream)?;Ok::<_,io::Error>(stream)
             }.await;
-            let message=match result{Ok(stream)=>Message::Connected(key,Some(generation),stream),Err(error)=>{
+            let message=match result{Ok(stream)=>{
+                stats.mark(crate::round_counts::RESPONSE);
+                Message::Connected(key,Some(generation),stream)
+            },Err(error)=>{
+                if error.kind() == io::ErrorKind::TimedOut { stats.mark(crate::round_counts::TIMEOUT); }
                 reject_probe(key, probe, "kernel_connect", error.raw_os_error());
                 Message::ConnectFailed(key,generation,error.to_string())
             }};
@@ -1631,6 +1668,7 @@ impl Engine {
         }));
     }
     fn tick(&mut self) -> io::Result<()> {
+        self.round_counts.flush(false);
         self.tasks.retain(|task|!task.is_finished());
         let now = Instant::now();
         let coordinated = self.config.peer_reflexive || self.config.peer_ip.is_some();
@@ -1647,6 +1685,7 @@ impl Engine {
                 flow.created.elapsed() > Duration::from_secs(if coordinated {40} else {10})
             };
             if expired {
+                if flow.phase != Phase::Established { flow.stats.mark(crate::round_counts::TIMEOUT); }
                 if !self.config.server
                     && (!self.config.peer_reflexive || flow.phase == Phase::Established || self.flows.is_empty())
                 {
@@ -1661,6 +1700,7 @@ impl Engine {
                 && flow.retry_at.elapsed() > Duration::from_secs(2)
             {
                 if flow.retries >= if coordinated {18} else {3} {
+                    flow.stats.mark(crate::round_counts::TIMEOUT);
                     if !self.config.server && (!self.config.peer_reflexive || self.flows.is_empty()) {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,

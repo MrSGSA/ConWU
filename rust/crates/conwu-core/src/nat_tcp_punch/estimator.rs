@@ -608,6 +608,96 @@ pub fn rank_candidates_with_timing(
     if max_candidates == 0 {
         return Vec::new();
     }
+    let bounded = match regime {
+        NatRegime::BoundedRandom { min, max } => PortDomain::new(*min, *max),
+        _ => None,
+    };
+    let stale = bounded.is_some_and(|block| !block.contains(observation.p1)
+        || observation.p2.is_some_and(|p| !block.contains(p)));
+    if stale {
+        return rank_live_anchors(domain, observation, max_candidates, timing);
+    }
+    let mut priority = bracket_candidates(domain, observation, max_candidates, timing,
+        bounded, bounded.is_some());
+    let model = rank_model(domain, observation, regime, max_candidates, timing);
+    if priority.is_empty() { return model; }
+    // Two aligned stride intervals have only one interior lattice point.
+    // Keep it first even if the helper submitted very close to an anchor.
+    if bracket_stride_span(domain, observation, regime) == Some(2) && let Some(&interior) = model.first() {
+        priority.retain(|p| *p != interior);
+        priority.insert(0, interior);
+        priority.truncate(max_candidates);
+    }
+    for port in model {
+        if priority.len() >= max_candidates { break; }
+        if !priority.contains(&port) { priority.push(port); }
+    }
+    priority
+}
+
+fn bracket_candidates(
+    domain: PortDomain, observation: MappingObservation, limit: usize,
+    timing: Option<BurstTiming>, block: Option<PortDomain>, allow_midpoint: bool,
+) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let mut add = |port: u16| {
+        if port >= 1024 && port != observation.p1 && observation.p2 != Some(port)
+            && block.is_none_or(|b| b.contains(port)) && ports.len() < limit && !ports.contains(&port)
+        {
+            ports.push(port);
+        }
+    };
+    let head = i64::from(observation.p1);
+    if let Some(tail) = observation.p2 {
+        let gap = domain.short_arc_diff(tail, observation.p1);
+        let alpha = timing.and_then(BurstTiming::alpha);
+        let weight = match alpha {
+            None if allow_midpoint => Some(0.5),
+            other => other.filter(|a| (0.0..=1.0).contains(a)),
+        };
+        if gap.abs() <= 16 && let Some(alpha) = weight {
+            let mut offset = (f64::from(gap) * alpha).round() as i64;
+            if gap.abs() >= 2 {
+                let tail = i64::from(gap);
+                offset = offset.clamp(tail.min(0) + 1, tail.max(0) - 1);
+            }
+            let center = head + offset;
+            for point in [center, center - 1, center + 1, head + i64::from(gap) / 2, center - 2, center + 2] {
+                add(domain.wrap_port(point));
+            }
+        }
+    }
+    ports
+}
+
+/// Use only this round's anchors after the warmup block has been invalidated.
+pub fn rank_live_anchors(
+    domain: PortDomain, observation: MappingObservation, limit: usize, timing: Option<BurstTiming>,
+) -> Vec<u16> {
+    let domain = if domain.contains(observation.p1) && observation.p2.is_none_or(|p| domain.contains(p)) {
+        domain
+    } else {
+        PortDomain::default()
+    };
+    let mut ports = bracket_candidates(domain, observation, limit, timing, None, true);
+    for distance in 1..=16 {
+        for anchor in [Some(observation.p1), observation.p2].into_iter().flatten() {
+            for offset in [-distance, distance] {
+                if ports.len() >= limit { return ports; }
+                let port = domain.wrap_port(i64::from(anchor) + offset);
+                if port >= 1024 && port != observation.p1 && Some(port) != observation.p2 && !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
+}
+
+fn rank_model(
+    domain: PortDomain, observation: MappingObservation, regime: &NatRegime,
+    max_candidates: usize, timing: Option<BurstTiming>,
+) -> Vec<u16> {
     let (beta, stride, residuals) = match regime {
         NatRegime::Sequential { beta } => (*beta, 1, &[0][..]),
         NatRegime::Strided {

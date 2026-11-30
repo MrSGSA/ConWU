@@ -268,6 +268,7 @@ impl MemberRequest {
     }
 }
 struct Participant {
+    host_ack_v1: bool,
     token: String,
     source: IpAddr,
     commitment: String,
@@ -281,6 +282,13 @@ struct Participant {
     direct_paths: Option<DirectPaths>,
 }
 struct Room {
+    log_id: uuid::Uuid,
+    generation: String,
+    logged_roles: [bool; 2],
+    logged_decisions: [Option<ForecastDecision>; 2],
+    logged_expiry: bool,
+    endpoint_changes: u8,
+    host_seen: bool,
     owner: Participant,
     guest: Option<Participant>,
     withdrawn_guest: Option<Participant>,
@@ -309,7 +317,28 @@ struct Room {
 }
 
 impl Room {
+    fn live(&self) -> bool {
+        self.expires > unix_seconds() && self.began.elapsed() < Duration::from_secs(300)
+    }
+
+    fn record_expiry(&mut self, events: &mut Vec<String>) {
+        let lifetime = self.prediction_window().unwrap_or(FIRST_CONTACT_LEAD + LATE_TOLERANCE);
+        if !self.logged_expiry && self.start.is_some_and(|start| start.elapsed() >= lifetime) {
+            events.push(self.event("round_expired"));
+            self.logged_expiry = true;
+        }
+    }
+    fn event(&self, stage: &str) -> String {
+        format!("首配协调 room={} generation={} round={} mode={} elapsedMs={} stage={stage}",
+            self.log_id, self.generation, self.round, self.mode, self.began.elapsed().as_millis())
+    }
+    fn requires_host_ack(&self) -> bool {
+        self.owner.host_ack_v1 && self.guest.as_ref().is_some_and(|g| g.host_ack_v1)
+    }
     fn clear_round(&mut self) {
+        self.logged_expiry = false;
+        self.logged_roles = [false; 2];
+        self.logged_decisions = Default::default();
         self.round = uuid::Uuid::nil();
         self.start = None;
         self.prediction = None;
@@ -467,6 +496,10 @@ impl Assist {
         Ok(())
     }
     pub fn request(&self, action: &str, input: &Value, source: IpAddr) -> Result<Value> {
+        self.request_logged(action, input, source, &mut Vec::new())
+    }
+
+    pub fn request_logged(&self, action: &str, input: &Value, source: IpAddr, events: &mut Vec<String>) -> Result<Value> {
         self.limit(source)?;
         let text = |k: &str| {
             input
@@ -488,7 +521,12 @@ impl Assist {
         let prediction = input["TcpPrediction"] == true;
         let mut rooms = self.rooms.lock().unwrap();
         rooms.retain(|_, r| {
-            r.expires > unix_seconds() && r.began.elapsed() < Duration::from_secs(300)
+            let live = r.live();
+            if !live {
+                r.record_expiry(events);
+                events.push(r.event("room_expired"));
+            }
+            live
         });
         if matches!(action, "create" | "create-retry") {
             let endpoint = text("Endpoint");
@@ -533,7 +571,15 @@ impl Assist {
                 }
             };
             let row = Room {
+                log_id: uuid::Uuid::new_v4(),
+                generation: String::new(),
+                logged_roles: Default::default(),
+                logged_decisions: Default::default(),
+                logged_expiry: false,
+                endpoint_changes: 0,
+                host_seen: false,
                 owner: Participant {
+                    host_ack_v1: input["HostAckV1"] == 1,
                     token: secret(),
                     source,
                     commitment: String::new(),
@@ -572,6 +618,7 @@ impl Assist {
                 prediction: None,
             };
             let result = room_state(&room, &row, &row.owner);
+            events.push(row.event("room_created"));
             rooms.insert(room, row);
             return Ok(result);
         }
@@ -609,6 +656,7 @@ impl Assist {
                     && r.raw_multi_supported
                     && input["RawMultiCandidate"] == true;
                 r.guest = Some(Participant {
+                    host_ack_v1: input["HostAckV1"] == 1,
                     token: secret(),
                     source,
                     commitment,
@@ -621,6 +669,12 @@ impl Assist {
                     forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
                     direct_paths: paths,
                 });
+                r.generation = conwu_core::id();
+                if r.requires_host_ack() {
+                    r.owner.ready = false;
+                    r.host_seen = false;
+                }
+                events.push(r.event("guest_joined"));
             }
             return Ok(room_state(&key, r, r.guest.as_ref().unwrap()));
         }
@@ -634,6 +688,10 @@ impl Assist {
         }
         let owner = c::eq(token.as_bytes(), r.owner.token.as_bytes());
         let guest_present = r.guest.is_some();
+        let gated = r.requires_host_ack();
+        let generation_matches = gated && r.guest.as_ref().is_some_and(|g|
+            input["HostAckFor"].as_str() == Some(r.generation.as_str()) && !g.endpoint.is_empty()
+                && input["AckEndpoint"].as_str() == Some(g.endpoint.as_str()));
         let ready = ready && (!owner || r.mode != "faketcp" || input["ReadyFor"].as_str().is_none_or(|endpoint| {
             !endpoint.is_empty() && r.guest.as_ref().is_some_and(|guest| guest.endpoint == endpoint)
         }));
@@ -655,15 +713,21 @@ impl Assist {
         ensure!(p.source == source, "辅助会话来源已变化");
         if input["Withdraw"] == true {
             ensure!(!owner, "只有申请方能撤回辅助申请");
+            r.record_expiry(events);
+            if gated && !r.owner.ready && r.start.is_none() {
+                events.push(r.event("withdraw_before_host_ack"));
+            }
+            events.push(r.event("guest_withdrawn"));
             let guest = r.guest.take().unwrap();
             r.clear_round();
             r.attempts = 0;
             r.raw_prediction_requested = false;
             r.raw_multi_requested = false;
-            if r.mode == "faketcp" {
+            if r.mode == "faketcp" || gated {
                 r.owner.ready = false;
                 if let Some(endpoint) = r.next_host_endpoint.take() {
                     r.owner.endpoint = endpoint;
+                    events.push(r.event("host_endpoint_refresh_applied"));
                 }
             }
             let reply = room_state(&key, r, &guest);
@@ -710,7 +774,7 @@ impl Assist {
             if raw_update.is_some() {
                 ensure!(r.raw_pair_roles_v1() && input.get("PredictionUpdate").is_none(),
                     "此会话未协商该首配预测方式");
-                ensure!(active, RawRoundExpired);
+                ensure!(active && (!gated || r.next_host_endpoint.is_none()), RawRoundExpired);
             } else {
                 ensure!(r.predicts() && active, "首次配对的端口预测轮次无效或过期");
             }
@@ -721,9 +785,27 @@ impl Assist {
             let window = supports_barrier.then(|| port_prediction::ForecastWindow {
                 now: Instant::now(), round_end: r.start.unwrap() + TCP_PREDICTION_TTL, attempt,
             });
+            let declaration = (update.can_burst, update.role_hint, update.dual.is_some());
             let result = port_prediction::RoomPrediction::update(
                 &mut r.prediction, if owner { 0 } else { 1 }, update, window,
             )?;
+            let slot = usize::from(!owner);
+            if !r.logged_roles[slot] {
+                r.logged_roles[slot] = true;
+                let side = if owner { "host_role" } else { "guest_role" };
+                events.push(r.event(&format!("{side} canBurst={} hint={:?} dual={}",
+                    declaration.0, declaration.1, declaration.2)));
+            }
+            if let Some(barrier) = &result.forecast_barrier {
+                let index = usize::from(barrier.attempt);
+                if r.logged_decisions[index].as_ref() != Some(&barrier.decision) {
+                    r.logged_decisions[index] = Some(barrier.decision);
+                    events.push(r.event(&format!("forecast_{:?} attempt={index}", barrier.decision)));
+                }
+            } else if r.logged_roles == [true; 2] && result.forecasts.is_none() && r.logged_decisions[0].is_none() {
+                r.logged_decisions[0] = Some(ForecastDecision::Ordinary);
+                events.push(r.event("ordinary_candidates"));
+            }
             let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
             let mut response = room_state(&key, r, participant);
             response["Prediction"] = json!(result);
@@ -742,6 +824,7 @@ impl Assist {
             .unwrap_or(false);
         if close {
             ensure!(owner, "只有主机能关闭会话");
+            events.push(r.event("room_closed"));
             let result = room_state(&key, r, &r.owner);
             rooms.remove(&key);
             return Ok(result);
@@ -752,10 +835,20 @@ impl Assist {
         }
         let endpoint = text("Endpoint");
         let offered = text("NextHostEndpoint");
+        let mut changed = false;
         if !offered.is_empty() {
-            ensure!(owner && r.mode == "faketcp" && endpoint.is_empty(), "只有 FakeTCP 主机可以更新后续配对入口");
+            if owner && !generation_matches && (gated || input.get("HostAckFor").is_some()) {
+                return Ok(room_state(&key, r, &r.owner));
+            }
+            ensure!(owner && (r.mode == "faketcp" || generation_matches) && endpoint.is_empty(),
+                "主机端点更新不属于当前申请");
             matches_source(&offered, source)?;
             if guest_present {
+                if gated && p.endpoint != offered && r.next_host_endpoint.as_ref() != Some(&offered) {
+                    ensure!(r.endpoint_changes < 2, "主机公网端点持续变化，已达本次邀请刷新上限");
+                    r.endpoint_changes += 1;
+                    changed = true;
+                }
                 r.next_host_endpoint = (p.endpoint != offered).then_some(offered);
             } else {
                 p.endpoint = offered;
@@ -769,7 +862,15 @@ impl Assist {
             );
             p.endpoint = endpoint;
         }
-        p.ready = ready;
+        let acknowledged = owner && gated && generation_matches && ready && !p.ready;
+        if !owner || !gated || generation_matches {
+            p.ready = ready;
+        }
+        if changed { events.push(r.event("host_endpoint_refresh_pending")); }
+        if acknowledged { events.push(r.event("host_confirmed")); }
+        if owner && gated && !r.host_seen && r.guest.as_ref().is_some_and(|g| !g.endpoint.is_empty()) {
+            r.host_seen = true;
+        }
         // Only the current expired schedule can be replaced. Both peers may
         // report it concurrently; a delayed report must not replace a new one.
         let round_lifetime = r.prediction_window().unwrap_or(FIRST_CONTACT_LEAD + LATE_TOLERANCE);
@@ -777,6 +878,7 @@ impl Assist {
             && r.start.is_some_and(|t| t.elapsed() > round_lifetime)
         {
             ensure!(r.attempts <= PAIRING_RETRIES, "协调探测连续过期，请重新生成直连码");
+            r.record_expiry(events);
             r.clear_round();
         }
         if let Some(value) = input.get("RetryMimicRound") {
@@ -793,6 +895,9 @@ impl Assist {
                     ensure!(r.rotate_mimic_endpoint, "主机未声明支持更新 Mimic 从机端点");
                     let endpoint = endpoint.as_str().context("从机新映射无效")?;
                     matches_source(endpoint, source)?;
+                    if gated && r.guest.as_ref().is_some_and(|g| g.endpoint != endpoint) {
+                        r.owner.ready = false;
+                    }
                     r.guest.as_mut().unwrap().endpoint = endpoint.to_owned();
                 }
                 r.clear_round();
@@ -800,6 +905,7 @@ impl Assist {
         }
         if r.start.is_none()
             && r.owner.ready
+            && (!gated || r.next_host_endpoint.is_none())
             && !r.owner.endpoint.is_empty()
             && r.guest
                 .as_ref()
@@ -808,6 +914,7 @@ impl Assist {
             r.round = uuid::Uuid::new_v4();
             r.start = Some(Instant::now());
             r.attempts += 1;
+            events.push(r.event("round_started"));
         }
         Ok(room_state(
             &key,
@@ -1021,7 +1128,20 @@ impl Assist {
     }
     pub fn status(&self) -> Value {
         let rooms = self.rooms.lock().unwrap();
-        json!({"waiting":rooms.values().filter(|r|r.start.is_none()).count(),"scheduled":rooms.values().filter(|r|r.start.is_some()).count()})
+        let live = rooms.values().filter(|room| room.live());
+        json!({"waiting":live.clone().filter(|r| r.start.is_none()).count(),
+               "scheduled":live.filter(|r| r.start.is_some()).count()})
+    }
+
+    pub fn expire_rooms(&self) -> Vec<String> {
+        let mut events = Vec::new();
+        self.rooms.lock().unwrap().retain(|_, room| {
+            room.record_expiry(&mut events);
+            if room.live() { return true; }
+            events.push(room.event("room_expired"));
+            false
+        });
+        events
     }
 }
 fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
@@ -1036,6 +1156,13 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
         "RawHostPort":r.raw_host_port,"RawGuestReady":r.raw_guest_ready,"ProbePlan":r.probe,"ProbeHash":r.probe_hash,"ShortCode":r.probe.is_some()});
     if dynamic {
         state["RawPairRoles"] = json!(1);
+    }
+    if r.requires_host_ack() {
+        state["HostAckV1"] = json!(1);
+        state["GuestGeneration"] = json!(r.generation);
+        state["HostEndpointChanging"] = json!(r.next_host_endpoint.is_some());
+        state["HostConfirmed"] = json!(r.owner.ready);
+        state["HostSeen"] = json!(r.host_seen);
     }
     if r.forecast_barrier_v1() {
         state[FORECAST_CAPABILITY] = json!(1);
@@ -2153,6 +2280,11 @@ impl Client {
             "辅助会话绑定无效"
         );
         let expires = result["Expires"].as_i64().unwrap_or(0);
+        if result["HostAckV1"] == 1 {
+            ensure!(result["GuestGeneration"].as_str().is_some_and(conwu_core::valid_id)
+                && result["HostEndpointChanging"].is_boolean() && result["HostConfirmed"].is_boolean(),
+                "协调申请代次或主机就绪状态无效");
+        }
         ensure!(
             expires > unix_seconds() && expires <= unix_seconds() + 305,
             "辅助会话已过期"

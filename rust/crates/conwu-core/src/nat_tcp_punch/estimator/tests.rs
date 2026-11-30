@@ -9,6 +9,23 @@ const ROUND: MappingObservation = MappingObservation {
     p2: None,
 };
 
+#[test]
+fn hotspot_realtime_anchors_precede_cached_block() {
+    let block = NatRegime::BoundedRandom { min: 23788, max: 23830 };
+    let timing = Some(BurstTiming { first_us: 0, middle_us: 530, last_us: 1000 });
+    let rank = |head, tail| rank_candidates_with_timing(PortDomain::default(),
+        MappingObservation { p1: head, p2: Some(tail), ..ROUND }, &block, 15, timing);
+    assert_eq!(rank(23810, 23812)[0], 23811);
+    assert_eq!(rank(23812, 23810)[0], 23811);
+    for (head, tail) in [(23710, 23600), (23787, 23790), (10077, 10078)] {
+        let ports = rank(head, tail);
+        assert_eq!(ports.iter().collect::<BTreeSet<_>>().len(), 15);
+        for anchor in [head, tail] {
+            assert!(ports[..5].iter().any(|port| port.abs_diff(anchor) <= 2));
+        }
+    }
+}
+
 fn paired(gap: u16, p1: u16, mapped_delta: i32) -> MappingObservation {
     let p2 = PortDomain::default().wrap_port(i64::from(p1) + i64::from(mapped_delta));
     MappingObservation {

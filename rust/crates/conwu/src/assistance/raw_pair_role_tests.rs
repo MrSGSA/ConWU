@@ -1,6 +1,117 @@
 use super::*;
 
 #[test]
+fn six_attempts_require_fresh_host_ack_for_every_carrier() -> Result<()> {
+    for mode in ["faketcp", "phantun", "mimic", "tcpraw", "tcp", "https"] {
+        let service = Assist::default();
+        let owner = "192.0.2.1".parse()?;
+        let peer = "198.51.100.1".parse()?;
+        let plan = ProbePlan::new(mode, "192.0.2.2:3478".parse()?);
+        let hash = plan.hash()?;
+        let mut events = Vec::new();
+        let host = service.request_logged("create", &json!({"HostAckV1":1,"Endpoint":"192.0.2.1:48000",
+            "HostRoom":"123456","Mode":mode,"Commitment":"A".repeat(64),"ProbePlan":plan,"ProbeHash":hash}),
+            owner, &mut events)?;
+        let key = host["Room"].as_str().unwrap();
+        let address = "198.51.100.1:48484";
+        let mut prior = String::new();
+        let mut rounds = std::collections::HashSet::new();
+        for attempt in 0..6 {
+            let guest = service.request_logged("join", &json!({"Code":key,"Mode":mode,"HostAckV1":1,
+                "RequestId":conwu_core::id(),"Commitment":"B".repeat(64)}),peer,&mut events)?;
+            let ready = json!({"Token":guest["Token"],"Ready":true,"Endpoint":address,"ProbeHash":hash});
+            let ack = |g: &str| json!({"Token":host["Token"],"Ready":true,"ReadyFor":address,"HostAckFor":g,"AckEndpoint":address});
+            let pending = service.request_logged(key, &ready, peer, &mut events)?;
+            assert_eq!(pending["HostConfirmed"], false);
+            let stale = service.request_logged(key,&ack(&prior),owner,&mut events)?;
+            assert_eq!(stale["Round"], uuid::Uuid::nil().to_string());
+            prior = guest["GuestGeneration"].as_str().unwrap().into();
+            let confirmed = service.request_logged(key,&ack(&prior),owner,&mut events)?;
+            let from_guest = service.request_logged(key,&ready,peer,&mut events)?;
+            assert_eq!(confirmed["Round"],from_guest["Round"]);
+            assert_eq!(confirmed["HostConfirmed"],true);
+            assert!(rounds.insert(confirmed["Round"].as_str().unwrap().to_owned()));
+            if attempt < 5 {
+                service.rooms.lock().unwrap().get_mut(key).unwrap().start = Some(Instant::now() - Duration::from_secs(70));
+            }
+            service.request_logged(key,&json!({"Token":guest["Token"],"Withdraw":true}),peer,&mut events)?;
+        }
+        assert_eq!(events.iter().filter(|s| s.ends_with("stage=round_expired")).count(),5);
+        assert_eq!(events.iter().filter(|s| s.ends_with("stage=round_started")).count(),6);
+        assert_eq!(events.iter().filter(|s| s.ends_with("stage=host_confirmed")).count(),6);
+        assert!(events.iter().all(|s| !s.contains(host["Token"].as_str().unwrap())
+            && !s.contains(&format!("room={key} "))));
+        let absent = service.request_logged("join", &json!({"Code":key,"Mode":mode,"HostAckV1":1,
+            "RequestId":conwu_core::id(),"Commitment":"C".repeat(64)}),peer,&mut events)?;
+        let pending = service.request_logged(key,&json!({"Token":absent["Token"],"Endpoint":address,
+            "Ready":true,"ProbeHash":hash}),peer,&mut events)?;
+        assert_eq!(pending["Round"], uuid::Uuid::nil().to_string());
+        let _ = service.request_logged(key,&json!({"Token":absent["Token"],"Withdraw":true}),peer,&mut events)?;
+        assert_eq!(events.iter().filter(|s| s.ends_with("stage=withdraw_before_host_ack")).count(), 1);
+        service.rooms.lock().unwrap().get_mut(key).unwrap().expires = unix_seconds() - 1;
+        assert_eq!(service.status()["waiting"], 0);
+        assert_eq!(service.expire_rooms().len(), 1);
+        assert!(service.expire_rooms().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn hosts_without_a_negotiated_generation_keep_legacy_scheduling() -> Result<()> {
+    for mode in ["tcp","https","phantun","mimic","tcpraw","faketcp"] {
+        for (host_support,guest_support) in [(false,true),(true,false),(false,false)] {
+            let service = Assist::default();
+            let owner = "192.0.2.1".parse()?;
+            let peer = "198.51.100.1".parse()?;
+            let mut create = json!({"Endpoint":"192.0.2.1:48000","HostRoom":"123456",
+                "Mode":mode,"Commitment":"A".repeat(64),"Ready":false});
+            if host_support { create["HostAckV1"] = json!(1); }
+            let host = service.request("create", &create, owner)?;
+            let room = host["Room"].as_str().unwrap();
+            let mut join = json!({"Code":room,"Mode":mode,"Commitment":"B".repeat(64),"RequestId":conwu_core::id()});
+            if guest_support { join["HostAckV1"] = json!(1); }
+            let guest = service.request("join",&join,peer)?;
+            assert!(guest.get("HostAckV1").is_none() && guest.get("GuestGeneration").is_none());
+            let peer_endpoint = "198.51.100.1:48484";
+            service.request(room,&json!({"Token":guest["Token"],"Endpoint":peer_endpoint,"Ready":true}),peer)?;
+            let scheduled = service.request(room,&json!({"Token":host["Token"],"ReadyFor":peer_endpoint,"Ready":true}),owner)?;
+            assert_ne!(scheduled["Round"],uuid::Uuid::nil().to_string());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn late_endpoint_refresh_cannot_change_a_new_guest_or_exhaust_its_budget() -> Result<()> {
+    let service = Assist::default();
+    let owner = "192.0.2.1".parse()?;
+    let peer = "198.51.100.1".parse()?;
+    let host = service.request("create", &json!({"HostAckV1":1,"Endpoint":"192.0.2.1:48000",
+        "HostRoom":"123456","Mode":"phantun","Commitment":"A".repeat(64)}),owner)?;
+    let room = host["Room"].as_str().unwrap();
+    let join = || service.request("join",&json!({"Code":room,"Mode":"phantun","Commitment":"B".repeat(64),
+        "RequestId":conwu_core::id(),"HostAckV1":1}),peer);
+    let address = "198.51.100.1:48484";
+    let register = |g: &Value| service.request(room,&json!({"Token":g["Token"],"Endpoint":address}),peer);
+    let change = |g: &Value, port| service.request(room,&json!({"Token":host["Token"],"Ready":false,
+        "HostAckFor":g["GuestGeneration"],"AckEndpoint":address,"NextHostEndpoint":format!("192.0.2.1:{port}")}),owner);
+    let withdraw = |g: &Value| service.request(room,&json!({"Token":g["Token"],"Withdraw":true}),peer);
+    let old = join()?;
+    register(&old)?;
+    assert_eq!(change(&old,48101)?["HostEndpointChanging"],true);
+    assert_eq!(change(&old,48101)?["HostEndpointChanging"],true);
+    assert_eq!(withdraw(&old)?["HostEndpoint"],"192.0.2.1:48101");
+    change(&old,48102)?;
+    let new = join()?;
+    register(&new)?;
+    assert_eq!(change(&old,48102)?["HostEndpointChanging"],false);
+    change(&new,48102)?;
+    assert!(change(&new,48103).is_err());
+    assert_eq!(withdraw(&new)?["HostEndpoint"],"192.0.2.1:48102");
+    Ok(())
+}
+
+#[test]
 fn probe_hashes_match_the_160n_wire_format() -> Result<()> {
     let observer = "192.0.2.2:3478".parse()?;
     for (mode, hash) in [

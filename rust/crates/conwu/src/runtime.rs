@@ -179,7 +179,7 @@ impl std::fmt::Display for FirstContact {
             Self::NoReply { mode, prediction: true } => write!(f, "{mode} 端口预测重试未收到主机回复"),
             Self::NoReply { mode, prediction: false } => write!(f, "协调已同步，{mode} 首次配对未收到主机回复"),
             Self::TryPrediction => f.write_str("普通双向探测未收到回复，可使用主机端口预测重试"),
-            Self::HostPortChanged => f.write_str("FakeTCP 首次配对期间主机公网端口已变化，协调入口已更新"),
+            Self::HostPortChanged => f.write_str("首次配对期间主机公网端口已变化，正在刷新协调入口"),
             Self::RetryGuestStun => f.write_str("从机 TCP STUN 映射已失效，需要重新登记"),
             Self::NativeNoReply => f.write_str("首次配对的 TCP 探测未建立直连"),
             Self::RetryRound => f.write_str("本轮双向探测未建立直连"),
@@ -1887,6 +1887,7 @@ impl Engine {
         }
         if raw_tcp_mode(mode) && automatic && probe.is_some() { create["RawPairRoles"] = json!(1); }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
+        create["HostAckV1"] = json!(1);
         let (state, retries) = client.create_pair_room(create).await?;
         if direct_paths.as_ref().is_some_and(|paths| paths.ipv6.is_some()) {
             let _ = client.register_ipv6(&state, native_port).await;
@@ -1933,8 +1934,12 @@ impl Engine {
         let id = id.to_owned();
         let transport_stop = running.cancel.clone();
         self.tracker.spawn(async move {
-            let source = same_source.map(|path| path.local);
             let key = state["Room"].as_str().unwrap().to_owned();
+            let mut ack_for: Option<(String, SocketAddr)> = None;
+            let mut endpoint = endpoint;
+            let mut reported_change = None;
+            let mut drift_checks = 0;
+            let mut poll_failures = 0u32;
             let mut prior = uuid::Uuid::nil();
             let mut prior_started = Instant::now();
             let mut retry = String::new();
@@ -1947,6 +1952,7 @@ impl Engine {
             let mut previous_mimic = None;
             loop {
                 if state["Expires"].as_i64().unwrap_or(0) <= unix_seconds() {
+                    engine.pair_log("INFO", "首配主机结束 reason=invitation_expired".into());
                     break;
                 }
                 // Once the direct pairing has reached the commitment reveal,
@@ -1954,6 +1960,7 @@ impl Engine {
                 if engine.rooms.lock().unwrap().get(&id)
                     .is_none_or(|(host, _)| !host.state.guest_public.is_empty())
                 {
+                    engine.pair_log("INFO", "首配主机结束 reason=room_removed_or_commitment_revealed".into());
                     break;
                 }
                 let mapping = if native_prepare {
@@ -1970,22 +1977,98 @@ impl Engine {
                 let ready = !native_prepare || prepared.is_some();
                 let ready_for = prepared.map(|peer: SocketAddr| peer.to_string()).unwrap_or_default();
                 let mut input = json!({"Token":state["Token"],"Ready":ready,"ReadyFor":ready_for,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
-                let offered = mapping.as_ref().filter(|_| follow_mapping).and_then(|m| m.observed_endpoint());
+                if let Some((generation, guest)) = &ack_for {
+                    input["HostAckFor"] = json!(generation);
+                    input["AckEndpoint"] = json!(guest);
+                    let listening = state["Mode"].as_str().is_some_and(|mode| {
+                        engine.listeners.lock().unwrap().get(&(mode.to_owned(), native_port))
+                            .is_some_and(|listener| !listener.cancel.is_cancelled() && !listener.finished.is_cancelled())
+                    });
+                    if !listening { input["Ready"] = json!(false); }
+                    if automatic && let Some(previous) = same_source {
+                        let mut live = if follow_mapping {
+                            mapping.as_ref().and_then(|m| Some(discovery::TcpAddresses {
+                                local: m.local, mapped: m.observed_endpoint()?, observer: m.observer?,
+                            }))
+                        } else { *running.observed_tcp.read().unwrap() };
+                        live = live.filter(|p| p.local.port() == native_port && p.observer == previous.observer);
+                        let current_endpoint = live.map(|p| p.mapped);
+                        if current_endpoint != endpoint && (reported_change.is_none() || current_endpoint != reported_change) {
+                            if drift_checks == 2 {
+                                engine.pair_log("WARN", "主机端点持续漂移：两次刷新已用尽，结束邀请".into());
+                                break;
+                            }
+                            drift_checks += 1;
+                            engine.pair_log("INFO", format!("主机端点漂移 generation={generation} refresh={drift_checks}/2"));
+                            let refresh = async {
+                                if follow_mapping {
+                                    let m = mapping.as_ref().context("FakeTCP 同源接收器已退出")?;
+                                    return Ok(discovery::TcpAddresses { local: m.local, mapped: m.refresh().await?,
+                                        observer: m.observer.context("FakeTCP 缺少同源观察器")? });
+                                }
+                                let mut observation = running.tcp_observation.lock().await;
+                                let config = running.config.read().unwrap().clone();
+                                let fresh = discovery::refresh_or_observe_tcp(observation.take(), native_port,
+                                    &config.settings.tcp_stun, &engine, config.settings.mode()?, same_source.map(|p| p.observer)).await?;
+                                let addresses = fresh.addresses();
+                                *observation = Some(fresh);
+                                Ok::<_, anyhow::Error>(addresses)
+                            };
+                            live = tokio::select! {
+                                _ = stop.cancelled() => break,
+                                result = tokio::time::timeout(Duration::from_secs(3), refresh) => result.ok().and_then(Result::ok),
+                            };
+                            if !follow_mapping { *running.observed_tcp.write().unwrap() = live; }
+                        }
+                        if let Some(path) = live.filter(|p| p.local.port() == native_port
+                            && same_source.is_some_and(|old| old.observer == p.observer)) {
+                            same_source = Some(path);
+                            if Some(path.mapped) != endpoint {
+                                if endpoint.is_some_and(|registered| registered.ip() != path.mapped.ip()) {
+                                    engine.pair_log("WARN", format!("首配主机结束 generation={generation} reason=public_ip_changed，请重新生成直连码"));
+                                    break;
+                                }
+                                input["NextHostEndpoint"] = json!(path.mapped);
+                                input["Ready"] = json!(false);
+                                reported_change = Some(path.mapped);
+                            }
+                        } else { input["Ready"] = json!(false); }
+                    }
+                }
+                let offered = mapping.as_ref().filter(|_| follow_mapping && ack_for.is_none()).and_then(|m| m.observed_endpoint());
                 if let Some(offered) = offered {
                     input["NextHostEndpoint"] = json!(offered);
                 }
                 let sent = Instant::now();
                 let updated = tokio::select! {_=stop.cancelled()=>break,r=client.room(&key,&input)=>r};
                 let round_trip = sent.elapsed();
-                if let Ok(updated) = updated {
+                if let Ok(mut updated) = updated {
+                    poll_failures = 0;
                     let matching = ["Room", "Token", "HostRoom", "Commitment", "Mode", "ProbePlan", "ProbeHash"]
                         .iter().all(|k| updated[*k] == state[*k]);
-                    if !matching { break; }
+                    if !matching { engine.pair_log("WARN", "首配主机结束 reason=room_binding_changed".into()); break; }
                     let reported = updated["HostEndpoint"].as_str().and_then(|s| s.parse::<SocketAddr>().ok());
-                    if reported != endpoint && !(follow_mapping && reported.zip(endpoint).is_some_and(|(next, old)| next.ip() == old.ip())) { break; }
+                    if reported_change.is_some() && reported == reported_change || follow_mapping && ack_for.is_none()
+                        && reported.zip(endpoint).is_some_and(|(new, old)| new.ip() == old.ip()) {
+                        endpoint = reported;
+                        reported_change = None;
+                    }
+                    if reported != endpoint && !(follow_mapping && reported.zip(endpoint).is_some_and(|(next, old)| next.ip() == old.ip())) {
+                        engine.pair_log("WARN", "建网轮询结束：登记端点与本机观测不一致".into());
+                        break;
+                    }
                     let guest = updated["GuestEndpoint"].as_str()
                         .and_then(|s| crate::assistance::candidate(s).ok());
-                    if guest != guest_endpoint {
+                    let next_ack = updated["GuestGeneration"].as_str().filter(|s| conwu_core::valid_id(s))
+                        .zip(guest).map(|(s, endpoint)| (s.to_owned(), endpoint));
+                    let generation_changed = next_ack != ack_for;
+                    if generation_changed {
+                        if let Some((generation, _)) = &next_ack {
+                            engine.pair_log("INFO", format!("首配主机看到申请 generation={generation}"));
+                        }
+                        ack_for = next_ack;
+                    }
+                    if guest != guest_endpoint || generation_changed {
                         guest_endpoint = guest;
                         prepared = None;
                         prepare_error_reported = false;
@@ -2045,25 +2128,42 @@ impl Engine {
                                 let transport_stop = transport_stop.clone();
                                 let client = client.clone();
                                 let running = running.clone();
-                                let prediction = prediction.filter(|_| updated["TcpPrediction"] == true);
+                                let source = same_source.map(|path| path.local);
+                                let prediction = prediction.and_then(|old| {
+                                    if updated["TcpPrediction"] != true { return None; }
+                                    if updated["HostAckV1"] != 1 { return Some(old); }
+                                    same_source.and_then(|p| tcp_prediction::ObservedPath::new(p.local, p.mapped, p.observer))
+                                });
                                 let raw_roles = tcp_prediction::raw_pair_roles(&updated);
+                                updated["LocalPathSummary"] = json!({
+                                    "role":"host", "localLan":direct_paths.as_ref().map(|p| p.lan.len()),
+                                    "localIpv6":direct_paths.as_ref().map(|p| usize::from(p.ipv6.is_some())),
+                                    "localIpv4":usize::from(endpoint.is_some()), "registeredIpv4":usize::from(reported.is_some()),
+                                    "registeredLan":updated["HostPaths"]["Lan"].as_array().map(Vec::len),
+                                    "registeredIpv6":updated["HostPaths"].as_object().map(|_| usize::from(updated["HostPaths"]["Ipv6"].is_string())),
+                                    "attemptedLan":0,"attemptedIpv6":0,"reason":"passive_listener"
+                                });
                                 let mimic_pair = updated["Mode"] == "mimic" && (updated["RawMultiCandidate"] == true || raw_roles);
                                 let task = engine.tracker.spawn(async move {
                                     tokio::select! {_=token.cancelled()=>return,_=tokio::time::sleep(delay)=>{}}
+                                    updated["LocalPathSummary"]["attemptedIpv4"] = json!(1);
+                                    host.pair_log("INFO", format!("首配主机启动 round={round} generation={} {}",
+                                        updated["GuestGeneration"].as_str().unwrap_or("legacy"), direct_paths::summary_fields(&updated["LocalPathSummary"])));
                                     if raw_roles || updated["RawHostPrediction"] == true {
                                         let result = tokio::select! {
                                             _=token.cancelled()=>return,
                                             result=host.raw_pair_probe(&task_id, peer, &client, &updated, round, same_source, &token)=>result,
                                         };
                                         if let Err(error) = result {
-                                            tracing::debug!(reason = %crate::logging::redact(&error.to_string()), "原始 TCP 首次配对预测未完成");
+                                            host.pair_log("WARN", format!("首配主机 round={round} 预测结束：{}",
+                                                crate::logging::redact(&error.to_string())));
                                         }
                                         return;
                                     }
                                     let deadline = tokio::time::Instant::now() + coordinated_first_contact(&updated);
                                     let ordinary = tokio::select! {
                                         _=token.cancelled()=>return,
-                                        result=tokio::time::timeout_at(deadline, host.punch_unpaired(&task_id,peer,source))=>result,
+                                        result=tokio::time::timeout_at(deadline, host.punch_unpaired_round(&task_id,peer,source,round))=>result,
                                     };
                                     if let Some(path) = prediction
                                         && match ordinary { Err(_) => true, Ok(Err(ref error)) => error.is::<transport::TcpOpenError>(), _ => false }
@@ -2103,13 +2203,21 @@ impl Engine {
                                 }
                             }
                         }
-                        Err(_) => break,
+                        Err(e) => { engine.pair_log("WARN", format!("建网调度无效：{e}")); break; }
                         _ => {}
+                    }
+                } else {
+                    poll_failures = poll_failures.saturating_add(1);
+                    if poll_failures.is_power_of_two() {
+                        engine.pair_log("WARN", format!("建网轮询连续失败次数={poll_failures}"));
                     }
                 }
                 tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(400))=>{}}
             }
             probe_stop.cancel();
+            if stop.is_cancelled() {
+                engine.pair_log("INFO", format!("首配主机结束 round={prior} reason=invitation_cancelled"));
+            }
             let _ = client.room(&key,&json!({"Token":state["Token"],"Close":true})).await;
         });
         Ok(())
@@ -2119,6 +2227,12 @@ impl Engine {
         id: &str,
         endpoint: SocketAddr,
         source: Option<SocketAddr>,
+    ) -> Result<()> {
+        self.punch_unpaired_round(id, endpoint, source, uuid::Uuid::nil()).await
+    }
+
+    async fn punch_unpaired_round(
+        self: &Arc<Self>, id: &str, endpoint: SocketAddr, source: Option<SocketAddr>, round: uuid::Uuid,
     ) -> Result<()> {
         let running = self.current(id).context("网络已移除")?;
         let n = running.config.read().unwrap().clone();
@@ -2153,7 +2267,8 @@ impl Engine {
                     .get(&n.settings.listen_port)
                     .cloned()
                     .context("FakeTCP 同源接收器未就绪")?;
-                mapping.punch(endpoint, false, &[], false).await?;
+                let attachment = mapping.prepare_worker(endpoint, false, false, false, Some(round)).await?;
+                mapping.start_punch(endpoint, &[], &attachment).await?;
                 return Ok(());
             }
             let control = self
@@ -2163,9 +2278,16 @@ impl Engine {
                 .get(&(mode.to_owned(), n.settings.listen_port))
                 .cloned()
                 .context("此原始承载尚无同步探测控制句柄")?;
-            control.punch(endpoint, &[]).await?;
+            control.round_punch(endpoint, round).await?;
         }
         Ok(())
+    }
+    fn pair_log(&self, level: &str, text: String) {
+        let event = Event::Log { level: level.into(), text };
+        if let Err(mpsc::error::TrySendError::Full(event)) = self.events.try_send(event) {
+            let events = self.events.clone();
+            self.tracker.spawn(async move { let _ = events.send(event).await; });
+        }
     }
     async fn network_loop(self: Arc<Self>, running: Arc<Running>, adapter: Arc<dyn Adapter>) {
         const ADAPTER_BATCH: usize = 64;
@@ -3269,6 +3391,7 @@ impl Engine {
             });
             if raw_retry { input["RawPairRoles"] = json!(1); }
             input[crate::assistance::FORECAST_CAPABILITY] = json!(1);
+            input["HostAckV1"] = json!(1);
             if conwu_core::code::supports_coordinated_direct_paths(&code.mode) {
                 input["DirectPaths"] = json!(1);
                 input["LanEndpoints"] = json!([]);
@@ -3400,7 +3523,7 @@ impl Engine {
                 trace.socket(attempt, observed.local, target, "candidate_started", None);
                 let trial = async {
                     let mut pipe = tokio::time::timeout(if legacy { wait } else { RAW_CANDIDATE_HELPER_WAIT },
-                        observed.candidate_pipe(self, mode, target, one_candidate && !learned, stop)).await??;
+                        observed.candidate_pipe(self, mode, target, one_candidate && !learned, stop, trace.round())).await??;
                     trace.socket(attempt, observed.local, target, "bridge_ready", None);
                     let mut request = request.clone();
                     let (deadline, retry) = if learned || native_learning {
@@ -3491,7 +3614,7 @@ impl Engine {
         trace.stage("registered_candidate");
         let result = async {
             if punch_registered {
-                prepared.control.punch(registered, &[]).await?;
+                prepared.control.round_punch(registered, trace.round()).await?;
                 trace.socket(attempt, prepared.control.source, registered, "punch_queued", None);
             }
             let mut request = request.clone();
@@ -3527,7 +3650,7 @@ impl Engine {
                         for candidate in &candidates {
                             if *candidate != registered {
                                 allowed.push(*candidate);
-                                prepared.control.punch(*candidate, &[]).await?;
+                                prepared.control.round_punch(*candidate, trace.round()).await?;
                                 trace.socket(attempt, prepared.control.source, *candidate, "punch_queued", None);
                             }
                         }
@@ -3651,9 +3774,35 @@ impl Engine {
         // XDP initialization already has its own 45-second bound. The first
         // contact must allow that setup plus the bounded pairing RPC to finish.
         let initial_limit = if cfg!(windows) && code.mode == "mimic" { 55 } else { 8 };
-        let preferred = if let (Some(paths), Some((_, state))) = (&direct_paths, assistance) {
-            self.pair_direct_paths(&code.mode, state, paths, &request, stop).await
-        } else { None };
+        let attempted = Default::default();
+        let (preferred, local_sources) = if let (Some(paths), Some((_, state))) = (&direct_paths, assistance) {
+            let tiers = paths.dial_tiers(state["SharedLan"] == true);
+            let local = tiers.each_ref().map(|tier| tier.iter().map(|(_, source)| source.ip())
+                .collect::<std::collections::BTreeSet<_>>().len());
+            (self.pair_direct_paths(&code.mode, state, paths, tiers, &request, stop, &attempted).await, Some(local))
+        } else { (None, None) };
+        let [lan, ipv6] = attempted.map(|n| n.into_inner());
+        let path_reason = |offered: usize, tried: usize, lan_tier: bool| {
+            if direct_paths.is_none() { "not_negotiated" }
+            else if offered == 0 { "no_candidate" }
+            else if tried != 0 { "attempted" }
+            else if lan_tier && assistance.is_some_and(|(_, s)| s["SharedLan"] != true) { "not_shared_lan" }
+            else if preferred.is_some() { "earlier_path_connected" } else { "no_eligible_route" }
+        };
+        let offered_lan = direct_paths.as_ref().map_or(0, |p| p.lan.len());
+        let offered_ipv6 = usize::from(direct_paths.as_ref().is_some_and(|p| p.ipv6.is_some()));
+        let mut path_summary = json!({"role":"guest","localEnumeration":"eligible_dial_sources",
+            "localLan":local_sources.map(|n| n[0]),"localIpv6":local_sources.map(|n| n[1]),
+            "registeredLan":assistance.and_then(|(_,s)| s["GuestPaths"]["Lan"].as_array()).map(Vec::len),
+            "registeredIpv6":assistance.and_then(|(_,s)| s["GuestPaths"].as_object())
+                .map(|paths| usize::from(paths.get("Ipv6").is_some_and(Value::is_string))),
+            "offeredLan":offered_lan,"offeredIpv6":offered_ipv6,"offeredIpv4":usize::from(ipv4_fallback),
+            "attemptedLan":lan,"attemptedIpv6":ipv6,"attemptedIpv4":0,
+            "lanReason":path_reason(offered_lan,lan,true),"ipv6Reason":path_reason(offered_ipv6,ipv6,false)});
+        let generation = assistance.and_then(|(_, state)| state["GuestGeneration"].as_str()).unwrap_or("legacy");
+        path_summary["ipv4Reason"] = json!(if preferred.is_some() { "earlier_path_connected" }
+            else if !ipv4_fallback { "no_candidate" } else { "pending" });
+        self.pair_log("INFO", format!("首配级联 generation={generation} {}", direct_paths::summary_fields(&path_summary)));
         let initial = if let Some((peer, pipe, ticket)) = preferred {
             target.endpoint = peer;
             Some(Ok(Ok((pipe, ticket))))
@@ -3667,6 +3816,9 @@ impl Engine {
                     std::env::var_os("CONWU_LAB_FORCE_ASSISTANCE").is_none(),
                     "实验强制验证协同准备分支"
                 );
+                path_summary["attemptedIpv4"] = json!(1);
+                path_summary["ipv4Reason"] = json!("direct_connect");
+                self.pair_log("INFO", format!("首配加入端 generation={generation} ipv4=direct_connect"));
                 let mut pipe = if stream_pair {
                     // The stream can outlive the invitation after approval.
                     transport::connect(&code.mode, target.endpoint, "", true, &self.cancel).await?
@@ -3785,16 +3937,32 @@ impl Engine {
                 if let Some((client, state)) = assistance {
                     let trace = candidate_log.as_ref().map(|log| log.trace.clone());
                     let endpoint = observed.mapped.to_string();
+                    path_summary["localIpv4"] = json!(1);
                     let room = state["Room"].as_str().unwrap();
                     let mut retry = String::new();
+                    let await_host = Instant::now();
                     let negotiate = async {
                         loop {
                             let input = json!({"Token":state["Token"],"Endpoint":endpoint,"Ready":true,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
                             let input = &input;
-                            let (update, round_trip) = retry_pair_step("同步双向探测", transient_signal, |_| async move {
+                            let (mut update, round_trip) = retry_pair_step("同步双向探测", transient_signal, |_| async move {
                                 let sent = Instant::now();
                                 Ok((client.room(room, input).await?, sent.elapsed()))
                             }).await?;
+                            if state["HostAckV1"] == 1 {
+                                ensure!(update["GuestGeneration"] == state["GuestGeneration"], "协调申请代次已改变");
+                                if update["HostEndpointChanging"] == true { return Err(FirstContact::HostPortChanged.into()); }
+                                if update["HostConfirmed"] == false {
+                                    let seen = update["HostSeen"] == true;
+                                    let budget = Duration::from_secs(if seen { 35 } else { 12 });
+                                    if await_host.elapsed() >= budget {
+                                        let reason = if seen { "host_prepare_timeout" } else { "host_ack_timeout" };
+                                        self.pair_log("WARN", format!("首配加入端 generation={generation} reason={reason}"));
+                                        if seen { anyhow::bail!("建网端在线，但未在等待期限内准备好入口"); }
+                                        anyhow::bail!("建网端未在预算内确认本次加入申请");
+                                    }
+                                }
+                            }
                             ensure!(
                                 [
                                     "Room",
@@ -3822,6 +3990,13 @@ impl Engine {
                                         _=stop.cancelled()=>anyhow::bail!("加入已取消"),
                                         _=tokio::time::sleep(delay)=>{}
                                     }
+                                    path_summary["attemptedIpv4"] = json!(1);
+                                    path_summary["registeredIpv4"] = json!(1);
+                                    path_summary["ipv4Reason"] = json!("coordinated_probe");
+                                    update["LocalPathSummary"] = path_summary.clone();
+                                    if let Some(trace) = &trace { trace.paths(Some(&path_summary)); }
+                                    self.pair_log("INFO", format!("首配加入端 round={round} generation={generation} {}",
+                                        direct_paths::summary_fields(&path_summary)));
                                     let phase = if raw_prediction { format!("已同步，正在等待 {} 主机端口预测", code.mode) }
                                         else { format!("已同步双向探测，正在尝试 {} 握手", code.mode) };
                                     self.guest_state(id,json!({"active":true,"owner":false,

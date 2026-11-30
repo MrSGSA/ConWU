@@ -2,7 +2,9 @@
 //! ownership lasts until confirmed child exit, including ambiguous IPC errors.
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "linux")]
-use std::{path::PathBuf, sync::OnceLock};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use crate::native_map::round_counts;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -104,6 +106,7 @@ enum Action {
     Stop,
 }
 pub struct Attachment {
+    pub(crate) round_stats: Arc<OnceLock<round_counts::Observations>>,
     queue: mpsc::Sender<Action>,
     pub cancel: CancellationToken,
     pub finished: CancellationToken,
@@ -184,27 +187,41 @@ impl Attachment {
         let pid = child.id().context("原生子进程未启动")?;
         let cancel = parent.child_token();
         let finished = CancellationToken::new();
+        #[cfg(windows)]
         let mut io_task = None;
         // The worker shuts down its receive thread during the Stop exchange.
         #[cfg(windows)]
         let broker_stop = CancellationToken::new();
         #[cfg(target_os = "linux")]
         let syn_sent = SynSubmission::default();
-        #[cfg(target_os = "linux")]
-        if let Some(stdout) = child.stdout.take() {
+        let round_stats = Arc::new(OnceLock::<round_counts::Observations>::new());
+        let reader = child.stdout.take().map(|stdout| {
             use tokio::io::{AsyncBufReadExt, BufReader};
+            #[cfg(target_os = "linux")]
             let sent = syn_sent.clone();
-            io_task = Some(tokio::spawn(async move {
+            let stats = round_stats.clone();
+            tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    #[cfg(target_os = "linux")]
                     if let Some(value) = line.strip_prefix("CONWU_NATIVE_SYN_SENT ")
                         && let Ok(submitted) = value.trim().parse()
                     {
                         sent.report(submitted);
+                        if let Some(row) = stats.get() { row.mark(round_counts::SYN); }
                     }
+                    let flag = match line.as_str() {
+                        #[cfg(target_os = "linux")]
+                        "CONWU_NATIVE_RESPONSE" => round_counts::RESPONSE,
+                        #[cfg(target_os = "linux")]
+                        "CONWU_NATIVE_RESET" => round_counts::RESET | round_counts::RESPONSE,
+                        "CONWU_NATIVE_TIMEOUT" => round_counts::TIMEOUT,
+                        _ => continue,
+                    };
+                    if let Some(row) = stats.get() { row.mark(flag); }
                 }
-            }));
-        }
+            })
+        });
         let setup = async {
             let mut io = server.accept(pid).await?;
             #[cfg(windows)]
@@ -236,12 +253,15 @@ impl Attachment {
                 broker_stop.cancel();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if let Some(task) = reader { let _ = task.await; }
+                #[cfg(windows)]
                 if let Some(task) = io_task { let _ = task.await; }
                 return Err(e);
             }
         };
         let (queue, mut actions) = mpsc::channel(16);
         let attachment = Arc::new(Self {
+            round_stats,
             queue,
             cancel: cancel.clone(),
             finished: finished.clone(),
@@ -309,6 +329,8 @@ impl Attachment {
             cancel.cancel();
             #[cfg(windows)]
             broker_stop.cancel();
+            if let Some(task) = reader { let _ = task.await; }
+            #[cfg(windows)]
             if let Some(task) = io_task { let _ = task.await; }
             #[cfg(windows)]
             crate::capture::retire(&descriptor);

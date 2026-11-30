@@ -6,9 +6,9 @@
 #include "native_so.h"
 #include "native_so_state.h"
 #include <memory>
+#include <cstdio>
 #ifdef STREAMLINK_LINUX
 #include <chrono>
-#include <cstdio>
 static unsigned long long GetTickCount64(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 #endif
 
@@ -52,6 +52,7 @@ void tick() {
     // This is the native share of the same Start deadline. Product path auth and
     // nomination must consume the remaining deadline, never get another 8 sec.
     if (!outer_complete && GetTickCount64()>=state->deadline()) {
+        std::puts("CONWU_NATIVE_TIMEOUT"); std::fflush(stdout);
         mylog(log_warn,"SO attempt expired before outer authentication\n"); myexit(74);
     }
     if (auto p=state->tick(GetTickCount64())) send(*p);
@@ -61,7 +62,10 @@ void tick() {
 bool native_so_receive() {
     if (!native_attachment_so()) return false;
     ensure();
-    if (!outer_complete && GetTickCount64()>=state->deadline()) { mylog(log_warn,"SO shared deadline exceeded\n"); myexit(74); }
+    if (!outer_complete && GetTickCount64()>=state->deadline()) {
+        std::puts("CONWU_NATIVE_TIMEOUT"); std::fflush(stdout);
+        mylog(log_warn,"SO shared deadline exceeded\n"); myexit(74);
+    }
     raw_info_t incoming; incoming.peek=true; char *payload=nullptr; int size=0;
     if (recv_raw0(incoming,payload,size)!=0) { discard_raw_packet(); return true; }
     const auto &r=incoming.recv_info; auto &s=shape.send_info;
@@ -79,6 +83,17 @@ bool native_so_receive() {
         s.dst_port=r.src_port;
         mylog(log_info,"SO tentative peer port learned; authentication still required\n");
     }
+#ifdef STREAMLINK_LINUX
+    static bool reported_response = false, reported_reset = false;
+    if (!outer_complete && !reported_response) {
+        reported_response = true;
+        std::puts("CONWU_NATIVE_RESPONSE"); std::fflush(stdout);
+    }
+    if (!outer_complete && (flags & 4) && !reported_reset) {
+        reported_reset = true;
+        std::puts("CONWU_NATIVE_RESET"); std::fflush(stdout);
+    }
+#endif
     if ((flags&4) && outer_complete) return false; // retain the legacy data-phase reset policy
     shape.recv_info=r;
     bool before=state->established();

@@ -6,6 +6,12 @@ const PAIR_PATH_WINDOW: Duration = Duration::from_secs(1);
 const MEMBER_PATH_WINDOW: Duration = Duration::from_secs(2);
 const FAKETCP_MEMBER_PATH_WINDOW: Duration = Duration::from_secs(3);
 
+pub(super) fn summary_fields(summary: &Value) -> String {
+    summary.as_object().into_iter().flatten()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>().join(" ")
+}
+
 pub(super) async fn coordinator_ipv6_route(service: &str) -> Option<IpAddr> {
     let endpoint = url::Url::parse(service).ok()?;
     let host = endpoint.host_str()?.trim_matches(['[', ']']);
@@ -16,9 +22,10 @@ pub(super) async fn coordinator_ipv6_route(service: &str) -> Option<IpAddr> {
     })
 }
 
+type DialTiers = [Vec<(SocketAddr, SocketAddr)>; 2];
+
 async fn connect<T, F>(
-    paths: &DirectPaths,
-    allow_lan: bool,
+    tiers: DialTiers,
     window: Duration,
     stop: &CancellationToken,
     attempt: impl Fn(SocketAddr, SocketAddr) -> F,
@@ -26,7 +33,7 @@ async fn connect<T, F>(
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    for candidates in paths.dial_tiers(allow_lan) {
+    for candidates in tiers {
         let tier = async {
             let mut pending = candidates
                 .into_iter()
@@ -116,12 +123,13 @@ impl Engine {
         mode: &str,
         state: &Value,
         paths: &DirectPaths,
+        tiers: DialTiers,
         request: &Request,
         stop: &CancellationToken,
+        attempted: &[std::sync::atomic::AtomicUsize; 2],
     ) -> Option<(SocketAddr, Pipe, pairing::Ticket)> {
         connect(
-            paths,
-            state["SharedLan"] == true,
+            tiers,
             if stream_mode(mode) {
                 PAIR_PATH_WINDOW
             } else {
@@ -129,6 +137,8 @@ impl Engine {
             },
             stop,
             |peer, source| async move {
+                let tier = usize::from(paths.ipv6 == Some(peer));
+                attempted[tier].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut pipe = if stream_mode(mode) {
                     let socket = transport::tcp_open_from(peer, source).await?;
                     transport::client_socket(mode, socket, "", true, &self.cancel).await?
@@ -191,8 +201,7 @@ impl Engine {
         };
         let window = if mode == "faketcp" { FAKETCP_MEMBER_PATH_WINDOW } else { MEMBER_PATH_WINDOW };
         let attempt = connect(
-            &paths,
-            true,
+            paths.dial_tiers(true),
             window,
             &request,
             |peer, source| async move {

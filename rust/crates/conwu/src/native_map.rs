@@ -20,6 +20,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 pub struct Mapping {
+    rounds: Mutex<RoundCounts>,
     tracker: TaskTracker,
     workers_tracker: TaskTracker,
     pub local: SocketAddr,
@@ -43,6 +44,10 @@ enum PortLease {
     Observed(TcpObservation),
     Reserved(socket2::Socket),
 }
+
+#[path = "../../../../transport/phantun/conwu-phantun/src/round_counts.rs"]
+pub(crate) mod round_counts;
+use round_counts::RoundCounts;
 
 pub(crate) struct ReflexiveSyns {
     pub(crate) incoming: mpsc::Receiver<SocketAddr>,
@@ -159,7 +164,15 @@ impl Mapping {
         let accept_unknown = target.is_some() && (reservation.is_some() || firewall.is_none());
         #[cfg(windows)]
         let capture = crate::capture::Owner::open(&engine.components, local, observer, &cancel)?;
+        let events = engine.events.clone();
         let mapping = Arc::new(Self {
+            rounds: Mutex::new(RoundCounts::new(move |value| {
+                if let Some(event) = crate::raw::round_summary("faketcp", &value)
+                    && let Err(mpsc::error::TrySendError::Full(event)) = events.try_send(event) {
+                    let events = events.clone();
+                    tokio::spawn(async move { let _ = events.send(event).await; });
+                }
+            })),
             tracker: engine.tracker.clone(),
             workers_tracker: TaskTracker::new(),
             local,
@@ -204,6 +217,19 @@ impl Mapping {
                 }
             });
         }
+        let weak = Arc::downgrade(&mapping);
+        let stop = mapping.cancel.clone();
+        mapping.workers_tracker.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        let Some(mapping) = weak.upgrade() else { break };
+                        mapping.rounds.lock().unwrap().flush(false);
+                    }
+                }
+            }
+        });
         Ok(mapping)
     }
 
@@ -272,11 +298,11 @@ impl Mapping {
         client: bool,
         learning: bool,
     ) -> Result<Arc<Attachment>> {
-        self.prepare_worker(peer, client, learning, false).await
+        self.prepare_worker(peer, client, learning, false, None).await
     }
 
     pub(crate) async fn prepare_burst(&self, peer: SocketAddr, client: bool) -> Result<Arc<Attachment>> {
-        self.prepare_worker(peer, client, false, true).await
+        self.prepare_worker(peer, client, false, true, None).await
     }
 
     pub(crate) async fn prepare_temporary_sender(self: &Arc<Self>, peer: SocketAddr) -> Result<Arc<Attachment>> {
@@ -286,7 +312,24 @@ impl Mapping {
         self.workers_tracker.spawn(async move { mapping.prepare_burst(peer, false).await }).await?
     }
 
-    async fn prepare_worker(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool) -> Result<Arc<Attachment>> {
+    pub(crate) async fn prepare_worker(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool, round: Option<Uuid>) -> Result<Arc<Attachment>> {
+        let mut reused = false;
+        let result = self.prepare_inner(peer, client, learning, fresh, &mut reused).await;
+        if let Some(id) = round.filter(|id| !id.is_nil()) {
+            let stats = self.rounds.lock().unwrap().command(&id.simple().to_string(), peer, reused, result.is_err());
+            if let Ok(attachment) = &result {
+                // A reused worker keeps its original round's observations.
+                let _ = attachment.round_stats.set(stats.clone());
+                #[cfg(windows)]
+                if let Some(session) = crate::capture::find(&attachment.descriptor) {
+                    let _ = session.round_stats.set(stats);
+                }
+            }
+        }
+        result
+    }
+
+    async fn prepare_inner(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool, reused: &mut bool) -> Result<Arc<Attachment>> {
         ensure!(
             peer.is_ipv4() == self.local.is_ipv4()
                 && Some(peer) != self.observer
@@ -302,6 +345,7 @@ impl Mapping {
                 && old.client == client
                 && !(fresh && old.attachment.started())
             {
+                *reused = true;
                 return Ok(old.attachment.clone());
             }
             ensure!(old.attachment.cancel.is_cancelled() || !old.has_candidate_pipe(),
@@ -350,10 +394,8 @@ impl Mapping {
         command
             .current_dir(&self.components)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(target_os = "linux")]
-        command.stdout(Stdio::piped());
         let bind = if client { bridge } else { self.local };
         let remote = if client { peer } else { bridge };
         command.args([
@@ -497,7 +539,7 @@ impl Mapping {
         self.start_punch(peer, greeting, &attachment).await
     }
 
-    async fn start_punch(&self, peer: SocketAddr, greeting: &[u8], attachment: &Attachment) -> Result<()> {
+    pub(crate) async fn start_punch(&self, peer: SocketAddr, greeting: &[u8], attachment: &Attachment) -> Result<()> {
         attachment.start().await?;
         if !greeting.is_empty() {
             let workers = self.workers.lock().await;
@@ -522,9 +564,9 @@ impl Mapping {
         peer: SocketAddr,
         guard: crate::raw::Firewall,
         learning: bool,
-        parent: &CancellationToken,
+        parent: &CancellationToken, round: Uuid,
     ) -> Result<Pipe> {
-        let attachment = self.prepare(peer, true, learning).await?;
+        let attachment = self.prepare_worker(peer, true, learning, false, Some(round)).await?;
         self.leased_candidate_pipe(peer, attachment, Some(guard), parent).await
     }
 
@@ -628,6 +670,7 @@ impl Mapping {
         }
         self.workers_tracker.close();
         self.workers_tracker.wait().await;
+        self.rounds.lock().unwrap().flush(true);
         #[cfg(windows)]
         self.capture.close().await?;
         if let Some(observed) = self.observation.lock().await.take() {

@@ -2,6 +2,8 @@
 //! from hack3ric/mimic; TCPRAW's kernel-handshake/raw-data mechanism follows
 //! xtaci/tcpraw (MIT). Application identity and encryption stay in ConWU.
 mod engine;
+#[path = "../../conwu-phantun/src/round_counts.rs"]
+mod round_counts;
 mod packet;
 #[path = "../../conwu-phantun/src/parent.rs"]
 mod parent;

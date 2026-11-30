@@ -79,6 +79,20 @@ async fn wait_for_helper(child: &mut Option<Helper>) {
     }
 }
 
+pub(crate) fn round_summary(carrier: &str, data: &Value) -> Option<crate::runtime::Event> {
+    let round = uuid::Uuid::parse_str(data["round"].as_str().filter(|s| conwu_core::valid_id(s))?).ok()?;
+    let mut text = format!("首配工作器 carrier={carrier} round={round}");
+    if carrier == "tcpraw" { text.push_str(" firstSynBasis=kernel_connect_submission"); }
+    for key in ["commands", "reused", "skipped", "firstSyn", "response", "rst", "timeout"] {
+        let n = data[key].as_u64()?;
+        text.push_str(&format!(" {key}={n}"));
+    }
+    for key in ["firstSynMs", "lastEventMs"] {
+        if let Some(ms) = data[key].as_u64() { text.push_str(&format!(" {key}={ms}")); }
+    }
+    Some(crate::runtime::Event::Log { level: "INFO".into(), text })
+}
+
 #[derive(Clone)]
 pub struct Control {
     commands: mpsc::Sender<Value>,
@@ -88,6 +102,7 @@ pub struct Control {
     handshake_stages: Arc<Mutex<HashMap<(SocketAddr, &'static str), (i64, Option<u32>)>>>,
     pub source: SocketAddr,
     pub confirms_syn: bool,
+    round_summary: bool,
 }
 
 struct PendingReply<'a> {
@@ -116,9 +131,8 @@ impl Control {
             }
         });
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
-            handshake_stages: Default::default(), source, confirms_syn: true }
+            handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false }
     }
-
     pub(crate) fn visit_handshakes(&self, ip: IpAddr, since: i64, mut visit: impl FnMut(SocketAddr, &'static str, i64, Option<u32>)) {
         for (&(peer, stage), &(at, injected)) in self.handshake_stages.lock().unwrap().iter() {
             if peer.ip() == ip && at >= since { visit(peer, stage, at, injected); }
@@ -139,6 +153,18 @@ impl Control {
         }
         self.commands.send(command).await?;
         Ok(())
+    }
+    pub(crate) async fn round_punch(&self, peer: SocketAddr, round: uuid::Uuid) -> Result<()> {
+        if !self.round_summary || round.is_nil() { return self.punch(peer, &[]).await; }
+        ensure!(peer.is_ipv4(), "协同探测需要 IPv4");
+        self.commands.send(json!({"command":"round-punch","peer":peer,"round":round.simple().to_string()})).await?;
+        Ok(())
+    }
+    pub(crate) async fn round_probe(&self, peer: SocketAddr, wait: Duration, round: uuid::Uuid, mimic: bool) -> Result<u64> {
+        ensure!(self.confirms_syn && peer.is_ipv4(), "承载不支持 TCP SYN 发送确认");
+        if mimic || !self.round_summary { return self.probe(peer, wait, mimic.then_some(round)).await; }
+        self.request(json!({"command":"round-probe","peer":peer,"round":round.simple().to_string()}), conwu_core::id(),wait)
+            .await?.context("承载未返回 SYN 提交时间")
     }
     pub async fn protect(&self, peer: SocketAddr) -> Result<()> {
         self.confirmed("protect", peer, Duration::from_secs(2)).await.map(drop)
@@ -505,6 +531,10 @@ async fn spawn(
             }
             if let Some((_, body)) = line.split_once(' ') {
                 if let Ok(v) = serde_json::from_str::<Value>(body) {
+                    if v["event"] == "round-summary" {
+                        if let Some(event) = round_summary(&carrier, &v) { let _ = diagnostic.send(event).await; }
+                        continue;
+                    }
                     if v["event"] == "candidate-handshake" {
                         let stage = match v["stage"].as_str() {
                             Some("sent-syn") => "tx_syn",
@@ -589,6 +619,7 @@ async fn spawn(
         handshake_stages,
         source,
         confirms_syn: ready["synConfirmation"] == true,
+        round_summary: ready["roundSummary"] == 1,
     });
     Ok((
         Helper {
@@ -1010,12 +1041,12 @@ impl ClientObservation {
         mode: &str,
         remote: SocketAddr,
         only_candidate: bool,
-        parent: &CancellationToken,
+        parent: &CancellationToken, round: uuid::Uuid,
     ) -> Result<Pipe> {
         ensure!(remote != self.observer && remote != self.local, "原始 TCP 候选与本地观察端点冲突");
         let guard = Firewall::open(mode, false, self.local, remote)?;
         if let Some(mapping) = &self.native {
-            return mapping.candidate_pipe(remote, guard, only_candidate, parent).await;
+            return mapping.candidate_pipe(remote, guard, only_candidate, parent, round).await;
         }
         let capture = if only_candidate && cfg!(windows) && mode == "mimic" {
             Capture::LearnPort

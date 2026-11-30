@@ -600,6 +600,9 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     let probe_stop = stop.clone();
     app.engine.tracker.spawn(async move {
         loop {
+            for event in registry.assist.expire_rooms() {
+                registry.app.log("INFO", &event);
+            }
             let settings = running().lock().unwrap().as_ref().map(|r| r.settings.clone()).unwrap_or_default();
             let result = tokio::select! { _=probe_stop.cancelled()=>break,
                 r=probe(settings["publicUrl"].as_str().unwrap_or(""), settings["publicCertificatePin"].as_str().unwrap_or(""), &instance)=>r };
@@ -863,7 +866,10 @@ async fn first_assist(
         async {
             let source = client_source(r.trust_cloudflare, &request, remote);
             let input: Value = body(request).await?;
-            r.assist.request(&action, &input, source)
+            let mut transitions = Vec::new();
+            let result = r.assist.request_logged(&action, &input, source, &mut transitions);
+            for transition in transitions { r.app.log("INFO", &transition); }
+            result
         }
         .await,
     )

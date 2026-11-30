@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shutil
 import signal
 import sys
 import subprocess
@@ -180,15 +181,32 @@ def explain(error):
     return text[:360]
 
 
+BINARIES = ("conwu", "components/conwu-raw", "components/conwu-phantun", "components/udp2raw-native")
+
+
+def binary_tree_digest(directory):
+    digest = hashlib.sha256()
+    for name in BINARIES:
+        with (directory / name).open("rb") as source:
+            digest.update(name.encode("ascii") + b"\0" + hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()
+
+
 def release_build(archive, expected_sha, live):
-    with archive.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha:
-            raise RuntimeError("release archive digest mismatch")
     release = live / "release"
     release.mkdir()
-    with tarfile.open(archive) as bundle:
-        binaries = ["conwu", "components/conwu-raw", "components/conwu-phantun", "components/udp2raw-native"]
-        bundle.extractall(release, members=[bundle.getmember(name) for name in binaries], filter="data")
+    if archive.is_dir():
+        (release / "components").mkdir()
+        for name in BINARIES:
+            shutil.copy2(archive / name, release / name)
+        if binary_tree_digest(release) != expected_sha:
+            raise RuntimeError("local test binary digest mismatch")
+    else:
+        with archive.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != expected_sha:
+                raise RuntimeError("release archive digest mismatch")
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(release, members=[bundle.getmember(name) for name in BINARIES], filter="data")
     build = json.loads(command(str(release / "conwu"), "build-info"))
     if not build["production"] or build["labApi"]:
         raise RuntimeError(f"expected the production pairing entry points: {build}")
@@ -496,7 +514,7 @@ class Trial:
                 if receiver.wait(timeout=5) != 0:
                     raise RuntimeError("overlay echo receiver rejected payload")
 
-    def pair(self, mode, pin, phase, *, before_approval=None, explicit_entry=False):
+    def pair(self, mode, pin, phase, *, before_approval=None, explicit_entry=False, timeline=None):
         started = time.monotonic()
         phase["stage"] = "create"
         settings = self.status(0)["networkDefaults"]
@@ -538,6 +556,8 @@ class Trial:
                              name=self.identifier)["selectedNetworkId"]
 
         def verified():
+            if timeline:
+                timeline()
             left = self.row(0, host)["pairing"]
             right = self.row(1, guest)["pairing"]
             if right.get("error"):
@@ -545,7 +565,7 @@ class Trial:
             verification = left.get("verification") or ""
             return left if len(verification) == 6 and right.get("verification") == verification else None
 
-        pending = wait("matching verification codes", verified, JOIN)
+        pending = wait("matching verification codes", verified, 285 if timeline else JOIN)
         phase["joinToVerificationSeconds"] = elapsed(join_time)
         if before_approval is not None:
             phase["foreignSource"] = before_approval()
@@ -1011,7 +1031,7 @@ def main():
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
     parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior", "explicit-entry-random", "random-stop", "local-port-pools", "dual-first-pair", "dual-recovery", "dual-noise",
-                                             *reflexive_cases), default="baseline")
+                                             "six-rounds", "absent-host", *reflexive_cases), default="baseline")
     parser.add_argument("--stride", type=int, choices=(-STRIDE, STRIDE), default=STRIDE)
     parser.add_argument("--mode", choices=MODES, action="append", help="only run these matrix modes")
     parser.add_argument("--noise-side", choices=("guest", "both"), default="guest")
@@ -1030,6 +1050,12 @@ def main():
     if args.mode and args.expect not in ("milestone", "local-port-pools", "explicit-entry-random", "random-stop", "dual-first-pair", "dual-recovery", "dual-noise"):
         parser.error("--mode is available for candidate pairing matrices")
     release, build = release_build(args.archive, args.sha256, live)
+    if args.expect in ("six-rounds", "absent-host"):
+        import first_pair_rounds
+        row = first_pair_rounds.verify(sys.modules[__name__], release, run, args.expect == "absent-host")
+        write_json(run / "summary.json", {"expect": args.expect, "passed": row["passed"],
+                   "build": build, "inputSha256": args.sha256, "cases": [row]})
+        return 0 if row["passed"] else 1
     if args.expect in reflexive_cases:
         mode, baseline = reflexive_cases[args.expect]
         row = run_peer_reflexive(release, run, mode, baseline=baseline)
