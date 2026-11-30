@@ -1163,21 +1163,24 @@ impl Engine {
             let id = id.to_owned();
             let tracker = running.raw_reconnect_workers.clone();
             tracker.spawn(async move {
-                if !request.is_cancelled() && !running.cancel.is_cancelled() {
-                    let failed = match engine.dial_reserved(&id, endpoint, &running).await {
-                        Ok(Some(dial)) => {
-                            let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-                            !dial.authenticate_until(&running, &request, deadline).await
-                        }
-                        Ok(None) => false,
-                        Err(_) => true,
-                    };
-                    if failed && !running.cancel.is_cancelled() && !tcp_prediction::member_link_verified(&running, None) {
-                        running.reconnect.lock().unwrap().worker_failed(&request);
+                if request.is_cancelled() || running.cancel.is_cancelled() { return; }
+                let failed = match engine.dial_reserved(&id, endpoint, &running).await {
+                    Ok(Some(dial)) => {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+                        !dial.authenticate_until(&running, &request, deadline).await
                     }
+                    // A live or pending route suppressed this dial. Let the
+                    // ordinary discovery timer run instead of polling again.
+                    Ok(None) => return,
+                    Err(_) => true,
+                };
+                if failed && !running.cancel.is_cancelled() && !tcp_prediction::member_link_verified(&running, None) {
+                    running.reconnect.lock().unwrap().worker_failed(&request);
                 }
                 drop(dialing);
-                running.refresh.notify_one();
+                if !request.is_cancelled() && !running.cancel.is_cancelled() {
+                    running.refresh.notify_one();
+                }
             });
         } else {
             let _ = self.dial_reserved(id, endpoint, running).await;
