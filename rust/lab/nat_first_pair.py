@@ -419,10 +419,16 @@ class Trial:
         wait("WAN capture ready", lambda: path.read_bytes().startswith(b'{"ready": true}'), 5)
         return path
 
-    def capture_headers(self):
+    def capture_headers(self, audit_allocations=False):
         for side in range(2):
             wan = f"n{self.token}{side * 2 + 1}a"
             self.capture(side + 3, wan, WAN, f"wan-{side}.jsonl")
+            if audit_allocations:
+                lab_observers = (HUB, "203.0.113.10", "203.0.113.11")
+                peer = WAN[1 - side]
+                lan = f"n{self.token}{side * 2}a"
+                self.capture(side, lan, (LAN[side], peer, *lab_observers), f"allocation-{side}-lan.jsonl")
+                self.capture(side + 3, wan, (WAN[side], peer, *lab_observers), f"allocation-{side}-wan.jsonl")
 
     def rpc(self, index, request):
         return json.loads(command(*self.ns(index, "python3", "-B", str(REPO / "rust/lab-client.py"),
@@ -717,7 +723,7 @@ def run_case(topology, mode, release, run, *, coordinator_release=None, stride=S
 
 
 def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_approval=None, explicit_entry=False,
-                   recovery=False, noise_sides=()):
+                   recovery=False, noise_sides=(), audit_allocations=False):
     result = {"topology": topology, "mode": mode, "fixtureVerified": False,
               "first": {"stage": "not_run", "passed": False}}
     try:
@@ -732,7 +738,7 @@ def run_first_pair(trial, topology, mode, *, shifted_host_port=None, before_appr
             rule = (f'insert rule ip conwu_nat reverse iifname "n{trial.token}1a" '
                     f'ip daddr {WAN[0]} tcp dport 48000 counter dnat to {LAN[0]}:48000\n')
             command(*trial.ns(3, "nft", "-f", "-"), input=rule)
-        trial.capture_headers()
+        trial.capture_headers(audit_allocations)
         if shifted_host_port is not None:
             trial.capture(1, f"n{trial.token}2a", (WAN[0], LAN[1], GUEST_GATEWAY), "guest-lan.jsonl")
         pin = trial.launch()
@@ -1035,6 +1041,8 @@ def main():
     parser.add_argument("--stride", type=int, choices=(-STRIDE, STRIDE), default=STRIDE)
     parser.add_argument("--mode", choices=MODES, action="append", help="only run these matrix modes")
     parser.add_argument("--noise-side", choices=("guest", "both"), default="guest")
+    parser.add_argument("--audit-allocations", action="store_true",
+                        help="save LAN and WAN TCP headers for the Mimic dual-NAT4 recovery fixture")
     args = parser.parse_args()
     run = args.run.resolve(strict=True)
     live = run / "live"
@@ -1049,6 +1057,8 @@ def main():
         parser.error("--stride is available for the first-pair milestone")
     if args.mode and args.expect not in ("milestone", "local-port-pools", "explicit-entry-random", "random-stop", "dual-first-pair", "dual-recovery", "dual-noise"):
         parser.error("--mode is available for candidate pairing matrices")
+    if args.audit_allocations and (args.expect != "dual-recovery" or args.mode != ["mimic"]):
+        parser.error("--audit-allocations requires --expect dual-recovery --mode mimic")
     release, build = release_build(args.archive, args.sha256, live)
     if args.expect in ("six-rounds", "absent-host"):
         import first_pair_rounds
@@ -1143,7 +1153,8 @@ def main():
         rows = []
         for mode in args.mode or MODES:
             trial = Trial(f"dual-nat4-{mode}", (4, 4), release, run)
-            row = run_first_pair(trial, "dual-nat4", mode, recovery=recovery, noise_sides=noise)
+            row = run_first_pair(trial, "dual-nat4", mode, recovery=recovery, noise_sides=noise,
+                                 audit_allocations=args.audit_allocations)
             forecasts = []
             deferred = []
             stopped_at = {}
