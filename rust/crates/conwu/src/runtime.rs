@@ -173,6 +173,25 @@ enum FirstContact {
     RetryRound,
     RetryFixedRawRound,
 }
+
+fn native_prediction_contact_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<tcp_prediction::NativeAttemptSocket>() || transient_signal(&error) || discovery::transient_observer(&error) {
+        error.context(FirstContact::NativeNoReply)
+    } else {
+        error
+    }
+}
+
+#[test]
+fn native_socket_error_uses_existing_bounded_round_retry() {
+    let os = std::io::Error::from_raw_os_error(10022);
+    let error = native_prediction_contact_error(anyhow::Error::new(os).context(tcp_prediction::NativeAttemptSocket));
+    assert!(matches!(error.downcast_ref(), Some(FirstContact::NativeNoReply)));
+    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(10022));
+    let invalid = anyhow::anyhow!("配对认证失败");
+    assert!(!native_prediction_contact_error(invalid).is::<FirstContact>());
+}
+
 impl std::fmt::Display for FirstContact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -4204,13 +4223,7 @@ impl Engine {
                                 ).await
                             };
                             tokio::select! {
-                                result = prediction => result.map_err(|error| {
-                                    if transient_signal(&error) || discovery::transient_observer(&error) {
-                                        error.context(FirstContact::NativeNoReply)
-                                    } else {
-                                        error
-                                    }
-                                })?.context(FirstContact::NativeNoReply)?,
+                                result = prediction => result.map_err(native_prediction_contact_error)?.context(FirstContact::NativeNoReply)?,
                                 Ok(socket) = incoming() => socket,
                             }
                         }

@@ -138,21 +138,28 @@ impl PreparedBurst {
     pub fn connect_initial_ttl(self, targets: [SocketAddrV4; 3], ttl: Option<u8>) -> Burst {
         let addresses = targets.map(SockAddr::from);
         let middle = &self.sockets[1];
-        let original_ttl = ttl.and_then(|ttl| {
-            let original = middle.ttl_v4().ok()?;
-            middle.set_ttl_v4(u32::from(ttl)).ok()?;
-            Some(original)
+        // Winsock rejects IP_TTL changes on a socket with a pending connect.
+        // Inherit the configured interface/system default for the entire open.
+        let ttl = ttl.filter(|_| !cfg!(windows));
+        let mut ttl_change = TtlChange::Unchanged;
+        let original_ttl = ttl.and_then(|ttl| match middle.ttl_v4() {
+            Ok(original) => match middle.set_ttl_v4(u32::from(ttl)) {
+                Ok(()) => Some(original),
+                Err(error) => { ttl_change = TtlChange::SetFailed(error); None }
+            },
+            Err(error) => { ttl_change = TtlChange::ReadFailed(error); None }
         });
         let started = Instant::now();
-        let mut results: [_; 3] = std::array::from_fn(|idx| {
+        let results: [_; 3] = std::array::from_fn(|idx| {
             let error = start_connect(&self.sockets[idx], &addresses[idx]).err();
             (error, submission_micros())
         });
         // Retransmissions on this socket use its original TTL.
-        if let Some(original) = original_ttl
-            && let Err(error) = middle.set_ttl_v4(original)
-        {
-            results[1].0 = Some(error);
+        if let Some(original) = original_ttl {
+            ttl_change = match middle.set_ttl_v4(original) {
+                Ok(()) => TtlChange::Restored,
+                Err(error) => TtlChange::RestoreFailed(error),
+            };
         }
         let sent_at = Instant::now();
 
@@ -163,11 +170,13 @@ impl PreparedBurst {
                 first: ConnectAttempt {
                     socket: first,
                     start_error: first_error,
+                    ttl_change: TtlChange::Unchanged,
                     submitted_us: first_us,
                 },
                 last: ConnectAttempt {
                     socket: last,
                     start_error: last_error,
+                    ttl_change: TtlChange::Unchanged,
                     submitted_us: last_us,
                 },
                 sent_at,
@@ -175,6 +184,7 @@ impl PreparedBurst {
             middle: ConnectAttempt {
                 socket: middle,
                 start_error: middle_error,
+                ttl_change,
                 submitted_us: middle_us,
             },
             local_ports: self.local_ports,
@@ -185,10 +195,20 @@ impl PreparedBurst {
 }
 
 #[derive(Debug)]
+pub enum TtlChange {
+    Unchanged,
+    ReadFailed(io::Error),
+    SetFailed(io::Error),
+    Restored,
+    RestoreFailed(io::Error),
+}
+
+#[derive(Debug)]
 pub struct ConnectAttempt {
     pub socket: Socket,
     /// Immediate error from starting this connect. Pending opens have no error.
     pub start_error: Option<io::Error>,
+    pub ttl_change: TtlChange,
     pub submitted_us: u64,
 }
 
@@ -233,15 +253,15 @@ impl PreparedAnchor {
 
     pub fn connect(self, target: SocketAddrV4) -> ConnectAttempt {
         let start_error = start_connect(&self.socket, &target.into()).err();
-        ConnectAttempt { socket: self.socket, start_error, submitted_us: submission_micros() }
+        ConnectAttempt { socket: self.socket, start_error, ttl_change: TtlChange::Unchanged, submitted_us: submission_micros() }
     }
 }
 
 impl ConnectAttempt {
     pub fn into_socket(self) -> io::Result<Socket> {
-        match self.start_error {
-            Some(error) => Err(error),
-            None => Ok(self.socket),
+        match (self.start_error, self.ttl_change) {
+            (Some(error), _) | (None, TtlChange::RestoreFailed(error)) => Err(error),
+            _ => Ok(self.socket),
         }
     }
 }
@@ -353,7 +373,7 @@ fn a_retry_avoids_the_previous_middle_and_restores_the_socket_ttl() -> io::Resul
     let listener = std::net::TcpListener::bind((ip, 0))?;
     let target = SocketAddrV4::new(ip, listener.local_addr()?.port());
     let burst = prepared.connect_initial_ttl([target; 3], Some(5));
-    assert_eq!(burst.initial_middle_ttl, Some(5));
+    assert_eq!(burst.initial_middle_ttl, if cfg!(windows) { None } else { Some(5) });
     assert_eq!(burst.middle.socket.ttl_v4()?, original);
     Ok(())
 }
@@ -365,4 +385,63 @@ fn connect_pending(error: &io::Error) -> bool {
         error.raw_os_error(),
         Some(WSAEWOULDBLOCK | WSAEINPROGRESS | WSAEALREADY)
     )
+}
+
+#[cfg(all(test, windows))]
+mod windows_retry {
+    use super::*;
+    use crate::nat_tcp_punch::handover::{handover, wait_established};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+
+    async fn exchange(pending: bool) -> io::Result<()> {
+        let ip = Ipv4Addr::LOCALHOST;
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        listener.bind(&SocketAddrV4::new(ip, 0).into())?;
+        listener.listen(1)?;
+        let target = listener.local_addr()?.as_socket_ipv4().unwrap();
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener.into())?;
+        let anchors = std::net::TcpListener::bind((ip, 0))?;
+        let anchor = SocketAddrV4::new(ip, anchors.local_addr()?.port());
+        let _filler = if pending {
+            Some(tokio::net::TcpStream::connect(target).await?)
+        } else { None };
+        let prepared = PreparedBurst::bind(BurstOptions { local_ip: ip, ..Default::default() })?;
+        let default_ttl = prepared.sockets[1].ttl_v4()?;
+        let burst = prepared.connect_initial_ttl([anchor, target, anchor], Some(5));
+        assert!(burst.initial_middle_ttl.is_none());
+        assert!(matches!(burst.middle.ttl_change, TtlChange::Unchanged));
+        let middle = burst.middle.into_socket()?;
+        let stop = CancellationToken::new();
+        if pending {
+            assert_eq!(wait_established(&middle, Duration::ZERO, &stop).unwrap_err().kind(), io::ErrorKind::TimedOut);
+            drop(listener.accept().await?);
+        } else {
+            // Inspect the nonblocking socket before awaiting anything on the peer.
+            wait_established(&middle, Duration::ZERO, &stop)?;
+        }
+        let (mut peer, _) = listener.accept().await?;
+        wait_established(&middle, Duration::ZERO, &stop)?;
+        assert_eq!(middle.ttl_v4()?, default_ttl);
+        let mut client = handover(middle, Duration::from_secs(2), &stop).await?;
+        client.write_all(b"ping").await?;
+        let mut data = [0; 4];
+        peer.read_exact(&mut data).await?;
+        assert_eq!(&data, b"ping");
+        peer.write_all(b"pong").await?;
+        client.read_exact(&mut data).await?;
+        assert_eq!(&data, b"pong");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_syn_preserves_default_ttl_and_payload() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(8), exchange(true)).await?
+    }
+
+    #[tokio::test]
+    async fn immediately_ready_syn_preserves_default_ttl_and_payload() -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(8), exchange(false)).await?
+    }
 }

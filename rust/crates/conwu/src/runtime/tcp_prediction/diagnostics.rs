@@ -2,6 +2,7 @@
 //! The journal stores this object separately from its short human-readable message.
 use super::{BurstTiming, Estimate, MappingObservation};
 use crate::{discovery::StunLeaseStatus, runtime::Event};
+use conwu_core::nat_tcp_punch::burst::{ConnectAttempt, TtlChange};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -33,6 +34,8 @@ pub(crate) struct Attempt {
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl_preopen: Option<TtlPreopen>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    native_socket: Option<NativeSocket>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     egress_drift: Option<[i32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     burst_times_us: Option<[i64; 3]>,
@@ -51,6 +54,29 @@ pub(crate) struct Attempt {
 struct TtlPreopen {
     exit_hint: Option<u8>,
     initial_syn: u8,
+}
+
+#[derive(Serialize)]
+struct NativeSocket {
+    connect_submit: SocketStep,
+    set_ttl: SocketStep,
+    wait: SocketStep,
+}
+
+#[derive(Serialize)]
+struct SocketStep {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errno: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<String>,
+}
+
+impl SocketStep {
+    fn new(status: &'static str, error: Option<&io::Error>) -> Self {
+        Self { status, errno: error.and_then(io::Error::raw_os_error),
+            error_kind: error.map(|err| format!("{:?}", err.kind())) }
+    }
 }
 
 #[derive(Serialize)]
@@ -282,6 +308,26 @@ impl Trace {
     }
     pub(super) fn preopen(&self, n: usize, exit_hint: Option<u8>, initial_syn: u8) {
         self.inner.lock().unwrap().attempts.entry(n).or_default().ttl_preopen = Some(TtlPreopen { exit_hint, initial_syn });
+    }
+    pub(super) fn native_submit(&self, n: usize, middle: &ConnectAttempt) {
+        let set_ttl = match &middle.ttl_change {
+            TtlChange::Unchanged => SocketStep::new("system_default", None),
+            TtlChange::Restored => SocketStep::new("restored", None),
+            TtlChange::ReadFailed(e) => SocketStep::new("read_failed", Some(e)),
+            TtlChange::SetFailed(e) => SocketStep::new("set_failed", Some(e)),
+            TtlChange::RestoreFailed(e) => SocketStep::new("restore_failed", Some(e)),
+        };
+        let error = middle.start_error.as_ref();
+        self.inner.lock().unwrap().attempts.entry(n).or_default().native_socket = Some(NativeSocket {
+            connect_submit: SocketStep::new(if error.is_some() { "failed" } else { "submitted" }, error),
+            set_ttl,
+            wait: SocketStep::new("not_started", None),
+        });
+    }
+    pub(super) fn native_wait(&self, n: usize, status: &'static str, error: Option<&io::Error>) {
+        if let Some(native) = self.inner.lock().unwrap().attempts.get_mut(&n).and_then(|a| a.native_socket.as_mut()) {
+            native.wait = SocketStep::new(status, error);
+        }
     }
     pub(super) fn burst_timing(&self, n: usize, timing: BurstTiming, span: Option<usize>) {
         let mut data = self.inner.lock().unwrap();
@@ -518,6 +564,11 @@ impl Drop for RoundLog {
         }
         let mut data = t.inner.lock().unwrap();
         data.elapsed_ms = t.elapsed();
+        for socket in data.attempts.values_mut().filter_map(|a| a.native_socket.as_mut()) {
+            if socket.wait.status == "waiting" {
+                socket.wait = SocketStep::new("ended_before_result", None);
+            }
+        }
         if let Some(status) = &self.stun_lease {
             data.stun_lease = Some(*status.borrow());
         }
@@ -534,6 +585,33 @@ impl Drop for RoundLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_steps_retain_submit_ttl_and_wait_errors_independently() -> io::Result<()> {
+        use socket2::{Domain, Socket, Type};
+        let trace = Trace::new(Uuid::new_v4(), "first_pair", "member", "https");
+        let attempt = ConnectAttempt {
+            socket: Socket::new(Domain::IPV4, Type::STREAM, None)?,
+            start_error: Some(io::Error::from_raw_os_error(10061)),
+            ttl_change: TtlChange::RestoreFailed(io::Error::from_raw_os_error(10022)),
+            submitted_us: 0,
+        };
+        trace.native_submit(0, &attempt);
+        let first = &trace.snapshot()["attempts"]["0"]["native_socket"];
+        assert_eq!(first["connect_submit"]["errno"], 10061);
+        assert_eq!(first["set_ttl"]["errno"], 10022);
+        assert_eq!(first["wait"]["status"], "not_started");
+        assert_eq!(attempt.into_socket().unwrap_err().raw_os_error(), Some(10061));
+        let retry = ConnectAttempt { socket: Socket::new(Domain::IPV4, Type::STREAM, None)?,
+            start_error: None, ttl_change: TtlChange::Unchanged, submitted_us: 0 };
+        trace.native_submit(1, &retry);
+        trace.native_wait(1, "failed", Some(&io::Error::from(io::ErrorKind::TimedOut)));
+        let next = &trace.snapshot()["attempts"]["1"]["native_socket"];
+        assert_eq!(next["connect_submit"]["status"], "submitted");
+        assert_eq!(next["set_ttl"]["status"], "system_default");
+        assert_eq!(next["wait"]["error_kind"], "TimedOut");
+        Ok(())
+    }
 
     #[test]
     fn candidate_reports_os_errors_and_application_deadlines_separately() {

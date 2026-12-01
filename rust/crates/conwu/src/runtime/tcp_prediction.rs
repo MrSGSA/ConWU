@@ -477,6 +477,17 @@ impl std::fmt::Display for ExitChanged {
 
 impl std::error::Error for ExitChanged {}
 
+/// The bind, active open or handover of a single native candidate failed.
+/// Room control and ticket/authentication errors do not carry this marker.
+#[derive(Debug)]
+pub(super) struct NativeAttemptSocket;
+
+impl std::fmt::Display for NativeAttemptSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("原生 TCP 候选套接字失败")
+    }
+}
+
 async fn start_burst(
     path: ObservedPath,
     peer: SocketAddrV4,
@@ -489,9 +500,12 @@ async fn start_burst(
     let burst = tokio::task::spawn_blocking(move || {
         ensure!(!stop.is_cancelled(), "TCP 预测已取消");
         let warmup = watch.is_none();
-        let prepared = PreparedBurst::bind(options).inspect_err(|_| {
+        let prepared = PreparedBurst::bind(options).map_err(|error| {
             if let Some((_, trace, _)) = &watch {
                 trace.stage("adjacent_ports_unavailable");
+                anyhow::Error::new(error).context(NativeAttemptSocket)
+            } else {
+                error.into()
             }
         })?;
         ensure!(!stop.is_cancelled(), "TCP 预测已取消");
@@ -1523,7 +1537,7 @@ impl Session<'_> {
             local_ip: *self.path.local.ip(), align_pool: estimate.pools,
             excluded_ports: [Some(self.path.local.port()), *previous_middle], ..Default::default()
         };
-        let retry_preopen = attempt > 0 && !dual && !self.target.ip().is_loopback();
+        let retry_preopen = !cfg!(windows) && attempt > 0 && !dual && !self.target.ip().is_loopback();
         let exit_hint = if retry_preopen {
             hops::estimate(*self.path.local.ip(), *self.path.observer.ip(), self.stop).await
         } else { None };
@@ -1539,6 +1553,7 @@ impl Session<'_> {
             }
         };
         if let Some(initial) = burst.initial_middle_ttl { self.trace.preopen(n, exit_hint, initial); }
+        self.trace.native_submit(n, &burst.middle);
         let timing = BurstTiming {
             first_us: burst.anchors.first.submitted_us,
             middle_us: burst.middle.submitted_us,
@@ -1547,7 +1562,15 @@ impl Session<'_> {
         *previous_middle = Some(burst.local_ports.1);
         let local = SocketAddrV4::new(*self.path.local.ip(), burst.local_ports.1).into();
         let mut handoff = std::pin::pin!(Some(async {
-            let result = async { handover(burst.middle.into_socket()?, open_wait, self.stop).await }.await;
+            let result = match burst.middle.into_socket() {
+                Ok(socket) => {
+                    self.trace.native_wait(n, "waiting", None);
+                    let result = handover(socket, open_wait, self.stop).await;
+                    self.trace.native_wait(n, if result.is_ok() { "established" } else { "failed" }, result.as_ref().err());
+                    result
+                }
+                Err(error) => Err(error),
+            };
             self.trace.socket(n, local, self.target.into(),
                 if result.is_ok() { "established" } else { "middle_failed" }, result.as_ref().err());
             result
@@ -1563,7 +1586,7 @@ impl Session<'_> {
                     self.trace.stage("middle_failed_before_offer");
                     // Empty offers are terminal for this attempt and wake the dialer.
                     let _ = publish(Vec::new()).await;
-                    return Err(error.into());
+                    return Err(anyhow::Error::new(error).context(NativeAttemptSocket));
                 }
                 Ok(stream) => { connected = Some(stream); anchors.await }
             },
@@ -1610,13 +1633,13 @@ impl Session<'_> {
                         self.trace.stage("middle_finished_with_failed_anchors");
                     }
                     let _ = publish(Vec::new()).await;
-                    return Err(error.into());
+                    return Err(anyhow::Error::new(error).context(NativeAttemptSocket));
                 }
             }
         }
         // Once submission begins, its acknowledgement may race a refusal. Never
         // overwrite an in-flight offer, and always prefer the native socket error.
-        finish_native_offer(handoff, failed_member_anchors, &self.trace, publish(ports)).await
+        finish_native_offer(handoff, failed_member_anchors, &self.trace, publish(ports)).await.context(NativeAttemptSocket)
     }
 
     async fn dial(&self, plan: &SenderPlan, attempt: usize, dual: bool) -> Result<Option<TcpStream>> {
@@ -1661,7 +1684,7 @@ impl Session<'_> {
         if dual && attempt > 0 { options.initial_delay += Duration::from_millis(45); }
         let stream = dial_candidates_observed(ports, (*self.target.ip()).into(), local.into(),
             options, self.stop,
-            move |src, dst, stage, err| trace.socket(attempt, src, dst, stage, err)).await?;
+            move |src, dst, stage, err| trace.socket(attempt, src, dst, stage, err)).await.context(NativeAttemptSocket)?;
         Ok(Some(stream))
     }
 }
