@@ -36,7 +36,10 @@ pub(crate) const DUAL_STUN_HEADER: &str = "x-conwu-dual-tcp-stun";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TcpObserverPair {
+    // Local settings use camelCase; parse_rest normalizes HTTP keys to PascalCase.
+    #[serde(alias = "Primary")]
     pub primary: SocketAddrV4,
+    #[serde(alias = "Alternate")]
     pub alternate: SocketAddrV4,
 }
 

@@ -1343,8 +1343,9 @@ mod tests {
         let (guest, _) = client.join_pair_room(&join).await?;
         let poll = json!({"Token":host["Token"]});
         let state = client.room(room, &poll).await?;
-        for reply in [&host, &guest, &state] {
-            assert_eq!(client.room_tcp_observers(reply, pair.primary), Some(pair.alternate));
+        for (step, reply) in [("create", &host), ("join", &guest), ("poll", &state)] {
+            assert_eq!(reply["DualTcpStun"], 1, "{step}: missing capability");
+            assert_eq!(client.room_tcp_observers(reply, pair.primary), Some(pair.alternate), "{step}");
             assert_eq!(client.room_tcp_observers(reply, "127.0.0.3:3478".parse()?), None);
         }
         let mut unknown = state.clone();
