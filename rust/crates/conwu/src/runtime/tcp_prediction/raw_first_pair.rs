@@ -108,7 +108,7 @@ impl Engine {
                 };
                 trace.stage("warmup");
                 let observer = client.room_tcp_observers(state, path.observer);
-                let peer_observer = alternate.or(observer.filter(|address| address.ip() == target.ip()));
+                let peer_observer = peer_pool_observer(alternate, observer, target);
                 let estimate = entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?;
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {

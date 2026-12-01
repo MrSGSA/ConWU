@@ -168,8 +168,9 @@ impl Engine {
                 _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(false); },
                 result = async {
                     trace.stage("warmup");
-                    let alternate = network.settings.tcp_nat_alternate(path.observer, *target.ip());
-                    let estimate = entry.estimate(path, &stop, Some(trace), alternate, observer).await?;
+                    let configured = network.settings.tcp_nat_alternate(path.observer, *target.ip());
+                    let peer_observer = peer_pool_observer(configured, observer, target);
+                    let estimate = entry.estimate(path, &stop, Some(trace), peer_observer, observer).await?;
                     session.enable_dual(estimate.as_ref()).run_raw(self, running, &network, &entry, estimate.as_ref(), Some(receiver)).await
                 } => result,
             };

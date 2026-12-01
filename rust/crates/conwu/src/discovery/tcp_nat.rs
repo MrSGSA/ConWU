@@ -151,6 +151,8 @@ pub(crate) struct DualIpCheck {
     pub(crate) mapping: DualIpMapping,
     pub(crate) recommend_ipv6: bool,
     pool_classification: &'static str,
+    pool_check_status: &'static str,
+    pool_samples: Option<usize>,
 }
 
 impl DualIpCheck {
@@ -160,6 +162,31 @@ impl DualIpCheck {
             && self.local.is_some_and(|source| *source.ip() == local)
             && *mapped.ip() == public
             && self.primary_check.and_then(|sample| sample.mapped) == Some(mapped)
+    }
+
+    pub(crate) async fn supplement_pools(
+        &mut self, interface: u32, local: Ipv4Addr, public: Ipv4Addr, deadline: Instant,
+        measure: impl std::future::Future<Output = (&'static str, usize)>,
+    ) {
+        if self.mapping != DualIpMapping::DifferentPort || self.pool_check_status != "not_sampled"
+            || !self.confirms_egress(interface, local, public)
+        {
+            return;
+        }
+        if Instant::now() < deadline
+            && let Ok((verdict, samples)) = tokio::time::timeout_at(deadline, measure).await
+        {
+            self.pool_classification = verdict;
+            self.pool_check_status = if verdict == "unknown" { "inconclusive" } else { "classified" };
+            self.pool_samples = Some(samples);
+        } else {
+            self.pool_check_status = "deadline";
+        }
+    }
+
+    pub(crate) fn classified_pool(&self) -> Option<(&'static str, usize)> {
+        self.pool_samples.filter(|_| self.pool_check_status == "classified")
+            .map(|count| (self.pool_classification, count))
     }
 }
 
@@ -186,6 +213,8 @@ impl Report {
             mapping,
             recommend_ipv6: mapping == DualIpMapping::DifferentPublicIp,
             pool_classification: "unknown",
+            pool_check_status: "not_sampled",
+            pool_samples: None,
         }
     }
 
@@ -379,6 +408,8 @@ pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
         let verdict = evidence.verdict();
         output["ecmp"] = json!(verdict);
         output["mappingTriage"]["poolClassification"] = json!(verdict);
+        output["mappingTriage"]["poolCheckStatus"] = json!(if verdict == "unknown" { "inconclusive" } else { "classified" });
+        output["mappingTriage"]["poolSamples"] = json!(evidence.sample_count());
         output["ecmpDetails"] = serde_json::to_value(evidence)?;
     }
     Ok(output)
@@ -473,6 +504,48 @@ mod tests {
         assert_eq!(triage["alternate"]["state"], "observer_unavailable");
         assert!(triage["primaryCheck"].is_null());
         assert_eq!(triage["recommendIpv6"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_pool_check_is_scoped_bounded_and_preserves_basic_evidence() -> Result<()> {
+        let a = "192.0.2.1:3478".parse()?;
+        let b = "192.0.2.2:3478".parse()?;
+        let primary = Sample::observed(a, "198.51.100.1:41001".parse()?);
+        let alternate = Sample::observed(b, "198.51.100.1:45001".parse()?);
+        let local = "10.0.0.2".parse()?;
+        let public = "198.51.100.1".parse()?;
+        let report = Report { local: Some(SocketAddrV4::new(local, 50001)), interface: Some(7),
+            primary, primary_check: Some(primary), same_ip: None, different_ip: Some(alternate) };
+        let end = Instant::now() + std::time::Duration::from_secs(1);
+        let mut different = report.triage(alternate);
+        let mut wrong_route = different.clone();
+        wrong_route.supplement_pools(8, local, public, end, async { panic!("stale route") }).await;
+        assert_eq!(wrong_route.pool_check_status, "not_sampled");
+        for address in ["198.51.100.1:41001", "203.0.113.1:41001"] {
+            let mut other = report.triage(Sample::observed(b, address.parse()?));
+            other.supplement_pools(7, local, public, end, async { panic!("not a port change") }).await;
+            assert_eq!(other.pool_check_status, "not_sampled");
+        }
+        let mut expired = different.clone();
+        expired.supplement_pools(7, local, public, Instant::now(), async { panic!("no remaining budget") }).await;
+        let mut timed_out = different.clone();
+        timed_out.supplement_pools(7, local, public, Instant::now() + std::time::Duration::from_millis(10),
+            std::future::pending()).await;
+        for result in [expired, timed_out] {
+            assert_eq!(result.mapping, DualIpMapping::DifferentPort);
+            assert_eq!(result.alternate.mapped, alternate.mapped);
+            assert_eq!(result.pool_check_status, "deadline");
+            assert_eq!(result.classified_pool(), None);
+        }
+        let mut partial = different.clone();
+        partial.supplement_pools(7, local, public, end, async { ("unknown", 4) }).await;
+        assert_eq!(partial.pool_samples, Some(4));
+        assert_eq!(partial.pool_check_status, "inconclusive");
+        assert_eq!(partial.classified_pool(), None);
+        different.supplement_pools(7, local, public, end, async { ("independent_pools", 12) }).await;
+        assert_eq!(different.classified_pool(), Some(("independent_pools", 12)));
+        different.supplement_pools(7, local, public, end, async { panic!("duplicate supplementary check") }).await;
         Ok(())
     }
 

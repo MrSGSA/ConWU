@@ -15,6 +15,7 @@ use crate::{
     transport,
 };
 use anyhow::{Context, Result, ensure};
+use serde_json::Value;
 use conwu_core::{
     code::stream_mode,
     identity::{Member, Profile},
@@ -335,6 +336,12 @@ struct CachedDualIp {
     result: DualIpCheck,
 }
 
+// An observer advertised by the coordinator can supply peer-specific evidence
+// only for its exact destination; retain the existing manual override separately.
+fn peer_pool_observer(configured: Option<SocketAddrV4>, room: Option<SocketAddrV4>, peer: SocketAddrV4) -> Option<SocketAddrV4> {
+    configured.or(room.filter(|address| *address == peer))
+}
+
 impl Cache {
     pub(super) async fn refresh(&self, observation: TcpAddresses) {
         let Some(path) =
@@ -431,6 +438,19 @@ impl CachedEgress {
         Ok(anchors)
     }
 
+    async fn measure_target_pools(&self, primary: SocketAddrV4, alternate: SocketAddrV4) -> TargetPools {
+        let mut cache = self.target_pools.lock().await;
+        if let Some(saved) = *cache
+            && saved.alternate == alternate && saved.measured.elapsed() < TARGET_POOL_RECHECK
+        {
+            return saved;
+        }
+        let (classification, samples) = discovery::tcp_nat::target_pool_classification(primary, alternate).await;
+        let measured = TargetPools { alternate, measured: time::Instant::now(), classification, samples };
+        *cache = Some(measured);
+        measured
+    }
+
     async fn estimate(
         &self,
         path: ObservedPath,
@@ -447,28 +467,34 @@ impl CachedEgress {
         let began = time::Instant::now();
         let mut deadline = began + WARMUP_WAIT;
         if let Some(observer) = room_observer {
-            // Account for the A/B check inside the existing warmup budget. The
-            // egress cache is retired when the interface or observed public IP changes.
+            // Basic and optional observations share the first half of the existing budget.
+            let check_deadline = began + WARMUP_WAIT / 2;
             let check = async {
-                let mut cached = self.dual_ip.lock().await;
-                if let Some(saved) = cached.as_ref()
-                    && saved.alternate == observer && saved.measured.elapsed() < TARGET_POOL_RECHECK
-                {
-                    return saved.result.clone();
+                let mut cached = time::timeout_at(check_deadline, self.dual_ip.lock()).await?;
+                if cached.as_ref().is_none_or(|saved|
+                    saved.alternate != observer || saved.measured.elapsed() >= TARGET_POOL_RECHECK) {
+                    let result = time::timeout_at(check_deadline,
+                        discovery::tcp_nat::dual_ip_check(path.observer, observer)).await?;
+                    *cached = Some(CachedDualIp { alternate: observer, measured: time::Instant::now(), result });
                 }
-                let result = discovery::tcp_nat::dual_ip_check(path.observer, observer).await;
-                *cached = Some(CachedDualIp { alternate: observer, measured: time::Instant::now(), result: result.clone() });
-                result
+                let saved = cached.as_mut().expect("initialized observation");
+                saved.result.supplement_pools(self.key.interface, self.key.local, self.key.public, check_deadline, async {
+                    let pools = self.measure_target_pools(path.observer, observer).await;
+                    (pools.classification, pools.samples)
+                }).await;
+                Ok::<_, time::error::Elapsed>(saved.result.clone())
             };
             let observation = tokio::select! {
                 _ = stop.cancelled() => return Ok(None),
                 _ = self.retired.cancelled() => return Ok(None),
-                result = time::timeout_at(began + WARMUP_WAIT / 2, check) => result,
+                result = check => result,
             };
             match observation {
                 Ok(result) => {
-                    let changed = result.recommend_ipv6
-                        && result.confirms_egress(self.key.interface, self.key.local, self.key.public);
+                    let current = result.confirms_egress(self.key.interface, self.key.local, self.key.public);
+                    let changed = current && result.recommend_ipv6;
+                    let peer_pools = result.classified_pool()
+                        .filter(|_| current && alternate == Some(observer));
                     if let Some(trace) = trace { trace.dual_ip(result); }
                     if changed {
                         // The observation invalidates reuse of A's public address as
@@ -476,26 +502,19 @@ impl CachedEgress {
                         if let Some(trace) = trace { trace.block_prediction("observer_public_ip_changed", 2); }
                         return Ok(None);
                     }
+                    if let Some((classification, samples)) = peer_pools {
+                        if let Some(trace) = trace { trace.block_prediction(classification, samples); }
+                        return Ok(None);
+                    }
                 }
                 Err(_) => if let Some(trace) = trace { trace.stage("dual_ip_check_timeout"); },
             }
         }
-        if let Some(alternate) = alternate {
-            let check = async {
-                let mut cache = self.target_pools.lock().await;
-                if let Some(saved) = *cache
-                    && saved.alternate == alternate && saved.measured.elapsed() < TARGET_POOL_RECHECK
-                {
-                    return saved;
-                }
-                let (classification, samples) = discovery::tcp_nat::target_pool_classification(path.observer, alternate).await;
-                let measured = TargetPools { alternate, measured: time::Instant::now(), classification, samples };
-                *cache = Some(measured);
-                measured
-            };
+        if let Some(alternate) = alternate.filter(|addr| Some(*addr) != room_observer) {
             let result = tokio::select! {
                 _ = stop.cancelled() => return Ok(None),
-                result = time::timeout_at(deadline, check) => result,
+                _ = self.retired.cancelled() => return Ok(None),
+                result = time::timeout_at(deadline, self.measure_target_pools(path.observer, alternate)) => result,
             };
             if let Ok(pools) = result
                 && pools.classification != "unknown"
@@ -2106,7 +2125,7 @@ impl Engine {
             result = async {
                 trace.stage("warmup");
                 let observer = client.room_tcp_observers(state, path.observer);
-                let peer_observer = alternate.or(observer.filter(|address| address.ip() == target.ip()));
+                let peer_observer = peer_pool_observer(alternate, observer, target);
                 let estimate = entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?;
                 session.enable_dual(estimate.as_ref()).run(estimate).await
             } => result,
@@ -2183,9 +2202,11 @@ impl Engine {
         };
         let operation = async {
             trace.stage("warmup");
+            let configured = network.settings.tcp_nat_alternate(path.observer, *target.ip());
+            let peer_observer = peer_pool_observer(configured, observer, target);
             let estimate = tokio::select! {
                 _ = stop.cancelled() => return Ok(false),
-                result = entry.estimate(path, &stop, Some(trace), network.settings.tcp_nat_alternate(path.observer, *target.ip()), observer) => result?,
+                result = entry.estimate(path, &stop, Some(trace), peer_observer, observer) => result?,
             };
             let session = session.enable_dual(estimate.as_ref());
             if conwu_core::code::raw_tcp_mode(mode) {
