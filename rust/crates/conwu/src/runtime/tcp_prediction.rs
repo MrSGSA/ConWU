@@ -21,13 +21,13 @@ use conwu_core::{
         burst::{AnchorSockets, Burst, BurstOptions, ConnectAttempt, PreparedAnchor, PreparedBurst},
         estimator::{
             BurstTiming, LocalPortPools, MappingObservation, NatPortEstimator, NatRegime, PortDomain, bracket_stride_span,
-            has_anchor_phase_shift, rank_candidates_with_timing, rank_live_anchors, short_bracket_candidates,
+            discontinuous_bracket, has_anchor_phase_shift, rank_candidates_with_timing, rank_live_anchors, short_bracket_candidates,
         },
         handover::{DialOptions, dial_candidates_observed, handover},
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::Duration,
@@ -234,7 +234,26 @@ impl Estimate {
         ports
     }
 
-    fn ranked(&self, observation: MappingObservation, timing: Option<BurstTiming>) -> Vec<u16> {
+    fn ranked(&self, mut observation: MappingObservation, timing: Option<BurstTiming>) -> Vec<u16> {
+        // A rule may be learned after reservation. A legacy single-anchor
+        // forecast may also have used an ephemeral port from the other pool.
+        if let Some(pools) = self.pools {
+            let group = pools.group(observation.l_mid);
+            if pools.group(observation.l2) != group { observation.p2 = None; }
+            if pools.group(observation.l1) != group {
+                let Some(tail) = observation.p2.take() else { return Vec::new(); };
+                observation.p1 = tail;
+                observation.l1 = observation.l2;
+            }
+            // A new split between two supposedly aligned anchors contradicts
+            // the cached grouping. Recheck within the existing resample budget.
+            if discontinuous_bracket(self.domain, observation, &self.regime)
+                && self.alternate_domain.is_none_or(|d| !d.contains(observation.p1)
+                    || observation.p2.is_some_and(|p| !d.contains(p))
+                    || discontinuous_bracket(d, observation, &self.regime)) {
+                self.stale.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         if let NatRegime::BoundedRandom { min, max } = self.regime {
             let block = min..=max;
             if !block.contains(&observation.p1) || observation.p2.is_some_and(|p| !block.contains(&p)) {
@@ -295,6 +314,7 @@ struct CachedEgress {
     key: Egress,
     profile: tokio::sync::Mutex<Option<Estimate>>,
     raw_anchor_ports: Mutex<HashMap<u16, time::Instant>>,
+    raw_pool_samples: Mutex<VecDeque<(time::Instant, [(u16, u16); 2])>>,
     target_pools: tokio::sync::Mutex<Option<TargetPools>>,
     retired: CancellationToken,
 }
@@ -335,6 +355,7 @@ impl Cache {
             key,
             profile: Default::default(),
             raw_anchor_ports: Default::default(),
+            raw_pool_samples: Default::default(),
             target_pools: Default::default(),
             retired: CancellationToken::new(),
         });
@@ -355,13 +376,46 @@ impl Cache {
 }
 
 impl CachedEgress {
+    // An existing single-counter profile may have missed a split at warmup.
+    // Reuse completed STUN pairs on this egress without delaying the offer.
+    fn learn_raw_pools(&self, observation: MappingObservation, snapshot: Option<&Estimate>, now: time::Instant) -> Option<Estimate> {
+        let snapshot = snapshot?;
+        let tail = observation.p2?;
+        if snapshot.pools.is_some() || !matches!(snapshot.regime, NatRegime::Sequential { .. } | NatRegime::Strided { .. }) {
+            return None;
+        }
+        let mut profile = self.profile.try_lock().ok()?;
+        let current = profile.as_mut()?;
+        if !Arc::ptr_eq(&current.stale, &snapshot.stale) { return None; }
+        if current.stale.load(std::sync::atomic::Ordering::Acquire) { return None; }
+        if current.pools.is_some() { return Some(current.clone()); }
+        let mut history = self.raw_pool_samples.lock().unwrap();
+        history.retain(|(at, _)| now.duration_since(*at) < ANCHOR_REUSE_DELAY);
+        if history.len() == 16 { history.pop_front(); }
+        history.push_back((now, [(observation.l1, observation.p1), (observation.l2, tail)]));
+        let samples: Vec<_> = history.iter().flat_map(|(_, pair)| *pair).collect();
+        let (rule, model) = fit_local_pools(&samples)?;
+        current.regime = model.regime()?.clone();
+        current.pools = Some(rule);
+        current.domain = model.domain();
+        current.alternate_domain = model.alternate_domain();
+        current.preserves_ports = false;
+        current.samples = history.len();
+        history.clear();
+        Some(current.clone())
+    }
+
     fn reserve_raw_anchors(&self, middle: SocketAddrV4, pools: Option<LocalPortPools>) -> std::io::Result<[PreparedAnchor; 2]> {
         let now = time::Instant::now();
         let mut recent = self.raw_anchor_ports.lock().unwrap();
         recent.retain(|_, used| now.duration_since(*used) < ANCHOR_REUSE_DELAY);
-        let anchors = PreparedAnchor::around(middle, |port| {
-            !recent.contains_key(&port) && pools.is_none_or(|pools| pools.group(port) == pools.group(middle.port()))
-        })?;
+        let available = |port| !recent.contains_key(&port);
+        let anchors = if let Some(pools) = pools {
+            PreparedAnchor::around(middle, |port| available(port) && pools.group(port) == pools.group(middle.port()))
+                .or_else(|_| PreparedAnchor::around(middle, available))?
+        } else {
+            PreparedAnchor::around(middle, available)?
+        };
         for anchor in &anchors {
             recent.insert(anchor.port(), now);
         }
@@ -423,6 +477,7 @@ impl CachedEgress {
             }
             match warmup(path, deadline, stop, trace).await {
                 Ok(Some(fresh)) => {
+                    self.raw_pool_samples.lock().unwrap().clear();
                     *profile = Some(fresh);
                     source = "resampled";
                 }
@@ -2317,7 +2372,9 @@ impl RawPunch<'_> {
         trace.anchors(attempt, observation);
         trace.burst_timing(attempt, timing, span);
         trace.socket(attempt, path.local.into(), peer, "syn_confirmed_by_helper", None);
-        let ports = rank_raw_candidates(path, observation, estimate, registered, timing, self.dual);
+        let learned = egress.learn_raw_pools(observation, estimate, time::Instant::now());
+        if let Some(model) = &learned { trace.profile(Some(model), model.samples, "live_anchor_pools"); }
+        let ports = rank_raw_candidates(path, observation, learned.as_ref().or(estimate), registered, timing, self.dual);
         Ok((ports, observation.p2.is_some()))
     }
 }
@@ -2330,8 +2387,11 @@ fn rank_raw_candidates(
     timing: BurstTiming,
     synchronized: bool,
 ) -> Vec<u16> {
+    let aligned = estimate.and_then(|e| e.pools).is_none_or(|rule| {
+        [observation.l1, observation.l2].iter().all(|&p| rule.group(p) == rule.group(observation.l_mid))
+    });
     let preserve = path.local.port() == path.mapped.port()
-        || observation.p1 == observation.l1 && observation.p2 == Some(observation.l2);
+        || aligned && observation.p1 == observation.l1 && observation.p2 == Some(observation.l2);
     let mut ports = estimate.map(|estimate| estimate.burst_candidates(observation, timing, synchronized)).unwrap_or_default();
     if preserve && path.local.port() >= 1024 && !ports.contains(&path.local.port()) {
         let bracket_first = observation.p2.is_some_and(|p| p.abs_diff(observation.p1) <= 16) && !ports.is_empty();
@@ -2339,7 +2399,7 @@ fn rank_raw_candidates(
     }
     ports.retain(|p| *p >= 1024);
     ports.truncate(crate::assistance::MAX_PORTS);
-    if !ports.is_empty() && registered >= 1024 && !ports.contains(&registered) {
+    if (!ports.is_empty() || estimate.is_some_and(|e| e.pools.is_some())) && registered >= 1024 && !ports.contains(&registered) {
         ports.truncate(crate::assistance::MAX_PORTS - 1);
         ports.push(registered);
     }

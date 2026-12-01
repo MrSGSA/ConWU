@@ -135,7 +135,42 @@ def journal_rows(path):
         yield rows
 
 
-def compact(summary):
+def round_addresses(summary):
+    def ipv4(endpoint):
+        try:
+            return ipaddress.IPv4Address(endpoint.rsplit(":", 1)[0])
+        except (AttributeError, ValueError):
+            return None
+    peers = set()
+    for attempt in summary.get("attempts", {}).values():
+        for sock in attempt.get("sockets", []):
+            if {"punch_queued", "syn_confirmed_by_helper"}.intersection(sock.get("times_ms", {})):
+                addr = ipv4(sock.get("remote"))
+                if addr:
+                    peers.add(addr)
+    return peers, ipv4((summary.get("stun_lease") or {}).get("observer"))
+
+
+def previous_round(path, role):
+    for file in (path, path.with_suffix(path.suffix + ".previous")):
+        try:
+            with file.open("rb") as f:
+                lines = f.readlines()
+        except FileNotFoundError:
+            continue
+        for line in reversed(lines):
+            if b'"punch"' not in line or not line.endswith(b"\n"):
+                continue
+            entry = json.loads(line).get("punch") or {}
+            if (entry.get("transport"), entry.get("flow"), entry.get("role")) == ("phantun", "first_pair", role):
+                peers, observer = round_addresses(entry)
+                if len(peers) == 1 and observer:
+                    return peers.pop(), observer, entry["round"]
+                raise ValueError("最近一轮缺少唯一的对端或观测器 IPv4，请显式指定 --peer 和 --observer")
+    raise ValueError("缺少可用的同角色 Phantun 首配端点，请显式指定 --peer 和 --observer")
+
+
+def compact(summary, peer=None, observer=None):
     def port(address):
         return int(address.rsplit(":", 1)[1])
     attempts = []
@@ -144,7 +179,10 @@ def compact(summary):
                              p1=a.get("p1"), p2=a.get("p2"), candidates=a["ordered_ports"],
                              sockets=sorted({(port(s["local"]), port(s["remote"])) for s in a["sockets"]})))
     lease = summary.get("stun_lease") or {}
+    peers, recorded_observer = round_addresses(summary)
     return dict(start=summary["start_unix_ms"], elapsed=summary["elapsed_ms"], reason=summary["close_reason"],
+                filterCheck=dict(peer=(peers == {peer}) if peer and peers else None,
+                                 observer=(observer == recorded_observer) if observer and recorded_observer else None),
                 registeredLocal=port(lease["local"]) if lease.get("local") else None,
                 registeredPublic=port(lease["mapped"]) if lease.get("mapped") else None,
                 attempts=attempts)
@@ -228,7 +266,7 @@ def collect(args):
                 if rid and p.get("round") == rid and p.get("flow") == "first_pair":
                     if p["transport"] != "phantun" or p["role"] != args.role:
                         raise ValueError("本轮承载或本机角色与命令不符")
-                    summary = compact(p)
+                    summary = compact(p, peer, observer)
                     if args.role == "guest":
                         end = summary["start"] + summary["elapsed"]
                         end_reason = "guest_summary"
@@ -254,7 +292,7 @@ def collect(args):
         for event in next(journal):
             p = event.get("punch", {})
             if p.get("round") == rid and p.get("flow") == "first_pair" and p.get("transport") == "phantun" and p.get("role") == args.role:
-                summary = compact(p)
+                summary = compact(p, peer, observer)
             msg = event.get("text", "")
             worker = worker_counts(msg, rid) or worker
         if summary is None or worker is None:
@@ -270,6 +308,8 @@ def collect(args):
     with args.out.open("x", encoding="utf-8") as f:
         json.dump(report, f, separators=(",", ":"))
     print(f"已保存轮次 {rid[:8]}，共 {len(selected)} 条脱敏包头")
+    if not summary or not all(summary["filterCheck"].values()):
+        print("本轮日志未能确认全部过滤地址；请结合 filterCheck 判断零包结果。")
 
 
 def compare(host, guest):
@@ -321,6 +361,7 @@ def compare(host, guest):
             outgoingSynFromRoundPorts=len(initial),
             outgoingInitialPhantunSynFromRoundPorts=sum(r["initialPhantunShape"] for r in initial),
             inbound=list(totals.values()), receiverWorker=receiver["worker"], receiverEnd=receiver["endReason"],
+            senderFilterCheck=sender["summary"].get("filterCheck"), receiverFilterCheck=receiver["summary"].get("filterCheck"),
             receiverStunHeaders=sum(r["path"]=="stun" for r in receiver["headers"]),
             captureLoss={k:receiver[k] for k in ("driverDrops","interfaceDrops","bufferDrops","undecodable")})
     return dict(round=host["round"], directions=reports)
@@ -331,8 +372,9 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     rec = sub.add_parser("capture")
     rec.add_argument("--role", choices=("host","guest"), required=True)
-    rec.add_argument("--peer", type=ipaddress.IPv4Address, required=True)
-    rec.add_argument("--observer", type=ipaddress.IPv4Address, required=True)
+    rec.add_argument("--peer", type=ipaddress.IPv4Address)
+    rec.add_argument("--observer", type=ipaddress.IPv4Address)
+    rec.add_argument("--last-round", action="store_true", help="use the latest local Phantun first-pair endpoints as defaults")
     rec.add_argument("--out", type=Path, required=True)
     rec.add_argument("--seconds", type=int, choices=range(30,181), default=90, metavar="30..180")
     rec.add_argument("--journal", type=Path, default=Path(os.environ.get("ProgramData","C:/ProgramData"))/"ConWU/conwu.log.jsonl")
@@ -342,6 +384,12 @@ def main():
     comp.add_argument("guest", type=Path)
     args = parser.parse_args()
     if args.command == "capture":
+        if args.last_round and (not args.peer or not args.observer):
+            peer, observer, rid = previous_round(args.journal, args.role)
+            args.peer, args.observer = args.peer or peer, args.observer or observer
+            print(f"沿用轮次 {rid[:8]} 的地址默认值。实际过滤对端 {args.peer}，TCP STUN {args.observer}:3478", flush=True)
+        if not args.peer or not args.observer:
+            rec.error("需要 --peer 和 --observer，或 --last-round")
         collect(args)
     else:
         print(json.dumps(compare(json.loads(args.host.read_bytes()), json.loads(args.guest.read_bytes())), indent=2))

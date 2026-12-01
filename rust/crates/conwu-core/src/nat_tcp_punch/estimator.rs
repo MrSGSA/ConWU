@@ -107,13 +107,18 @@ pub struct MappingObservation {
 pub enum LocalPortPools {
     Parity,
     ByteXorParity,
+    /// Adjacent pairs alternate between pools: residues 0/1 and 2/3.
+    PortPairParity,
 }
 
 impl LocalPortPools {
+    const RULES: [Self; 3] = [Self::Parity, Self::ByteXorParity, Self::PortPairParity];
+
     pub fn group(self, port: u16) -> usize {
         let key = match self {
             Self::Parity => port,
             Self::ByteXorParity => port ^ (port >> 8),
+            Self::PortPairParity => port >> 1,
         };
         usize::from(key & 1)
     }
@@ -140,15 +145,19 @@ impl LocalPortPools {
     }
 
     pub fn needs_confirmation(samples: &[(u16, u16)]) -> bool {
-        [Self::Parity, Self::ByteXorParity].into_iter().any(|rule| rule.separated(samples, 1))
+        Self::RULES.into_iter().any(|rule| rule.separated(samples, 1))
     }
 
     pub fn infer(samples: &[(u16, u16)]) -> Option<Self> {
-        match (Self::Parity.separated(samples, 4), Self::ByteXorParity.separated(samples, 4)) {
-            (true, false) => Some(Self::Parity),
-            (false, true) => Some(Self::ByteXorParity),
-            _ => None,
-        }
+        // A single chronological switch to a different block can mimic this
+        // partition when the two sets of local ports were sampled in order.
+        let mut matches = Self::RULES.into_iter().filter(|rule| {
+            if !rule.separated(samples, 4) { return false; }
+            if *rule != Self::PortPairParity { return true; }
+            samples.windows(2).filter(|pair| rule.group(pair[0].0) != rule.group(pair[1].0)).nth(1).is_some()
+        });
+        let only = matches.next()?;
+        matches.next().is_none().then_some(only)
     }
 }
 
@@ -614,7 +623,7 @@ pub fn rank_candidates_with_timing(
     };
     let stale = bounded.is_some_and(|block| !block.contains(observation.p1)
         || observation.p2.is_some_and(|p| !block.contains(p)));
-    if stale {
+    if stale || discontinuous_bracket(domain, observation, regime) {
         return rank_live_anchors(domain, observation, max_candidates, timing);
     }
     let mut priority = bracket_candidates(domain, observation, max_candidates, timing,
@@ -633,6 +642,24 @@ pub fn rank_candidates_with_timing(
         if !priority.contains(&port) { priority.push(port); }
     }
     priority
+}
+
+/// A wide physical span alone can be a wrap, a real stride, or a consequence
+/// of widely spaced local anchors on a coupled allocator. Discount all three
+/// before treating a gap as too large to interpolate. This is a per-bracket
+/// ranking decision, never evidence by itself for a persistent pool rule.
+pub fn discontinuous_bracket(domain: PortDomain, observation: MappingObservation, regime: &NatRegime) -> bool {
+    let Some(tail) = observation.p2 else { return false; };
+    let beta = match regime {
+        NatRegime::Sequential { beta } | NatRegime::Strided { beta, .. } => *beta,
+        _ => return false,
+    };
+    let limit = i32::from(MAX_STRIDE);
+    // A trained stride can explain a physically wide gap. Require both
+    // phase agreement (including learned residuals) and a bounded tick span.
+    domain.short_arc_diff(tail, observation.p1).abs() > limit
+        && anchor_gap(domain, observation, beta, tail).abs() > limit
+        && !bracket_stride_span(domain, observation, regime).is_some_and(|ticks| ticks <= HISTORY_SIZE)
 }
 
 fn bracket_candidates(

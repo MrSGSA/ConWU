@@ -408,6 +408,122 @@ fn raw_anchor_rounds_keep_the_middle_and_change_both_neighbors() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn hotspot_pairs_replay_live_cache_offers_and_anchor_reservations() -> Result<()> {
+    // Two independent applications on the same egress. Ports and relative
+    // submission times only. The carrier's actual public port was unobserved.
+    let field = [
+        (44679,44681,56119,50945,2823,3232), (44678,44682,56121,56122,3193,3631),
+        (44677,44683,50946,56123,562,706),   (44676,44684,50948,50947,708,1077),
+        (44675,44685,56124,50949,604,939),   (44679,44681,56125,50950,450,612),
+        (44678,44682,56126,56127,524,668),   (44677,44683,50951,56128,515,715),
+        (44676,44684,50953,50954,563,711),   (44679,44681,56129,50955,832,1013),
+        (44675,44685,56130,50956,693,838),   (44678,44682,56132,56131,588,924),
+    ];
+    let path = ObservedPath {
+        local: SocketAddrV4::new(LOCAL, 44680), mapped: SocketAddrV4::new(LOCAL, 50590),
+        observer: SocketAddrV4::new(LOCAL, 3478),
+    };
+    let key = Egress { observer: path.observer, interface: 1, local: LOCAL, public: LOCAL };
+    let entry = Cache::default().entry(key);
+    let initial = Estimate {
+        stale: Default::default(), samples: 8, preserves_ports: false, domain: PortDomain::default(),
+        alternate_domain: None, pools: None, rechecked_random: false,
+        regime: NatRegime::Sequential { beta: PortCoupling::Coupled },
+    };
+    *entry.profile.lock().await = Some(initial.clone());
+    let mut wide = 0;
+    let mut foreign = 0;
+    // Relative offer publication times include the gap between applications.
+    let elapsed_ms = [0, 25933, 52811, 78096, 103764, 129308, 178967, 206117, 231574, 257682, 282512, 309404];
+    let start = time::Instant::now();
+    for (index, (l1,l2,p1,p2,middle_us,last_us)) in field.into_iter().enumerate() {
+        let o = MappingObservation { l1, l_mid: 44680, l2, p1, p2: Some(p2) };
+        let timing = BurstTiming { first_us: 0, middle_us, last_us };
+        let snapshot = entry.profile.lock().await.clone().unwrap();
+        let learned = entry.learn_raw_pools(o, Some(&snapshot), start + Duration::from_millis(elapsed_ms[index]));
+        let model = learned.as_ref().unwrap_or(&snapshot);
+        assert_eq!(model.pools, (index >= 3).then_some(LocalPortPools::PortPairParity));
+        for (l, p) in [(l1,p1), (l2,p2)] {
+            assert_eq!(LocalPortPools::PortPairParity.group(l), usize::from(p > 53500));
+        }
+        if p1.abs_diff(p2) > 5000 {
+            wide += 1;
+            for synchronized in [false,true] {
+                let cold = rank_raw_candidates(path, o, Some(&initial), 50590, timing, synchronized);
+                assert_eq!(cold.last(), Some(&50590));
+                assert_eq!(cold.len(), 5);
+                assert_eq!(cold.iter().collect::<std::collections::BTreeSet<_>>().len(), 5);
+                for candidates in [&cold[..4], &initial.candidates(o)[..]] {
+                    assert!(candidates.iter().all(|p| p.abs_diff(p1).min(p.abs_diff(p2)) == 1));
+                    assert!(candidates.iter().any(|p| p.abs_diff(p1) == 1));
+                    assert!(candidates.iter().any(|p| p.abs_diff(p2) == 1));
+                }
+            }
+        }
+        if l1 == 44678 && l2 == 44682 { foreign += 1; }
+    }
+    assert_eq!((wide,foreign), (7,3));
+    let fitted = entry.profile.lock().await.clone().unwrap();
+    let pools = fitted.pools.unwrap();
+    // Replay all three historical foreign-pool pairs with a confirmed rule;
+    // no fresh anchor from the correct group exists in their original data.
+    for (l1,l2,p1,p2,middle_us,last_us) in field {
+        let o = MappingObservation { l1, l_mid: 44680, l2, p1, p2: Some(p2) };
+        let ports = rank_raw_candidates(path, o, Some(&fitted), 50590, BurstTiming { first_us: 0, middle_us, last_us }, false);
+        if l1 == 44678 && l2 == 44682 {
+            assert_eq!(ports, [50590]);
+        } else {
+            assert!(ports.len() >= 2);
+            assert_eq!(ports.last(), Some(&50590));
+        }
+        assert!(ports.iter().all(|p| *p == 50590 || p.abs_diff(50950) < 32));
+    }
+    for _ in 0..6 {
+        let pair = entry.reserve_raw_anchors(path.local, Some(pools))?;
+        assert!(pair.iter().all(|a| pools.group(a.port()) == pools.group(44680)));
+        assert_ne!(pair[0].port(), pair[1].port());
+    }
+    // Exhaust only our same-group reservations; the registered endpoint
+    // remains usable without promoting a peer from the unrelated group.
+    for port in 44664..=44696 {
+        if pools.group(port) == pools.group(44680) {
+            entry.raw_anchor_ports.lock().unwrap().insert(port, time::Instant::now());
+        }
+    }
+    let [head, tail] = entry.reserve_raw_anchors(path.local, Some(pools))?;
+    assert!([head.port(), tail.port()].iter().all(|&p| pools.group(p) != pools.group(44680)));
+    assert!(!fitted.stale.load(Ordering::Acquire));
+    let contradiction = MappingObservation { l1:44677, l_mid:44680, l2:44681, p1:50945, p2:Some(56119) };
+    assert!(!fitted.candidates(contradiction).is_empty());
+    assert!(fitted.stale.load(Ordering::Acquire));
+    Ok(())
+}
+
+#[test]
+fn earlier_hotspot_block_jump_does_not_infer_a_local_partition() {
+    let pairs = [
+        (44679,38188,44681,38189), (44678,38191,44682,38190),
+        (44677,38193,44683,38535), (44676,38536,44684,38537),
+        (44675,38539,44685,38538), (44679,38540,44681,38541),
+    ];
+    let mut samples = Vec::new();
+    for (l1,p1,l2,p2) in pairs {
+        samples.extend([(l1,p1),(l2,p2)]);
+        assert!(LocalPortPools::infer(&samples).is_none());
+    }
+    let model = Estimate {
+        stale: Default::default(), samples: 8, preserves_ports: false, domain: PortDomain::default(),
+        alternate_domain: None, pools: None, rechecked_random: false,
+        regime: NatRegime::Sequential { beta: PortCoupling::Coupled },
+    };
+    let path = ObservedPath { local: SocketAddrV4::new(LOCAL,44680), mapped: SocketAddrV4::new(LOCAL,38169),
+        observer: SocketAddrV4::new(LOCAL,3478) };
+    let o = MappingObservation { l1:44677, l_mid:44680, l2:44683, p1:38193, p2:Some(38535) };
+    let timing = BurstTiming { first_us:0, middle_us:509, last_us:896 };
+    assert_eq!(rank_raw_candidates(path,o,Some(&model),38169,timing,false), [38387,38531,38197,38386,38169]);
+}
+
 async fn install_peer(
     app: &Arc<crate::backend::App>,
     profile: Profile,

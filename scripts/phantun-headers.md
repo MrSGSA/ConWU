@@ -4,6 +4,22 @@
 
 ## 在热点上采集一次
 
+保持本次 IPv4 热点拓扑。两台 Windows 机器都在脚本所在目录打开管理员 PowerShell。若继续使用上一轮的热点出口，可直接沿用本机最近一次同角色 Phantun 首配所记录的对端和观测器。命令会显示采用的地址，抓取选定物理网卡上的包头。
+
+笔记本建网端运行
+
+```powershell
+py -3 -B .\phantun-headers.py capture --role host --last-round --seconds 180 --out "host-$(Get-Date -Format yyyyMMdd-HHmmss).json"
+```
+
+台式机加入端运行
+
+```powershell
+py -3 -B .\phantun-headers.py capture --role guest --last-round --seconds 180 --out "guest-$(Get-Date -Format yyyyMMdd-HHmmss).json"
+```
+
+两边都显示“已就绪”后发起一次申请。看到“已保存轮次”后可结束。采第二次时在两端重新运行同一条命令，输出文件名自动区分。将同一完整 round ID 的两份 JSON 配对。若热点重连或公网地址变化，请按下文显式输入当前地址。对账时 `senderFilterCheck` 和 `receiverFilterCheck` 的 `peer`、`observer` 均应为 true；false 表示与本轮日志不符，null 表示缺少核验依据。
+
 将脚本放到两端的工作目录，在各自的 PowerShell 里执行下面同一段命令。笔记本输入 `host`，台式机输入 `guest`。对端公网 IPv4 取对方在**本次热点出口**的 STUN 映射，观测器 IP 取本机配对观测器的实际 IPv4。请在两端均显示“已就绪”后申请加入一次。
 
 ```powershell
@@ -29,3 +45,5 @@ py -3 -B .\phantun-headers.py compare .\host.json .\guest.json
 3. **为什么工作器仍报零。** 用 `destinationInRound` 检查入站目的端口，再看对应四元组的 `priorReverseSynMs` 和 `firstMs`。目的端口偏离、回应到达过早、源端口落在全部已拨候选之外，分别指向不同环节。Phantun Windows 客户端的过滤器限定对端 IP 和源端口，监听模式主要限定本地目的端口，并可限制对端 IP。工作器的 `response/rst` 计数发生在主动连接读到并解析报文后。一个走被动接收分支的 SYN 可以出现在物理网卡上，同时主动计数仍为零。若正确的反向四元组在有效握手窗内已出现而计数为零，两份包头只能把问题缩小到 NIC 与工作器之间，不能单独区分 WinDivert 过滤、队列丢弃或工作器生命周期。工作器汇总缺失在报告中显示为 null。
 
 两份文件必须有相同的完整 round ID。对账按各端本地轮次起点和 attempt 标记归类，临近角色切换的包需结合两份原始 JSON 检查。两端时钟存在偏差时，请勿用绝对毫秒差推断单向时延。
+
+在台式机入站表中看到与笔记本本轮对应的 SYN 时，可直接读取该包到达台式机的公网源端口，并核对 `matchesRegistered`。若源端口等于本次登记端口（历史样本为 50590），且台式机同一四元组有反向回复，可进一步查看笔记本网卡有无对应入站。若只有笔记本出站而台式机没有匹配入站，真实公网源端口仍未知。两端网卡看不到手机热点或运营商 NAT 的出口，此时无法单独判定热点丢弃、上游过滤、出口 IP 变化或 ECMP。端口与 STUN 观测不同可作为目标相关映射的线索，确认 ECMP 还需要独立的多目标或路径观测。

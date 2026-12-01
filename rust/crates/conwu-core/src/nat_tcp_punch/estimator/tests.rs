@@ -565,3 +565,29 @@ fn decreasing_anchor_order_keeps_the_middle_of_the_stride_bracket() {
     let regime = NatRegime::Strided { beta: PortCoupling::Independent, stride: 3, residuals: vec![0] };
     assert_eq!(rank_candidates(PortDomain::default(), observation, &regime, 1), [42006]);
 }
+
+#[test]
+fn discontinuity_discounts_wrap_stride_and_local_coupling() {
+    let domain = PortDomain::default();
+    let unit = NatRegime::Sequential { beta: PortCoupling::Independent };
+    let wrap = MappingObservation { p1: 65534, p2: Some(1026), ..ROUND };
+    assert!(!discontinuous_bracket(domain, wrap, &unit));
+    assert!(!discontinuous_bracket(domain, paired(2, 20000, 342), &unit));
+    let jump = paired(2, 20000, 5120);
+    assert!(discontinuous_bracket(domain, jump, &unit));
+    let stride = NatRegime::Strided { beta: PortCoupling::Independent, stride: 512, residuals: vec![0] };
+    assert!(!discontinuous_bracket(domain, jump, &stride));
+    let coupled = NatRegime::Sequential { beta: PortCoupling::Coupled };
+    assert!(!discontinuous_bracket(domain, paired(5118, 20000, 5120), &coupled));
+}
+
+#[test]
+fn adjacent_pair_rule_requires_unique_evidence_and_more_than_one_switch() {
+    let samples: Vec<_> = (40000..40016).map(|l| (l, 25000 + (l % 4 / 2) * 5000 + l % 16)).collect();
+    assert_eq!(LocalPortPools::infer(&samples), Some(LocalPortPools::PortPairParity));
+    let mut ordered = samples.clone();
+    ordered.sort_by_key(|&(l, _)| l % 4 / 2);
+    assert_eq!(LocalPortPools::infer(&ordered), None);
+    let ambiguous: Vec<_> = samples.into_iter().filter(|(l, _)| matches!(l % 4, 0 | 3)).collect();
+    assert_eq!(LocalPortPools::infer(&ambiguous), None);
+}
