@@ -107,7 +107,9 @@ impl Engine {
                     Participant::Host(_) => None,
                 };
                 trace.stage("warmup");
-                let estimate = entry.estimate(path, stop, Some(&trace), alternate).await?;
+                let observer = client.room_tcp_observers(state, path.observer);
+                let peer_observer = alternate.or(observer.filter(|address| address.ip() == target.ip()));
+                let estimate = entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?;
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
                     Participant::Guest(_, observed, _) if mode != "faketcp" => {

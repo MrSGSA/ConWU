@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     future::Future,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -32,6 +32,25 @@ pub(crate) const MIMIC_REPLY_WINDOW: Duration = Duration::from_secs(9);
 pub(crate) const RAW_CANDIDATE_WAIT: Duration = Duration::from_millis(1400);
 
 pub(crate) const PAIRING_RETRIES: u8 = 5;
+pub(crate) const DUAL_STUN_HEADER: &str = "x-conwu-dual-tcp-stun";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TcpObserverPair {
+    pub primary: SocketAddrV4,
+    pub alternate: SocketAddrV4,
+}
+
+impl TcpObserverPair {
+    pub(crate) fn valid_for(&self, local_only: bool) -> bool {
+        let permitted = |address: SocketAddrV4| {
+            let ip = address.ip();
+            crate::discovery::public((*ip).into())
+                || (local_only && (ip.is_loopback() || ip.is_private()))
+        };
+        self.primary.port() >= 1024 && self.primary.port() == self.alternate.port()
+            && self.primary.ip() != self.alternate.ip() && permitted(self.primary) && permitted(self.alternate)
+    }
+}
 
 pub(crate) async fn retry_pair_step<T, F>(
     stage: &str,
@@ -1289,6 +1308,7 @@ mod tests {
             base: format!("http://{endpoint}/").parse()?,
             endpoint,
             ipv6: None,
+            trusted_observer_source: false,
         };
         let result = client.describe_pair(code).await;
         server.abort();
@@ -1331,6 +1351,7 @@ mod tests {
             base: format!("http://{address}/").parse()?,
             endpoint: address,
             ipv6: None,
+            trusted_observer_source: false,
         };
         let input = json!({"Endpoint":endpoint,"HostRoom":"123456","Commitment":"A".repeat(64),"Mode":"tcp"});
         let (restored, retries) = client.create_pair_room(input.clone()).await?;
@@ -1389,6 +1410,7 @@ mod tests {
             base: format!("http://{endpoint}/").parse()?,
             endpoint,
             ipv6: None,
+            trusted_observer_source: false,
         };
         let error = client.post("limit", &json!({}), None).await.unwrap_err();
         assert!(error.to_string().contains("请重新生成直连码"));
@@ -1448,6 +1470,7 @@ mod tests {
             base: format!("http://{endpoint}/").parse()?,
             endpoint,
             ipv6: None,
+            trusted_observer_source: false,
         };
         let ports: Vec<_> = client.raw_pair_candidates(&state, round).await?
             .into_iter().map(|addr| addr.port()).collect();
@@ -2183,6 +2206,7 @@ pub struct Client {
     base: url::Url,
     pub endpoint: SocketAddr,
     ipv6: Option<(SocketAddr, reqwest::Client)>,
+    trusted_observer_source: bool,
 }
 impl Client {
     pub async fn open(service: &str, pin: &str, bootstrap: bool) -> Result<Self> {
@@ -2220,11 +2244,13 @@ impl Client {
         let ipv6 = if let Some(alternate) = ipv6.first().filter(|_| endpoint.is_ipv4()) {
             Some((*alternate, crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, &ipv6)))?))
         } else { None };
+        let trusted_observer_source = base.scheme() == "https" && (!bootstrap || !pin.is_empty());
         Ok(Self {
             http,
             base,
             endpoint,
             ipv6,
+            trusted_observer_source,
         })
     }
     pub async fn post(&self, path: &str, input: &Value, auth: Option<&str>) -> Result<Value> {
@@ -2232,6 +2258,9 @@ impl Client {
         let mut request = self.http.post(self.base.join(path)?).json(input);
         if let Some(auth) = auth {
             request = request.bearer_auth(auth);
+            if self.trusted_observer_source {
+                request = request.header(DUAL_STUN_HEADER, "1");
+            }
         }
         let response = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = response.status();
@@ -2267,6 +2296,14 @@ impl Client {
         Ok(result)
     }
     pub async fn room(&self, action: &str, input: &Value) -> Result<Value> {
+        let mut capabilities;
+        let input = if self.trusted_observer_source {
+            capabilities = input.clone();
+            capabilities["DualTcpStun"] = json!(1);
+            &capabilities
+        } else {
+            input
+        };
         let result = self
             .post(&format!("v1/punch-assist/{action}"), input, None)
             .await?;
@@ -2306,10 +2343,21 @@ impl Client {
         Ok(result)
     }
 
+    /// Consume the authenticated coordinator's observation pair only for the primary
+    /// already selected locally. Hints from a TOFU bootstrap cannot select a target.
+    pub(crate) fn room_tcp_observers(&self, state: &Value, primary: SocketAddrV4) -> Option<SocketAddrV4> {
+        if !self.trusted_observer_source || state["DualTcpStun"].as_u64() != Some(1) {
+            return None;
+        }
+        let pair: TcpObserverPair = serde_json::from_value(state.get("TcpStunObservers")?.clone()).ok()?;
+        (pair.primary == primary && pair.valid_for(self.endpoint.ip().is_loopback())).then_some(pair.alternate)
+    }
+
     pub(crate) async fn register_ipv6(&self, state: &Value, port: u16) -> Option<Value> {
         let (endpoint, http) = self.ipv6.as_ref()?;
         if state["DirectPaths"] != 1 { return None; }
-        let alternate = Self { endpoint: *endpoint, http: http.clone(), base: self.base.clone(), ipv6: None };
+        let alternate = Self { endpoint: *endpoint, http: http.clone(), base: self.base.clone(), ipv6: None,
+            trusted_observer_source: self.trusted_observer_source };
         let room = state["Room"].as_str()?;
         let input = json!({"Token":state["Token"],"RegisterIpv6":port});
         tokio::time::timeout(Duration::from_secs(2), alternate.room(room, &input)).await.ok()?.ok()

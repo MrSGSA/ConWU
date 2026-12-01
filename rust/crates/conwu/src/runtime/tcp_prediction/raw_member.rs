@@ -96,7 +96,7 @@ fn verified_route(running: &Running, receiver: &MemberReceiver) -> Option<Cancel
 impl Engine {
     pub(in crate::runtime) async fn predict_private_raw_member(
         self: &Arc<Self>, running: &Arc<Running>, client: &Client, prepared: RawMemberObservation,
-        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, supports_dual: bool, request: &CancellationToken,
+        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, state: &Value, request: &CancellationToken,
     ) -> Result<bool> {
         let mut log = RoundLog::new(trace.clone(), &self.events);
         let network = running.config.read().unwrap().clone();
@@ -117,6 +117,8 @@ impl Engine {
         let profile = network.profile.as_ref().context("原始承载成员身份缺失")?;
         let peer = remote_member(profile).context("原始承载对端成员已移除")?;
         let path = prepared.path;
+        let supports_dual = state["TcpDual"].as_u64() == Some(1);
+        let observer = client.room_tcp_observers(state, path.observer);
         trace.stage("rotate_stun_path");
         let stop = running.cancel.child_token();
         let _stop_guard = stop.clone().drop_guard();
@@ -167,7 +169,7 @@ impl Engine {
                 result = async {
                     trace.stage("warmup");
                     let alternate = network.settings.tcp_nat_alternate(path.observer, *target.ip());
-                    let estimate = entry.estimate(path, &stop, Some(trace), alternate).await?;
+                    let estimate = entry.estimate(path, &stop, Some(trace), alternate, observer).await?;
                     session.enable_dual(estimate.as_ref()).run_raw(self, running, &network, &entry, estimate.as_ref(), Some(receiver)).await
                 } => result,
             };

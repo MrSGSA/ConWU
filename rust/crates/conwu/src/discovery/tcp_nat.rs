@@ -5,7 +5,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use tokio::time::{Instant, timeout};
 
 pub(crate) mod filter;
@@ -67,7 +67,7 @@ fn valid(address: SocketAddrV4) -> bool {
     address.port() != 0 && (1..224).contains(&address.ip().octets()[0])
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
     Observed,
@@ -76,9 +76,10 @@ enum State {
     RouteChanged,
     ObserverUnavailable,
     InvalidMapping,
+    InvalidObserverPair,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 struct Sample {
     observer: SocketAddrV4,
     mapped: Option<SocketAddrV4>,
@@ -106,6 +107,62 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DualIpMapping {
+    Unknown,
+    Same,
+    DifferentPort,
+    DifferentPublicIp,
+}
+
+impl DualIpMapping {
+    fn classify(
+        primary: Option<SocketAddrV4>,
+        checked: Option<SocketAddrV4>,
+        other: Option<Sample>,
+    ) -> Self {
+        let (Some(primary), Some(checked), Some(other)) =
+            (primary, checked, other.and_then(|sample| sample.mapped))
+        else {
+            return Self::Unknown;
+        };
+        if primary != checked {
+            Self::Unknown
+        } else if primary.ip() != other.ip() {
+            Self::DifferentPublicIp
+        } else if primary.port() != other.port() {
+            Self::DifferentPort
+        } else {
+            Self::Same
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DualIpCheck {
+    scope: &'static str,
+    local: Option<SocketAddrV4>,
+    interface: Option<u32>,
+    primary: Sample,
+    alternate: Sample,
+    primary_check: Option<Sample>,
+    pub(crate) mapping: DualIpMapping,
+    pub(crate) recommend_ipv6: bool,
+    pool_classification: &'static str,
+}
+
+impl DualIpCheck {
+    pub(crate) fn confirms_egress(&self, interface: u32, local: Ipv4Addr, public: Ipv4Addr) -> bool {
+        let Some(mapped) = self.primary.mapped else { return false };
+        self.interface == Some(interface)
+            && self.local.is_some_and(|source| *source.ip() == local)
+            && *mapped.ip() == public
+            && self.primary_check.and_then(|sample| sample.mapped) == Some(mapped)
+    }
+}
+
 struct Report {
     local: Option<SocketAddrV4>,
     interface: Option<u32>,
@@ -116,10 +173,26 @@ struct Report {
 }
 
 impl Report {
+    fn triage(&self, alternate: Sample) -> DualIpCheck {
+        let checked = self.primary_check.and_then(|sample| sample.mapped);
+        let mapping = DualIpMapping::classify(self.primary.mapped, checked, Some(alternate));
+        DualIpCheck {
+            scope: "observer_pair",
+            local: self.local,
+            interface: self.interface,
+            primary: self.primary,
+            alternate,
+            primary_check: self.primary_check,
+            mapping,
+            recommend_ipv6: mapping == DualIpMapping::DifferentPublicIp,
+            pool_classification: "unknown",
+        }
+    }
+
     fn json(&self) -> Value {
         let primary = self.primary.mapped;
         let checked = self.primary_check.and_then(|sample| sample.mapped);
-        json!({
+        let mut value = json!({
             "ok": true, "schema": 1, "platform": std::env::consts::OS,
             "local": self.local, "interface": self.interface,
             "observations": {
@@ -132,7 +205,11 @@ impl Report {
             },
             "filtering": {"sameIpDifferentPort": "unknown", "differentIpSamePort": "unknown"},
             "ecmp": "unknown",
-        })
+        });
+        if let Some(alternate) = self.different_ip {
+            value["mappingTriage"] = json!(self.triage(alternate));
+        }
+        value
     }
 }
 
@@ -141,17 +218,10 @@ fn compare(
     checked: Option<SocketAddrV4>,
     other: Option<Sample>,
 ) -> &'static str {
-    let (Some(primary), Some(checked), Some(other)) =
-        (primary, checked, other.and_then(|sample| sample.mapped))
-    else {
-        return "unknown";
-    };
-    if primary != checked {
-        "unknown"
-    } else if primary == other {
-        "same"
-    } else {
-        "different"
+    match DualIpMapping::classify(primary, checked, other) {
+        DualIpMapping::Unknown => "unknown",
+        DualIpMapping::Same => "same",
+        DualIpMapping::DifferentPort | DualIpMapping::DifferentPublicIp => "different",
     }
 }
 
@@ -200,10 +270,13 @@ async fn recheck_primary(
 ) -> Sample {
     let checked = async {
         check_route(observer, route).await?;
-        match timeout(TCP_OBSERVER_ATTEMPT, stun_tcp(&mut primary.stream)).await {
-            Ok(Ok(mapped)) => Ok(mapped),
-            _ => Err(State::ObserverUnavailable),
-        }
+        let mapped = timeout(TCP_OBSERVER_ATTEMPT, stun_tcp(&mut primary.stream))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(State::ObserverUnavailable)?;
+        check_route(observer, route).await?;
+        Ok(mapped)
     }
     .await;
     match checked {
@@ -222,6 +295,16 @@ async fn measure(targets: Observers) -> Report {
         same_ip: targets.same_ip.map(unavailable),
         different_ip: targets.different_ip.map(unavailable),
     };
+    if let Some(other) = targets.different_ip
+        && (!valid(targets.primary)
+            || !valid(other)
+            || targets.primary.ip() == other.ip()
+            || targets.primary.port() != other.port())
+    {
+        report.primary.state = State::InvalidObserverPair;
+        report.different_ip = Some(Sample::unavailable(other, State::InvalidObserverPair));
+        return report;
+    }
     let Ok(route) = tcp_ipv4_route(targets.primary).await else {
         report.primary.state = State::RouteUnavailable;
         return report;
@@ -260,6 +343,17 @@ async fn measure(targets: Observers) -> Report {
     report
 }
 
+pub(crate) async fn dual_ip_check(primary: SocketAddrV4, alternate: SocketAddrV4) -> DualIpCheck {
+    let report = measure(Observers {
+        primary,
+        same_ip: None,
+        different_ip: Some(alternate),
+    })
+    .await;
+    // measure retains a sample for each requested observer, including its failure state.
+    report.triage(report.different_ip.expect("alternate observer requested"))
+}
+
 pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
     let (args, check_pools) = match args.split_last() {
         Some((flag, args)) if flag == "--ecmp" => (args, true),
@@ -282,7 +376,9 @@ pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
         && let Some(alternate) = observers.different_ip
     {
         let evidence = pools::measure(observers.primary, alternate).await;
-        output["ecmp"] = json!(evidence.verdict());
+        let verdict = evidence.verdict();
+        output["ecmp"] = json!(verdict);
+        output["mappingTriage"]["poolClassification"] = json!(verdict);
         output["ecmpDetails"] = serde_json::to_value(evidence)?;
     }
     Ok(output)
@@ -327,6 +423,68 @@ mod tests {
         assert_eq!(compare(Some(primary), Some(different), changed), "unknown");
         assert_eq!(compare(Some(primary), None, same), "unknown");
         assert_eq!(compare(Some(primary), Some(primary), None), "unknown");
+        Ok(())
+    }
+
+    #[test]
+    fn observer_pair_triage_keeps_scope_and_does_not_infer_pools() -> Result<()> {
+        let a = "192.0.2.1:3478".parse()?;
+        let b = "192.0.2.2:3478".parse()?;
+        let mapped = "198.51.100.1:41001".parse()?;
+        let primary = Sample::observed(a, mapped);
+        let mut report = Report {
+            local: Some("10.0.0.2:60001".parse()?),
+            interface: Some(7),
+            primary,
+            primary_check: Some(primary),
+            same_ip: None,
+            different_ip: None,
+        };
+        assert!(report.json().get("mappingTriage").is_none());
+        for (outer, expected, recommend_ipv6, legacy) in [
+            ("198.51.100.1:41001", "same", false, "same"),
+            ("198.51.100.1:54321", "different_port", false, "different"),
+            ("203.0.113.9:41001", "different_public_ip", true, "different"),
+        ] {
+            report.different_ip = Some(Sample::observed(b, outer.parse()?));
+            let json = report.json();
+            let check = &json["mappingTriage"];
+            assert_eq!(check["scope"], "observer_pair");
+            assert_eq!(check["mapping"], expected);
+            assert_eq!(check["poolClassification"], "unknown");
+            assert_eq!(check["recommendIpv6"], recommend_ipv6);
+            assert_eq!(check["alternate"]["mapped"], outer);
+            assert_eq!(json["mapping"]["differentIpSamePort"], legacy);
+        }
+        let check = report.triage(report.different_ip.unwrap());
+        let local = "10.0.0.2".parse()?;
+        let public = "198.51.100.1".parse()?;
+        assert!(check.confirms_egress(7, local, public));
+        assert!(!check.confirms_egress(9, local, public));
+        assert!(!check.confirms_egress(7, "10.0.0.3".parse()?, public));
+        assert!(!check.confirms_egress(7, local, "198.51.100.2".parse()?));
+        report.primary_check = Some(Sample::observed(a, "198.51.100.1:41002".parse()?));
+        assert!(!report.triage(report.different_ip.unwrap()).confirms_egress(7, local, public));
+        assert_eq!(report.json()["mappingTriage"]["mapping"], "unknown");
+        report.different_ip = Some(Sample::unavailable(b, State::ObserverUnavailable));
+        report.primary_check = None;
+        let triage = report.json()["mappingTriage"].clone();
+        assert_eq!(triage["mapping"], "unknown");
+        assert_eq!(triage["alternate"]["state"], "observer_unavailable");
+        assert!(triage["primaryCheck"].is_null());
+        assert_eq!(triage["recommendIpv6"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_observer_pair_is_unknown_before_network_io() -> Result<()> {
+        let a = "192.0.2.1:3478".parse()?;
+        for b in [a, "203.0.113.2:3479".parse()?, "0.0.0.0:3478".parse()?] {
+            let check = dual_ip_check(a, b).await;
+            assert_eq!(check.mapping, DualIpMapping::Unknown);
+            assert!(check.local.is_none());
+            assert_eq!(json!(check.alternate.state), "invalid_observer_pair");
+        }
         Ok(())
     }
 }

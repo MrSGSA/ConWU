@@ -132,6 +132,8 @@ pub(crate) struct Summary {
     local_port_pools: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ipv4_recommendation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dual_ip_observation: Option<crate::discovery::tcp_nat::DualIpCheck>,
     valid_samples: usize,
     profile_source: &'static str,
     start_unix_ms: i64,
@@ -170,6 +172,7 @@ impl Trace {
                 preserves_ports: None,
                 local_port_pools: None,
                 ipv4_recommendation: None,
+                dual_ip_observation: None,
                 valid_samples: 0,
                 profile_source: "not_sampled",
                 start_unix_ms: unix_ms(),
@@ -259,6 +262,9 @@ impl Trace {
         self.profile(None, samples, classification);
         self.ipv4_guidance();
         self.stage("target_pool_prediction_stopped");
+    }
+    pub(super) fn dual_ip(&self, check: crate::discovery::tcp_nat::DualIpCheck) {
+        self.inner.lock().unwrap().dual_ip_observation = Some(check);
     }
     pub(super) fn ipv4_guidance(&self) {
         self.inner.lock().unwrap().ipv4_recommendation = Some("启用双方公网 IPv6，或在一端使用 UPnP 或静态端口转发");

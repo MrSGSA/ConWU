@@ -6,6 +6,7 @@ mod raw_first_pair;
 pub(super) use crate::assistance::raw_pair_roles;
 pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
+use crate::discovery::tcp_nat::DualIpCheck;
 use super::{Engine, OuterPath, Route, Running, remote_member};
 use crate::{
     assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply,
@@ -316,6 +317,7 @@ struct CachedEgress {
     raw_anchor_ports: Mutex<HashMap<u16, time::Instant>>,
     raw_pool_samples: Mutex<VecDeque<(time::Instant, [(u16, u16); 2])>>,
     target_pools: tokio::sync::Mutex<Option<TargetPools>>,
+    dual_ip: tokio::sync::Mutex<Option<CachedDualIp>>,
     retired: CancellationToken,
 }
 
@@ -325,6 +327,12 @@ struct TargetPools {
     measured: time::Instant,
     classification: &'static str,
     samples: usize,
+}
+
+struct CachedDualIp {
+    alternate: SocketAddrV4,
+    measured: time::Instant,
+    result: DualIpCheck,
 }
 
 impl Cache {
@@ -357,6 +365,7 @@ impl Cache {
             raw_anchor_ports: Default::default(),
             raw_pool_samples: Default::default(),
             target_pools: Default::default(),
+            dual_ip: Default::default(),
             retired: CancellationToken::new(),
         });
         entries.insert(observer, entry.clone());
@@ -428,6 +437,7 @@ impl CachedEgress {
         stop: &CancellationToken,
         trace: Option<&Trace>,
         alternate: Option<SocketAddrV4>,
+        room_observer: Option<SocketAddrV4>,
     ) -> Result<Option<Estimate>> {
         // A directly addressable source can participate as the active dialer.
         if path.local == path.mapped {
@@ -436,6 +446,40 @@ impl CachedEgress {
         }
         let began = time::Instant::now();
         let mut deadline = began + WARMUP_WAIT;
+        if let Some(observer) = room_observer {
+            // Account for the A/B check inside the existing warmup budget. The
+            // egress cache is retired when the interface or observed public IP changes.
+            let check = async {
+                let mut cached = self.dual_ip.lock().await;
+                if let Some(saved) = cached.as_ref()
+                    && saved.alternate == observer && saved.measured.elapsed() < TARGET_POOL_RECHECK
+                {
+                    return saved.result.clone();
+                }
+                let result = discovery::tcp_nat::dual_ip_check(path.observer, observer).await;
+                *cached = Some(CachedDualIp { alternate: observer, measured: time::Instant::now(), result: result.clone() });
+                result
+            };
+            let observation = tokio::select! {
+                _ = stop.cancelled() => return Ok(None),
+                _ = self.retired.cancelled() => return Ok(None),
+                result = time::timeout_at(began + WARMUP_WAIT / 2, check) => result,
+            };
+            match observation {
+                Ok(result) => {
+                    let changed = result.recommend_ipv6
+                        && result.confirms_egress(self.key.interface, self.key.local, self.key.public);
+                    if let Some(trace) = trace { trace.dual_ip(result); }
+                    if changed {
+                        // The observation invalidates reuse of A's public address as
+                        // a universal prediction. The registered peer path is still tried.
+                        if let Some(trace) = trace { trace.block_prediction("observer_public_ip_changed", 2); }
+                        return Ok(None);
+                    }
+                }
+                Err(_) => if let Some(trace) = trace { trace.stage("dual_ip_check_timeout"); },
+            }
+        }
         if let Some(alternate) = alternate {
             let check = async {
                 let mut cache = self.target_pools.lock().await;
@@ -1771,7 +1815,7 @@ impl Engine {
         let result = tokio::select! {
             _ = stop.cancelled() => return,
             _ = entry.retired.cancelled() => return,
-            result = entry.estimate(path, stop, None, None) => result,
+            result = entry.estimate(path, stop, None, None, None) => result,
         };
         if result.is_err_and(|error| error.is::<ExitChanged>()) {
             self.tcp_prediction.retire(&entry);
@@ -1949,7 +1993,7 @@ impl Engine {
         let RawPunch { path, stop, trace, .. } = punch;
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let sample = async {
-            let estimate = entry.estimate(path, stop, Some(trace), None).await?;
+            let estimate = entry.estimate(path, stop, Some(trace), None, None).await?;
             let (ports, tail) = punch.candidates(self, &entry, estimate.as_ref(), registered).await?;
             ensure!(!ports.is_empty(), "{}", if estimate.is_none() {
                 "TCP STUN 热身缺少足够的有效锚点样本"
@@ -1977,7 +2021,7 @@ impl Engine {
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let sample = async {
             if path.local == path.mapped { return Ok(None); }
-            let estimate = entry.estimate(path, stop, None, None).await?;
+            let estimate = entry.estimate(path, stop, None, None, None).await?;
             // Only the head observation is ordered with respect to the native SYN.
             // The helper's control acknowledgement alone cannot timestamp a tail anchor.
             let local = SocketAddrV4::new(*path.local.ip(), 0);
@@ -2061,7 +2105,9 @@ impl Engine {
             _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(None); },
             result = async {
                 trace.stage("warmup");
-                let estimate = entry.estimate(path, stop, Some(&trace), alternate).await?;
+                let observer = client.room_tcp_observers(state, path.observer);
+                let peer_observer = alternate.or(observer.filter(|address| address.ip() == target.ip()));
+                let estimate = entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?;
                 session.enable_dual(estimate.as_ref()).run(estimate).await
             } => result,
         };
@@ -2091,7 +2137,7 @@ impl Engine {
         path: ObservedPath,
         target: SocketAddr,
         trace: &Trace,
-        supports_dual: bool,
+        state: &Value,
         request: &CancellationToken,
     ) -> Result<bool> {
         let network = running.config.read().unwrap().clone();
@@ -2102,6 +2148,8 @@ impl Engine {
             return Ok(false);
         };
         let profile = network.profile.as_ref().context("TCP 预测成员身份缺失")?;
+        let supports_dual = state["TcpDual"].as_u64() == Some(1);
+        let observer = client.room_tcp_observers(state, path.observer);
         let peer = remote_member(profile).context("TCP 预测对端成员已移除")?;
         if running.metrics.read().unwrap().connected
             || network.paused || !network.enabled || network.settings.existing_only()
@@ -2137,7 +2185,7 @@ impl Engine {
             trace.stage("warmup");
             let estimate = tokio::select! {
                 _ = stop.cancelled() => return Ok(false),
-                result = entry.estimate(path, &stop, Some(trace), network.settings.tcp_nat_alternate(path.observer, *target.ip())) => result?,
+                result = entry.estimate(path, &stop, Some(trace), network.settings.tcp_nat_alternate(path.observer, *target.ip()), observer) => result?,
             };
             let session = session.enable_dual(estimate.as_ref());
             if conwu_core::code::raw_tcp_mode(mode) {

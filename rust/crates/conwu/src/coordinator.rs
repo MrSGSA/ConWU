@@ -23,6 +23,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::tcp_nat::filter::{self, Settings as TcpFilterSettings};
+use crate::assistance::TcpObserverPair;
 #[derive(Clone, serde::Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct WatchRequest {
@@ -117,6 +118,15 @@ struct Feed {
     accounts: HashMap<u8, Account>,
 }
 impl Registry {
+    fn advertise_observers(&self, result: &mut Value, requested: bool, source: std::net::IpAddr) {
+        if requested && let Some(pair) = *self.tcp_observers.lock().unwrap()
+            && pair.valid_for(source.is_loopback())
+        {
+            result["DualTcpStun"] = json!(1);
+            result["TcpStunObservers"] = json!(pair);
+        }
+    }
+
     fn changed(&self, network: &str, kind: &str, slot: u8, target_slot: u8) {
         let mut feeds = self.feeds.lock().unwrap();
         let feed = feeds.entry(network.into()).or_default();
@@ -239,6 +249,7 @@ async fn signed_watch(
 use crate::coordination_store::Registration;
 struct Registry {
     trust_cloudflare: bool,
+    tcp_observers: Mutex<Option<TcpObserverPair>>,
     epoch: uuid::Uuid,
     feeds: Mutex<HashMap<String, Feed>>,
     waiters: Arc<tokio::sync::Semaphore>,
@@ -298,8 +309,12 @@ pub fn status() -> Value {
     }
 }
 pub fn validate(settings: &Value) -> Result<()> {
+    validated_settings(settings).map(|_| ())
+}
+
+fn validated_settings(settings: &Value) -> Result<Option<TcpObserverPair>> {
     if settings.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(text) = settings["tcpStunListen"].as_str().filter(|text| !text.is_empty()) {
         let address: std::net::SocketAddrV4 = text.parse().context("TCP STUN 监听地址应为 IPv4:端口")?;
@@ -365,13 +380,26 @@ pub fn validate(settings: &Value) -> Result<()> {
             }
         }
     }
-    Ok(())
+    if settings["tcpStunObservers"].is_null() {
+        return Ok(None);
+    }
+    let observers: TcpObserverPair = serde_json::from_value(settings["tcpStunObservers"].clone())
+        .context("tcpStunObservers 需要 primary 与 alternate 两个 IPv4:端口")?;
+    let local_only = ip.is_loopback() && settings["trustCloudflare"] != true
+        && settings["publicUrl"].as_str().unwrap_or("").is_empty();
+    ensure!(observers.valid_for(local_only), "双 IP STUN 需要不同的可用 IPv4、相同的非特权端口；公网协调不能发布内网观测地址");
+    let listen: std::net::SocketAddrV4 = settings["tcpStunListen"].as_str()
+        .context("双 IP STUN 需要配置 tcpStunListen")?.parse()?;
+    ensure!(listen.ip().is_unspecified() && listen.port() == observers.primary.port(),
+        "tcpStunListen 需要在 0.0.0.0 上监听两处观测地址共用的端口");
+    Ok(Some(observers))
 }
 fn listener_settings(settings: &Value) -> Value {
     let mut value = settings.clone();
     if let Some(object) = value.as_object_mut() {
         object.remove("publicUrl");
         object.remove("publicCertificatePin");
+        object.remove("tcpStunObservers");
     }
     value
 }
@@ -443,7 +471,20 @@ async fn probe(url: &str, pin: &str, instance: &str) -> Value {
     }
 }
 pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
-    validate(&settings)?;
+    let tcp_observers = validated_settings(&settings)?.filter(|pair| {
+        // A wildcard listener serves both addresses only if they belong to this host.
+        // Check ownership without opening a listener or connecting to any advertised endpoint.
+        for address in [pair.primary, pair.alternate] {
+            let local = SocketAddr::new((*address.ip()).into(), 0);
+            let bound = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .and_then(|socket| socket.bind(&local.into()));
+            if let Err(error) = bound {
+                tracing::warn!(%address, %error, "本机缺少双 IP STUN 观测地址，协调服务沿用单 IP");
+                return false;
+            }
+        }
+        true
+    });
     {
         let mut running = running().lock().unwrap();
         if let Some(prior) = running.as_mut() {
@@ -451,6 +492,9 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
                 && !prior.finished.is_cancelled()
                 && listener_settings(&prior.settings) == listener_settings(&settings)
             {
+                if let Some(registry) = prior.registry.upgrade() {
+                    *registry.tcp_observers.lock().unwrap() = tcp_observers;
+                }
                 if prior.settings != settings {
                     prior.settings = settings.clone();
                     *prior.external.write().unwrap() =
@@ -513,6 +557,7 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     };
     let registry = Arc::new(Registry {
         trust_cloudflare: settings["trustCloudflare"] == true,
+        tcp_observers: Mutex::new(tcp_observers),
         epoch: uuid::Uuid::new_v4(),
         feeds: Mutex::new(HashMap::new()),
         waiters: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -869,7 +914,11 @@ async fn first_assist(
             let mut transitions = Vec::new();
             let result = r.assist.request_logged(&action, &input, source, &mut transitions);
             for transition in transitions { r.app.log("INFO", &transition); }
-            result
+            let mut result = result?;
+            if result.get("Token").is_some() {
+                r.advertise_observers(&mut result, input["DualTcpStun"].as_u64() == Some(1), source);
+            }
+            Ok(result)
         }
         .await,
     )
@@ -918,9 +967,11 @@ async fn member_assist(
     Extension(remote): Extension<SocketAddr>,
     request: Request,
 ) -> Response {
+    let source = client_source(r.trust_cloudflare, &request, remote);
+    let dual_stun = request.headers().get(crate::assistance::DUAL_STUN_HEADER)
+        .is_some_and(|header| header.as_bytes() == b"1");
     reply(
         async {
-            let source = client_source(r.trust_cloudflare, &request, remote);
             let wait = request.uri().query() == Some("wait=1");
             let auth = authenticate(&r, &request, &network)?;
             let input: crate::assistance::MemberRequest = body(request).await?;
@@ -968,7 +1019,10 @@ async fn member_assist(
             );
             Ok(result)
         }
-        .await,
+        .await.map(|mut result| {
+            r.advertise_observers(&mut result, dual_stun, source);
+            result
+        }),
     )
 }
 fn client_source(trust: bool, request: &Request, remote: SocketAddr) -> std::net::IpAddr {
@@ -1118,6 +1172,7 @@ where
     };
     let registry = Arc::new(Registry {
         trust_cloudflare: false,
+        tcp_observers: Mutex::new(None),
         epoch: uuid::Uuid::new_v4(),
         feeds: Mutex::new(HashMap::new()),
         waiters: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -1248,6 +1303,86 @@ pub async fn exchange(
 mod tests {
     use super::*;
 
+    #[test]
+    fn dual_stun_settings_require_a_covered_pair() -> Result<()> {
+        let local = json!({"listenUrl":"https://127.0.0.1:40000","tcpStunListen":"0.0.0.0:3478",
+            "tcpStunObservers":{"primary":"127.0.0.1:3478","alternate":"127.0.0.2:3478"}});
+        assert!(validated_settings(&local)?.is_some());
+        for (key, value) in [("listenUrl", json!("https://0.0.0.0:40000")),
+            ("publicUrl", json!("https://example.com/")), ("trustCloudflare", json!(true)),
+            ("tcpStunListen", json!("0.0.0.0:3479")), ("tcpStunListen", json!("127.0.0.1:3478"))] {
+            let mut settings = local.clone();
+            settings[key] = value;
+            assert!(validate(&settings).is_err(), "{key}");
+        }
+        for alternate in ["127.0.0.1:3478", "127.0.0.2:3479", "host:3478", "0.0.0.0:3478",
+                          "169.254.1.1:3478", "224.0.0.1:3478"] {
+            let mut settings = local.clone();
+            settings["tcpStunObservers"]["alternate"] = json!(alternate);
+            assert!(validate(&settings).is_err(), "{alternate}");
+        }
+        assert!(validated_settings(&json!({"tcpStunListen":"0.0.0.0:3478"}))?.is_none());
+        Ok(())
+    }
+
+    async fn check_room_observers(address: &str, pin: &str) -> Result<()> {
+        use crate::assistance::Client;
+
+        let client = Client::open(address, pin, false).await?;
+        let pair = TcpObserverPair { primary:"127.0.0.1:3478".parse()?, alternate:"127.0.0.2:3478".parse()? };
+        let create = json!({"Endpoint":"127.0.0.1:44000","HostRoom":"123456","Mode":"phantun",
+                            "Commitment":"A".repeat(64),"TcpStunObservers":{"alternate":"203.0.113.9:3478"}});
+        let (single, _) = client.create_pair_room(create.clone()).await?;
+        assert!(single.get("DualTcpStun").is_none());
+        // Exercise the real HTTPS room handler on loopback without opening a wildcard STUN listener.
+        let registry = running().lock().unwrap().as_ref().unwrap().registry.upgrade().unwrap();
+        *registry.tcp_observers.lock().unwrap() = Some(pair);
+        let (host, _) = client.create_pair_room(create).await?;
+        let room = host["Room"].as_str().unwrap();
+        let join = json!({"Code":room,"Mode":"phantun","RequestId":conwu_core::id(),"Commitment":"B".repeat(64)});
+        let (guest, _) = client.join_pair_room(&join).await?;
+        let poll = json!({"Token":host["Token"]});
+        let state = client.room(room, &poll).await?;
+        for reply in [&host, &guest, &state] {
+            assert_eq!(client.room_tcp_observers(reply, pair.primary), Some(pair.alternate));
+            assert_eq!(client.room_tcp_observers(reply, "127.0.0.3:3478".parse()?), None);
+        }
+        let mut unknown = state.clone();
+        unknown["DualTcpStun"] = json!(2);
+        assert_eq!(client.room_tcp_observers(&unknown, pair.primary), None);
+        let old = client.post(&format!("v1/punch-assist/{room}"), &poll, None).await?;
+        assert!(old.get("TcpStunObservers").is_none() && old.get("DualTcpStun").is_none());
+        assert!(client.room(room, &json!({"Token":"0".repeat(64)})).await.is_err());
+        let tofu = Client::open(address, "", true).await?;
+        assert!(tofu.room(room, &poll).await?.get("DualTcpStun").is_none());
+        assert_eq!(tofu.room_tcp_observers(&state, pair.primary), None);
+
+        let mut profile = identity::Profile::create("tcp")?;
+        profile.issue(None)?;
+        let network = &profile.pair.network;
+        let token = hex::encode_upper(profile.pair.key("discovery-auth"));
+        registry.registrations.lock().unwrap().insert(network.clone(), Registration {
+            auth: hex::encode_upper(c::hash(format!("Bearer {token}").as_bytes())),
+            directory: profile.directory.clone().unwrap(),
+        });
+        let boot = uuid::Uuid::new_v4();
+        let endpoint = "127.0.0.1:44000".parse()?;
+        let (member, _) = client.member(&profile, boot, endpoint, false, false, None).await?;
+        assert_eq!(client.room_tcp_observers(&member, pair.primary), Some(pair.alternate));
+        let member_input = crate::assistance::MemberRequest::create(&profile, boot, endpoint)?;
+        let legacy_member: Value = crate::transport::pinned_http(pin)?
+            .post(format!("{address}v3/mesh/{network}/tcp-assist")).bearer_auth(&token)
+            .json(&member_input).send().await?.error_for_status()?.json().await?;
+        assert!(legacy_member.get("DualTcpStun").is_none());
+        let path = format!("v3/mesh/{network}/tcp-assist");
+        let mut invalid = serde_json::to_value(member_input)?;
+        invalid["Signature"] = json!("invalid");
+        assert!(client.post(&path, &invalid, Some(&token)).await.is_err());
+        registry.registrations.lock().unwrap().remove(network);
+        *registry.tcp_observers.lock().unwrap() = None;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn dual_stack_coordinator_reflects_the_clients_address_family() -> Result<()> {
         let listener = bind_coordinator("[::]:0".parse()?).await?;
@@ -1275,6 +1410,7 @@ mod tests {
         let mut settings = json!({"enabled":true,"listenUrl":address,"trustCloudflare":false});
         configure(app.clone(), settings.clone()).await?;
         let pin = status()["certificatePin"].as_str().unwrap().to_owned();
+        check_room_observers(&address, &pin).await?;
         let http = crate::transport::pinned_http(&pin)?;
         let before: Value = http
             .get(format!("{address}health?challenge={}", "a".repeat(32)))
@@ -1379,6 +1515,7 @@ mod tests {
         }
         let registry = Arc::new(Registry {
             trust_cloudflare: false,
+            tcp_observers: Mutex::new(None),
             epoch: uuid::Uuid::new_v4(),
             feeds: Mutex::new(HashMap::new()),
             waiters: Arc::new(tokio::sync::Semaphore::new(64)),
