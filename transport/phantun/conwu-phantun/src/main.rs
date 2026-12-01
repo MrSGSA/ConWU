@@ -2,11 +2,13 @@
 //! this child sees only already protected datagrams and public endpoint tuples.
 mod datagram;
 mod parent;
+mod punch;
 mod round_counts;
 mod platform;
 
 use datagram::{Datagrams, IPV6_MIN_MTU, MAX_DATAGRAM_IPV4, MAX_DATAGRAM_IPV6};
-use fake_tcp::{Socket, Stack};
+use fake_tcp::{HandshakeObservation, Socket, Stack};
+use punch::Command;
 use serde_json::json;
 use std::{
     io,
@@ -163,7 +165,7 @@ fn event(value: serde_json::Value) {
 
 fn info() -> serde_json::Value {
     json!({"component":"ConWU.Phantun", "abi":ABI, "wire":"phantun-0.8", "maxDatagram":MAX_DATAGRAM_IPV4,
-        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,
+        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"punchOptions":1,
         "ipv6":true,"ipv6MaxDatagram":MAX_DATAGRAM_IPV6,"ipv6MinMtu":IPV6_MIN_MTU,"ipv6Framing":1})
 }
 
@@ -212,6 +214,12 @@ async fn forward_server(
     }
 }
 
+fn reject_probe(peer: SocketAddr, id: Option<String>, reason: &str) {
+    if let Some(id) = id {
+        event(json!({"event":"probe-rejected","abi":ABI,"peer":peer,"id":id,"reason":reason}));
+    }
+}
+
 async fn run(config: Config) -> io::Result<()> {
     // Validate parent before acquiring any packet capture or UDP endpoint.
     let parent_gone = parent::watch(config.parent)?;
@@ -226,12 +234,13 @@ async fn run(config: Config) -> io::Result<()> {
     if config.server {
         stack.listen(config.source.port());
         event(
-            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1}),
+            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1}),
         );
         let connector=stack.connector();
         let mut peers=std::collections::HashMap::<SocketAddr,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
         let mut tasks=tokio::task::JoinSet::new();
-        let mut counts = round_counts::RoundCounts::new(event);
+        let mut counts = round_counts::RoundCounts::for_attempts(event);
+        let mut rounds = punch::Rounds::default();
         let mut flush = tokio::time::interval(Duration::from_secs(2));
         tokio::select! {
             _ = parent_gone => Ok(()),
@@ -242,7 +251,10 @@ async fn run(config: Config) -> io::Result<()> {
                 loop {
                     tokio::select! {
                         Some(Ok(peer))=tasks.join_next(),if !tasks.is_empty()=>{peers.remove(&peer);},
-                        _=flush.tick()=>counts.flush(false),
+                        _=flush.tick()=>{
+                            counts.flush(false);
+                            rounds.expire();
+                        },
                         command=commands.recv()=>{
                             let Some(command)=command else{return Ok(());};
                             if config.source.is_ipv6() { continue; }
@@ -251,39 +263,90 @@ async fn run(config: Config) -> io::Result<()> {
                                     *config.control_peer.write().unwrap()=Some(peer);
                                     event(json!({"event":"protected","abi":ABI,"peer":peer.to_string(),"id":id}));
                                 },
-                                Command::Punch(peer,greeting,probe,round)=>{
+                                Command::Punch(punch::Punch { peer, greeting, mut probe, round, options }) => {
                                     let remote = SocketAddr::V4(peer);
                                     let reused = peers.contains_key(&remote);
                                     let blocked = Some(peer) == *config.control_peer.read().unwrap()
                                         || config.peer_ip.is_some_and(|ip| *peer.ip() != ip);
-                                    let stats = round.map(|id| counts.command(&id, remote, reused && !blocked,
-                                        blocked || !reused && peers.len() >= 64)).unwrap_or_default();
-                                    if blocked {
+                                    let mut schedule = round.as_deref().filter(|_| !blocked).map(|id| {
+                                        let row = rounds.get(id);
+                                        row.configure(options);
+                                        row
+                                    });
+                                    let cancelled = schedule.as_ref().is_some_and(|row| row.cancelled(remote, reused));
+                                    let skipped = blocked || !reused && !cancelled
+                                        && (peers.len() >= 64 || options.max_syn_attempts == Some(0));
+                                    let stats = round.as_deref().map(|id| counts.command(id, remote,
+                                        reused && !blocked && !cancelled, skipped)).unwrap_or_default();
+                                    if cancelled {
+                                        stats.mark(round_counts::CANCELLED);
+                                        reject_probe(remote, probe, "Phantun round already established");
                                         continue;
                                     }
-                                    let peer = SocketAddr::V4(peer);
-                                    if let Some(tx)=peers.get(&peer){let _=tx.try_send(greeting);continue;}
-                                    if peers.len()>=64{continue;}
-                                    let (tx,rx)=tokio::sync::mpsc::channel(8);let _=tx.try_send(greeting);peers.insert(peer,tx);
-                                    let active=connector.clone();let target=config.remote;let port=config.source.port();
-                                    tasks.spawn(async move{
-                                        let opened = active.connect_observed(peer, port, || {
-                                            stats.mark(round_counts::SYN);
-                                            if let Some(id) = probe {
-                                                let submitted = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                                                event(json!({"event":"syn-sent","abi":ABI,"peer":peer,"id":id,"submittedUs":submitted}));
-                                            }
-                                        }, |observation| stats.mark(match observation {
-                                            fake_tcp::HandshakeObservation::Response => round_counts::RESPONSE,
-                                            fake_tcp::HandshakeObservation::Reset => round_counts::RESPONSE | round_counts::RESET,
-                                            fake_tcp::HandshakeObservation::Timeout => round_counts::TIMEOUT,
-                                        }));
-                                        match tokio::time::timeout(Duration::from_secs(8),opened).await {
-                                            Ok(Some(socket)) => if let Err(error)=forward_server(socket,target,rx).await{event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));},
-                                            Err(_) => stats.mark(round_counts::TIMEOUT),
-                                            Ok(None) => {}
+                                    if skipped {
+                                        if !blocked && options.max_syn_attempts == Some(0) {
+                                            reject_probe(remote, probe, "Phantun SYN limit is zero");
                                         }
-                                        peer
+                                        continue;
+                                    }
+                                    if let Some(tx) = peers.get(&remote) {
+                                        let _ = tx.try_send(greeting);
+                                        continue;
+                                    }
+                                    let schedule = schedule.take().map(punch::Round::schedule).unwrap_or_default();
+                                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                                    let _ = tx.try_send(greeting);
+                                    peers.insert(remote, tx);
+                                    let active = connector.clone();
+                                    let target = config.remote;
+                                    let port = config.source.port();
+                                    tasks.spawn(async move {
+                                        let mut observe = |observation| {
+                                            let flag = match observation {
+                                                HandshakeObservation::FirstSyn => {
+                                                    schedule.submitted();
+                                                    if let Some(id) = probe.take() {
+                                                        let submitted = std::time::SystemTime::now()
+                                                            .duration_since(std::time::UNIX_EPOCH)
+                                                            .unwrap_or_default().as_micros() as u64;
+                                                        event(json!({"event":"syn-sent","abi":ABI,"peer":remote,
+                                                            "id":id,"submittedUs":submitted}));
+                                                    }
+                                                    round_counts::SYN
+                                                }
+                                                HandshakeObservation::Response => round_counts::RESPONSE,
+                                                HandshakeObservation::Reset => round_counts::RESPONSE | round_counts::RESET,
+                                                HandshakeObservation::ResetSent => round_counts::RESET_SENT,
+                                                HandshakeObservation::Timeout => round_counts::TIMEOUT,
+                                                HandshakeObservation::Cancelled => {
+                                                    reject_probe(remote, probe.take(), "Phantun candidate cancelled");
+                                                    round_counts::CANCELLED
+                                                }
+                                            };
+                                            stats.mark(flag);
+                                        };
+                                        let opened = tokio::select! {
+                                            biased;
+                                            () = schedule.cancelled() => {
+                                                observe(HandshakeObservation::Cancelled);
+                                                None
+                                            }
+                                            () = schedule.ready() => active.connect_candidate(
+                                                remote, port, options.into(), schedule.cancelled(), observe,
+                                            ).await,
+                                        };
+                                        schedule.release_turn();
+                                        if opened.is_some() {
+                                            schedule.established(remote);
+                                        }
+                                        drop(schedule);
+                                        drop(stats);
+                                        if let Some(socket) = opened
+                                            && let Err(error) = forward_server(socket, target, rx).await
+                                        {
+                                            event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));
+                                        }
+                                        remote
                                     });
                                 }
                             }
@@ -384,7 +447,6 @@ fn main() {
     std::process::exit(0);
 }
 
-enum Command { Punch(SocketAddrV4,Vec<u8>,Option<String>,Option<String>),Protect(SocketAddrV4,String) }
 fn input_commands()->io::Result<(tokio::sync::mpsc::Receiver<Command>,tokio::sync::oneshot::Receiver<()>)>{
     let(tx,rx)=tokio::sync::mpsc::channel(8);let(stop,stopped)=tokio::sync::oneshot::channel();
     std::thread::Builder::new().name("phantun-control".into()).spawn(move||{
@@ -392,35 +454,7 @@ fn input_commands()->io::Result<(tokio::sync::mpsc::Receiver<Command>,tokio::syn
         loop {
             let mut line=Vec::with_capacity(128);
             if !matches!(reader.by_ref().take(513).read_until(b'\n',&mut line),Ok(1..=512))||!line.ends_with(b"\n"){break;}
-            let Ok(v)=serde_json::from_slice::<serde_json::Value>(&line) else {break;};
-            let Some(o)=v.as_object() else{break;};
-            let Some(peer)=v["peer"].as_str().and_then(|p|p.parse::<SocketAddrV4>().ok()) else{break;};
-            if peer.port()==0||peer.ip().is_unspecified()||peer.ip().is_loopback()||peer.ip().is_multicast()||peer.ip().is_broadcast(){break;}
-            let command=match v["command"].as_str(){
-                Some("protect") if o.len()==3=>{
-                    let Some(id)=v["id"].as_str().filter(|s|s.len()==32&&s.bytes().all(|b|b.is_ascii_hexdigit())) else{break;};
-                    Command::Protect(peer,id.into())
-                },
-                Some("probe") if o.len() == 3 => {
-                    let Some(id) = v["id"].as_str().filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {break;};
-                    Command::Punch(peer, Vec::new(), Some(id.into()), None)
-                }
-                Some("round-punch") if o.len() == 3 => {
-                    let Some(round) = v["round"].as_str().filter(|s| round_counts::valid_id(s)) else { break; };
-                    Command::Punch(peer,Vec::new(),None,Some(round.into()))
-                }
-                Some("round-probe") if o.len() == 4 => {
-                    let Some(round) = v["round"].as_str().filter(|s| round_counts::valid_id(s)) else { break; };
-                    let Some(id) = v["id"].as_str().filter(|s| round_counts::valid_id(s)) else { break; };
-                    Command::Punch(peer,Vec::new(),Some(id.to_owned()),Some(round.into()))
-                }
-                Some("punch") if (2..=3).contains(&o.len())=>{
-                    let hello=if o.len()==3 {
-                        let Some(text)=v["hello"].as_str().filter(|s|!s.is_empty()&&s.len()<=256&&s.len()%2==0&&s.bytes().all(|b|b.is_ascii_hexdigit())) else{break;};
-                        (0..text.len()).step_by(2).map(|i|u8::from_str_radix(&text[i..i+2],16).unwrap()).collect()
-                    }else{vec![]};Command::Punch(peer,hello,None,None)
-                },_=>break
-            };
+            let Some(command) = punch::parse(&line) else { break; };
             if tx.blocking_send(command).is_err(){break;}
         }let _=stop.send(());
     })?;Ok((rx,stopped))

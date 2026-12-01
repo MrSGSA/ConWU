@@ -87,10 +87,27 @@ pub(crate) fn round_summary(carrier: &str, data: &Value) -> Option<crate::runtim
         let n = data[key].as_u64()?;
         text.push_str(&format!(" {key}={n}"));
     }
+    for key in ["rstSent", "cancelled"] {
+        if let Some(count) = data[key].as_u64() {
+            text.push_str(&format!(" {key}={count}"));
+        }
+    }
     for key in ["firstSynMs", "lastEventMs"] {
         if let Some(ms) = data[key].as_u64() { text.push_str(&format!(" {key}={ms}")); }
     }
     Some(crate::runtime::Event::Log { level: "INFO".into(), text })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PhantunPunchOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_syn_attempts: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppress_timeout_rst: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_pending_on_established: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pacing_interval_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -103,6 +120,7 @@ pub struct Control {
     pub source: SocketAddr,
     pub confirms_syn: bool,
     round_summary: bool,
+    phantun_punch_options: bool,
 }
 
 struct PendingReply<'a> {
@@ -131,7 +149,8 @@ impl Control {
             }
         });
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
-            handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false }
+            handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
+            phantun_punch_options: false }
     }
     pub(crate) fn visit_handshakes(&self, ip: IpAddr, since: i64, mut visit: impl FnMut(SocketAddr, &'static str, i64, Option<u32>)) {
         for (&(peer, stage), &(at, injected)) in self.handshake_stages.lock().unwrap().iter() {
@@ -146,25 +165,64 @@ impl Control {
         }
     }
     pub async fn punch(&self, peer: SocketAddr, hello: &[u8]) -> Result<()> {
+        self.punch_with_options(peer, hello, PhantunPunchOptions::default()).await
+    }
+    pub(crate) async fn punch_with_options(
+        &self,
+        peer: SocketAddr,
+        hello: &[u8],
+        options: PhantunPunchOptions,
+    ) -> Result<()> {
         ensure!(peer.is_ipv4() && hello.len() <= 128, "协同探测参数无效");
         let mut command = json!({"command":"punch","peer":peer.to_string()});
         if !hello.is_empty() {
             command["hello"] = json!(hex::encode(hello));
         }
+        self.apply_phantun_options(&mut command, options);
         self.commands.send(command).await?;
         Ok(())
     }
     pub(crate) async fn round_punch(&self, peer: SocketAddr, round: uuid::Uuid) -> Result<()> {
-        if !self.round_summary || round.is_nil() { return self.punch(peer, &[]).await; }
+        self.round_punch_with_options(peer, round, PhantunPunchOptions::default()).await
+    }
+    pub(crate) async fn round_punch_with_options(
+        &self,
+        peer: SocketAddr,
+        round: uuid::Uuid,
+        options: PhantunPunchOptions,
+    ) -> Result<()> {
+        if !self.round_summary || round.is_nil() {
+            return self.punch_with_options(peer, &[], options).await;
+        }
         ensure!(peer.is_ipv4(), "协同探测需要 IPv4");
-        self.commands.send(json!({"command":"round-punch","peer":peer,"round":round.simple().to_string()})).await?;
+        let mut command = json!({"command":"round-punch","peer":peer,"round":round.simple().to_string()});
+        self.apply_phantun_options(&mut command, options);
+        self.commands.send(command).await?;
         Ok(())
     }
     pub(crate) async fn round_probe(&self, peer: SocketAddr, wait: Duration, round: uuid::Uuid, mimic: bool) -> Result<u64> {
+        self.round_probe_with_options(peer, wait, round, mimic, PhantunPunchOptions::default()).await
+    }
+    pub(crate) async fn round_probe_with_options(
+        &self,
+        peer: SocketAddr,
+        wait: Duration,
+        round: uuid::Uuid,
+        mimic: bool,
+        options: PhantunPunchOptions,
+    ) -> Result<u64> {
         ensure!(self.confirms_syn && peer.is_ipv4(), "承载不支持 TCP SYN 发送确认");
         if mimic || !self.round_summary { return self.probe(peer, wait, mimic.then_some(round)).await; }
-        self.request(json!({"command":"round-probe","peer":peer,"round":round.simple().to_string()}), conwu_core::id(),wait)
+        let mut command = json!({"command":"round-probe","peer":peer,"round":round.simple().to_string()});
+        self.apply_phantun_options(&mut command, options);
+        self.request(command, conwu_core::id(), wait)
             .await?.context("承载未返回 SYN 提交时间")
+    }
+    fn apply_phantun_options(&self, command: &mut Value, options: PhantunPunchOptions) {
+        if self.phantun_punch_options && options != PhantunPunchOptions::default() {
+            let Value::Object(fields) = json!(options) else { unreachable!() };
+            command.as_object_mut().unwrap().extend(fields);
+        }
     }
     pub async fn protect(&self, peer: SocketAddr) -> Result<()> {
         self.confirmed("protect", peer, Duration::from_secs(2)).await.map(drop)
@@ -620,6 +678,7 @@ async fn spawn(
         source,
         confirms_syn: ready["synConfirmation"] == true,
         round_summary: ready["roundSummary"] == 1,
+        phantun_punch_options: mode == "phantun" && ready["punchOptions"] == 1,
     });
     Ok((
         Helper {
@@ -1696,6 +1755,58 @@ mod tests {
             .is_some_and(|error| error.raw_os_error() == Some(code))));
     }
     use super::*;
+
+    #[tokio::test]
+    async fn phantun_punch_options_are_only_sent_to_a_capable_worker() -> Result<()> {
+        let peer: SocketAddr = "192.0.2.1:46004".parse()?;
+        let round = uuid::Uuid::new_v4();
+        let (commands, mut queue) = mpsc::channel(4);
+        let mut control = Control::test_probe_control("192.0.2.2:46101".parse()?, false);
+        control.commands = commands;
+        control.round_summary = true;
+        let legacy = json!({"command":"round-punch","peer":peer,"round":round.simple().to_string()});
+        let options = PhantunPunchOptions {
+            max_syn_attempts: Some(1),
+            suppress_timeout_rst: Some(true),
+            cancel_pending_on_established: Some(true),
+            pacing_interval_ms: Some(20),
+        };
+        control.round_punch_with_options(peer, round, options).await?;
+        assert_eq!(queue.recv().await, Some(legacy.clone()));
+
+        control.phantun_punch_options = true;
+        control.round_punch(peer, round).await?;
+        assert_eq!(queue.recv().await, Some(legacy.clone()));
+        control.round_punch_with_options(peer, round, options).await?;
+        let mut configured = legacy;
+        configured["max_syn_attempts"] = json!(1);
+        configured["suppress_timeout_rst"] = json!(true);
+        configured["cancel_pending_on_established"] = json!(true);
+        configured["pacing_interval_ms"] = json!(20);
+        assert_eq!(queue.recv().await, Some(configured));
+
+        control.round_summary = false;
+        control.phantun_punch_options = false;
+        control.round_punch_with_options(peer, round, options).await?;
+        assert_eq!(queue.recv().await, Some(json!({"command":"punch","peer":peer})));
+        Ok(())
+    }
+
+    #[test]
+    fn round_logs_accept_legacy_summaries_and_include_optional_counts() {
+        let mut data = json!({"round":"a".repeat(32),"commands":8,"reused":0,"skipped":0,
+            "firstSyn":4,"response":1,"rst":0,"timeout":0});
+        let Some(crate::runtime::Event::Log { text, .. }) = round_summary("phantun", &data) else {
+            panic!("legacy round summary");
+        };
+        assert!(text.ends_with("firstSyn=4 response=1 rst=0 timeout=0"));
+        data["cancelled"] = json!(7);
+        data["rstSent"] = json!(0);
+        let Some(crate::runtime::Event::Log { text, .. }) = round_summary("phantun", &data) else {
+            panic!("round summary with optional counts");
+        };
+        assert!(text.ends_with("rstSent=0 cancelled=7"));
+    }
 
     #[test]
     fn recovery_receivers_use_only_supported_capture_arguments() {

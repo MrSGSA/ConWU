@@ -71,6 +71,7 @@ const MPSC_BUFFER_LEN: usize = 128;
 const MAX_UNACKED_LEN: u32 = 128 * 1024 * 1024; // 128MB
 const MAX_CONNECTIONS: usize = 64;
 const MAX_CONNECTIONS_PER_IP: usize = 32;
+const PROBE_DEADLINE: time::Duration = time::Duration::from_secs(8);
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 struct AddrTuple {
@@ -88,12 +89,36 @@ impl AddrTuple {
 }
 
 struct Shared {
-    tuples: RwLock<HashMap<AddrTuple, flume::Sender<Bytes>>>,
+    tuples: RwLock<Tuples>,
     listening: RwLock<HashSet<u16>>,
     tun: Vec<Arc<dyn TunDevice>>,
     ready: mpsc::Sender<Socket>,
     tuples_purge: broadcast::Sender<AddrTuple>,
     failure: watch::Sender<Option<String>>,
+}
+
+#[derive(Default)]
+struct Tuples {
+    active: HashMap<AddrTuple, flume::Sender<Bytes>>,
+    quiet: HashMap<AddrTuple, time::Instant>,
+}
+
+impl Tuples {
+    fn insert(&mut self, tuple: AddrTuple, incoming: flume::Sender<Bytes>) {
+        self.quiet.remove(&tuple);
+        assert!(self.active.insert(tuple, incoming).is_none());
+    }
+
+    fn quiet_for_delayed_packets(&mut self, tuple: AddrTuple) {
+        let now = time::Instant::now();
+        self.quiet.retain(|_, until| *until > now);
+        if self.quiet.len() >= MAX_CONNECTIONS
+            && let Some(oldest) = self.quiet.iter().min_by_key(|(_, until)| *until).map(|(key, _)| key.clone())
+        {
+            self.quiet.remove(&oldest);
+        }
+        self.quiet.insert(tuple, now + PROBE_DEADLINE);
+    }
 }
 
 pub struct Stack {
@@ -121,6 +146,7 @@ pub struct Socket {
     last_ack: AtomicU32,
     state: State,
     handshake_ack: u32,
+    registered: bool,
 }
 
 /// A socket that represents a unique TCP connection between a server and client.
@@ -155,6 +181,7 @@ impl Socket {
                 last_ack: AtomicU32::new(ack.unwrap_or(0)),
                 state,
                 handshake_ack: ack.unwrap_or(0),
+                registered: true,
             },
             incoming_tx,
         )
@@ -312,23 +339,38 @@ impl Socket {
         }
     }
 
-    async fn connect(&mut self, on_syn: impl FnOnce(), mut observe: impl FnMut(HandshakeObservation)) -> Option<()> {
+    async fn connect(
+        &mut self,
+        max_syn_attempts: Option<u8>,
+        mut observe: impl FnMut(HandshakeObservation),
+    ) -> Option<()> {
         // Keep the original ISN across crossed SYNs and retransmissions. Both
         // ends may actively open the tuple while retaining their own wire.
-        let mut on_syn = Some(on_syn);
-        for attempt in 0..RETRIES {
-            let flags = if matches!(self.state, State::SynReceived) {
+        let mut attempts = 0;
+        let mut syn_ack_attempts = 0;
+        loop {
+            let crossed = matches!(self.state, State::SynReceived);
+            let (attempt, limit) = match max_syn_attempts {
+                Some(_) if crossed => (&mut syn_ack_attempts, RETRIES),
+                Some(limit) => (&mut attempts, usize::from(limit)),
+                None => (&mut attempts, RETRIES),
+            };
+            if *attempt >= limit {
+                return None;
+            }
+            *attempt += 1;
+            let flags = if crossed {
                 tcp::TcpFlags::SYN | tcp::TcpFlags::ACK
             } else { self.state = State::SynSent; tcp::TcpFlags::SYN };
             self.tun.send(&self.build_tcp_packet(flags, None)).await.ok()?;
-            if let Some(report) = on_syn.take() {
-                report();
+            if *attempt == 1 && !crossed {
+                observe(HandshakeObservation::FirstSyn);
             }
             let buf = match time::timeout(TIMEOUT, self.incoming.recv_async()).await {
                 Ok(Ok(buf)) => buf,
                 Ok(Err(_)) => return None,
                 Err(_) => {
-                    if attempt + 1 == RETRIES { observe(HandshakeObservation::Timeout); }
+                    if *attempt == limit { observe(HandshakeObservation::Timeout); }
                     continue;
                 }
             };
@@ -356,32 +398,45 @@ impl Socket {
             self.state = State::Established;
             return Some(());
         }
-        None
+    }
+
+    fn release(&mut self, quiet: bool) -> bool {
+        if !std::mem::replace(&mut self.registered, false) {
+            return false;
+        }
+        let tuple = AddrTuple::new(self.local_addr, self.remote_addr);
+        {
+            let mut tuples = self.shared.tuples.write().unwrap();
+            assert!(tuples.active.remove(&tuple).is_some());
+            if quiet && !matches!(self.state, State::Idle) {
+                // Retire the active slot immediately and ignore delayed packets
+                // from this handshake until an explicit new open or expiry.
+                tuples.quiet_for_delayed_packets(tuple.clone());
+            }
+        }
+        let _ = self.shared.tuples_purge.send(tuple);
+
+        let sent_reset = !quiet && {
+            let buf = build_tcp_packet(
+                self.local_addr,
+                self.remote_addr,
+                self.seq.load(Ordering::Relaxed),
+                0,
+                tcp::TcpFlags::RST,
+                None,
+            );
+            self.tun.try_send(&buf).inspect_err(|e| {
+                warn!("Unable to send RST to remote end: {}", e);
+            }).is_ok()
+        };
+        info!("Fake TCP connection to {} closed", self);
+        sent_reset
     }
 }
 
 impl Drop for Socket {
-    /// Drop the socket and close the TCP connection
     fn drop(&mut self) {
-        let tuple = AddrTuple::new(self.local_addr, self.remote_addr);
-        // dissociates ourself from the dispatch map
-        assert!(self.shared.tuples.write().unwrap().remove(&tuple).is_some());
-        // purge cache
-        let _ = self.shared.tuples_purge.send(tuple);
-
-        let buf = build_tcp_packet(
-            self.local_addr,
-            self.remote_addr,
-            self.seq.load(Ordering::Relaxed),
-            0,
-            tcp::TcpFlags::RST,
-            None,
-        );
-        if let Err(e) = self.tun.try_send(&buf) {
-            warn!("Unable to send RST to remote end: {}", e);
-        }
-
-        info!("Fake TCP connection to {} closed", self);
+        self.release(false);
     }
 }
 
@@ -408,7 +463,7 @@ impl Stack {
         let (tuples_purge_tx, _tuples_purge_rx) = broadcast::channel(16);
         let (failure, _) = watch::channel(None);
         let shared = Arc::new(Shared {
-            tuples: RwLock::new(HashMap::new()),
+            tuples: RwLock::new(Tuples::default()),
             tun: tun.clone(),
             listening: RwLock::new(HashSet::new()),
             ready: ready_tx,
@@ -465,7 +520,7 @@ impl Stack {
 
             {
                 let mut tuples = self.shared.tuples.write().unwrap();
-                if tuples.contains_key(&tuple) {
+                if tuples.active.contains_key(&tuple) {
                     trace!(
                         "Fake TCP connection to {}, local port number {} already in use, trying another one",
                         addr, local_port
@@ -483,10 +538,10 @@ impl Stack {
                     State::Idle,
                 );
 
-                assert!(tuples.insert(tuple, incoming).is_none());
+                tuples.insert(tuple, incoming);
             }
 
-            return sock.connect(|| {}, |_| {}).await.map(|_| sock);
+            return sock.connect(None, |_| {}).await.map(|_| sock);
         }
 
         error!(
@@ -547,7 +602,10 @@ impl Stack {
                                 trace!("Cache miss, checking the shared tuples table for connection");
                                 let sender = {
                                     let tuples = shared.tuples.read().unwrap();
-                                    tuples.get(&tuple).cloned()
+                                    if tuples.quiet.get(&tuple).is_some_and(|until| *until > time::Instant::now()) {
+                                        continue;
+                                    }
+                                    tuples.active.get(&tuple).cloned()
                                 };
 
                                 if let Some(c) = sender {
@@ -569,9 +627,10 @@ impl Stack {
                                 // SYN seen on listening socket
                                 if tcp_packet.get_sequence() == 0 {
                                     let mut tuples = shared.tuples.write().unwrap();
-                                    if tuples.len() >= MAX_CONNECTIONS
-                                        || tuples.keys().filter(|t| t.remote_addr.ip() == remote_addr.ip()).count() >= MAX_CONNECTIONS_PER_IP
-                                        || tuples.contains_key(&tuple) {
+                                    if tuples.active.len() >= MAX_CONNECTIONS
+                                        || tuples.active.keys().filter(|t| t.remote_addr.ip() == remote_addr.ip()).count() >= MAX_CONNECTIONS_PER_IP
+                                        || tuples.active.contains_key(&tuple)
+                                        || tuples.quiet.get(&tuple).is_some_and(|until| *until > time::Instant::now()) {
                                         continue;
                                     }
                                     let (sock, incoming) = Socket::new(
@@ -630,7 +689,20 @@ impl Stack {
 }
 
 /// Active opens can run alongside the listener without borrowing its accept queue.
-pub enum HandshakeObservation { Response, Reset, Timeout }
+pub enum HandshakeObservation {
+    FirstSyn,
+    Response,
+    Reset,
+    ResetSent,
+    Timeout,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct HandshakeOptions {
+    pub max_syn_attempts: Option<u8>,
+    pub suppress_timeout_rst: bool,
+}
 
 #[derive(Clone)]
 pub struct Connector {
@@ -650,8 +722,60 @@ impl Connector {
     }
 
     pub async fn connect_observed(
-        &self, addr: SocketAddr, port: u16, on_syn: impl FnOnce(), observe: impl FnMut(HandshakeObservation),
+        &self, addr: SocketAddr, port: u16, on_syn: impl FnOnce(), mut observe: impl FnMut(HandshakeObservation),
     ) -> Option<Socket> {
+        let mut socket = self.open(addr, port)?;
+        let mut on_syn = Some(on_syn);
+        socket.connect(None, |observation| match observation {
+            HandshakeObservation::FirstSyn => {
+                if let Some(report) = on_syn.take() {
+                    report();
+                }
+            }
+            observation => observe(observation),
+        }).await.map(|_| socket)
+    }
+
+    pub async fn connect_candidate(
+        &self,
+        addr: SocketAddr,
+        port: u16,
+        options: HandshakeOptions,
+        cancelled: impl Future<Output = ()>,
+        mut observe: impl FnMut(HandshakeObservation),
+    ) -> Option<Socket> {
+        if options.max_syn_attempts == Some(0) {
+            return None;
+        }
+        let mut socket = self.open(addr, port)?;
+        let mut timed_out = false;
+        let opened = tokio::select! {
+            biased;
+            () = cancelled => {
+                socket.release(true);
+                observe(HandshakeObservation::Cancelled);
+                return None;
+            }
+            result = time::timeout(PROBE_DEADLINE, socket.connect(options.max_syn_attempts, |observation| {
+                timed_out |= matches!(observation, HandshakeObservation::Timeout);
+                observe(observation);
+            })) => result,
+        };
+        match opened {
+            Ok(Some(())) => return Some(socket),
+            Ok(None) => {}
+            Err(_) => {
+                timed_out = true;
+                observe(HandshakeObservation::Timeout);
+            }
+        }
+        if socket.release(timed_out && options.suppress_timeout_rst) {
+            observe(HandshakeObservation::ResetSent);
+        }
+        None
+    }
+
+    fn open(&self, addr: SocketAddr, port: u16) -> Option<Socket> {
         if port == 0 {
             return None;
         }
@@ -662,22 +786,19 @@ impl Connector {
         };
         let local = SocketAddr::new(ip, port);
         let tuple = AddrTuple::new(local, addr);
-        let mut socket = {
-            let mut tuples = self.shared.tuples.write().unwrap();
-            if tuples.len() >= MAX_CONNECTIONS || tuples.contains_key(&tuple) {
-                return None;
-            }
-            let (socket, incoming) = Socket::new(
-                self.shared.clone(),
-                self.shared.tun[0].clone(),
-                local,
-                addr,
-                None,
-                State::Idle,
-            );
-            tuples.insert(tuple, incoming);
-            socket
-        };
-        socket.connect(on_syn, observe).await.map(|_| socket)
+        let mut tuples = self.shared.tuples.write().unwrap();
+        if tuples.active.len() >= MAX_CONNECTIONS || tuples.active.contains_key(&tuple) {
+            return None;
+        }
+        let (socket, incoming) = Socket::new(
+            self.shared.clone(),
+            self.shared.tun[0].clone(),
+            local,
+            addr,
+            None,
+            State::Idle,
+        );
+        tuples.insert(tuple, incoming);
+        Some(socket)
     }
 }

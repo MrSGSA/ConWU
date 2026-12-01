@@ -220,11 +220,11 @@ async fn simultaneous_closes_do_not_panic_purge_cache_or_prevent_tuple_reuse() {
     for port in 41000..41024 {
         sockets.push(connect(&mut client, &mut server, port).await);
     }
-    assert_eq!(client.shared.tuples.read().unwrap().len(), 24);
+    assert_eq!(client.shared.tuples.read().unwrap().active.len(), 24);
     drop(sockets);
     time::sleep(time::Duration::from_millis(30)).await;
-    assert!(client.shared.tuples.read().unwrap().is_empty());
-    assert!(server.shared.tuples.read().unwrap().is_empty());
+    assert!(client.shared.tuples.read().unwrap().active.is_empty());
+    assert!(server.shared.tuples.read().unwrap().active.is_empty());
     let (client, server) = connect(&mut client, &mut server, 41000).await;
     client.send(b"rejoined").await.unwrap();
     let mut buffer = [0u8; 1500];
@@ -289,8 +289,14 @@ async fn simultaneous_open_keeps_original_sequences_and_delivers_datagrams() {
     let (mut response_a, mut response_b) = (false, false);
     let (a, b) = time::timeout(time::Duration::from_secs(5), async {
         tokio::join!(
-            sa.connect(|| sent_a = true, |event| response_a |= matches!(event, HandshakeObservation::Response)),
-            sb.connect(|| sent_b = true, |event| response_b |= matches!(event, HandshakeObservation::Response)),
+            sa.connect(None, |event| {
+                sent_a |= matches!(event, HandshakeObservation::FirstSyn);
+                response_a |= matches!(event, HandshakeObservation::Response);
+            }),
+            sb.connect(None, |event| {
+                sent_b |= matches!(event, HandshakeObservation::FirstSyn);
+                response_b |= matches!(event, HandshakeObservation::Response);
+            }),
         )
     }).await.unwrap();
     assert!(sent_a && sent_b);
@@ -304,4 +310,47 @@ async fn simultaneous_open_keeps_original_sequences_and_delivers_datagrams() {
     }
     let n=time::timeout(time::Duration::from_secs(1),data(&sa,&mut buffer)).await.unwrap();assert_eq!(&buffer[..n],b"right");
     let n=time::timeout(time::Duration::from_secs(1),data(&sb,&mut buffer)).await.unwrap();assert_eq!(&buffer[..n],b"left");
+}
+
+#[tokio::test]
+async fn quiet_timeout_and_cancellation_release_a_tuple_without_late_resets() {
+    let local: SocketAddr = "192.0.2.1:43000".parse().unwrap();
+    let remote = "192.0.2.2:40002".parse().unwrap();
+    for cancel in [false, true] {
+        let (sent, packets) = flume::unbounded();
+        let (inject, receive) = flume::unbounded();
+        let device = Arc::new(Memory {
+            send: sent,
+            receive,
+            fail_send: false.into(),
+            fail_try_send: false.into(),
+        });
+        let stack = Stack::new(vec![device], "192.0.2.1".parse().unwrap(), None);
+        stack.shared.listening.write().unwrap().insert(local.port());
+        let connector = stack.connector();
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let mut observations = Vec::new();
+        let options = HandshakeOptions { max_syn_attempts: Some(1), suppress_timeout_rst: !cancel };
+        let probe = connector.connect_candidate(remote, local.port(), options, async {
+            let _ = cancelled.await;
+        }, |observation| observations.push(observation));
+        let (opened, _stop) = tokio::join!(probe, async {
+            let syn = packets.recv_async().await.unwrap();
+            assert_eq!(parse_ip_packet(&syn).unwrap().1.get_flags(), tcp::TcpFlags::SYN);
+            if cancel { let _ = stop.send(()); None } else { Some(stop) }
+        });
+        assert!(opened.is_none());
+        assert_eq!(observations.len(), 2);
+        assert!(matches!(observations[0], HandshakeObservation::FirstSyn));
+        assert!(matches!(observations[1], HandshakeObservation::Cancelled) == cancel);
+        assert!(matches!(observations[1], HandshakeObservation::Timeout) != cancel);
+        assert!(stack.shared.tuples.read().unwrap().active.is_empty());
+        let late = build_tcp_packet(remote, local, 0, 1, tcp::TcpFlags::SYN | tcp::TcpFlags::ACK, None);
+        inject.send(late.to_vec()).unwrap();
+        assert!(time::timeout(time::Duration::from_millis(50), packets.recv_async()).await.is_err());
+
+        let reopened = connector.open(remote, local.port()).expect("quiet tuple is reusable");
+        assert!(stack.shared.tuples.read().unwrap().quiet.is_empty());
+        drop(reopened);
+    }
 }
