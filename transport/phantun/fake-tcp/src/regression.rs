@@ -289,11 +289,11 @@ async fn simultaneous_open_keeps_original_sequences_and_delivers_datagrams() {
     let (mut response_a, mut response_b) = (false, false);
     let (a, b) = time::timeout(time::Duration::from_secs(5), async {
         tokio::join!(
-            sa.connect(None, |event| {
+            sa.connect(HandshakeOptions::default(), |event| {
                 sent_a |= matches!(event, HandshakeObservation::FirstSyn);
                 response_a |= matches!(event, HandshakeObservation::Response);
             }),
-            sb.connect(None, |event| {
+            sb.connect(HandshakeOptions::default(), |event| {
                 sent_b |= matches!(event, HandshakeObservation::FirstSyn);
                 response_b |= matches!(event, HandshakeObservation::Response);
             }),

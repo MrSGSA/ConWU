@@ -71,6 +71,8 @@ const MPSC_BUFFER_LEN: usize = 128;
 const MAX_UNACKED_LEN: u32 = 128 * 1024 * 1024; // 128MB
 const MAX_CONNECTIONS: usize = 64;
 const MAX_CONNECTIONS_PER_IP: usize = 32;
+const MAX_CANDIDATE_CONNECTIONS: usize = 512;
+const MAX_QUIET_TUPLES: usize = 512;
 const PROBE_DEADLINE: time::Duration = time::Duration::from_secs(8);
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
@@ -112,7 +114,7 @@ impl Tuples {
     fn quiet_for_delayed_packets(&mut self, tuple: AddrTuple) {
         let now = time::Instant::now();
         self.quiet.retain(|_, until| *until > now);
-        if self.quiet.len() >= MAX_CONNECTIONS
+        if self.quiet.len() >= MAX_QUIET_TUPLES
             && let Some(oldest) = self.quiet.iter().min_by_key(|(_, until)| *until).map(|(key, _)| key.clone())
         {
             self.quiet.remove(&oldest);
@@ -341,16 +343,21 @@ impl Socket {
 
     async fn connect(
         &mut self,
-        max_syn_attempts: Option<u8>,
+        options: HandshakeOptions,
         mut observe: impl FnMut(HandshakeObservation),
     ) -> Option<()> {
         // Keep the original ISN across crossed SYNs and retransmissions. Both
         // ends may actively open the tuple while retaining their own wire.
+        let step_timeout = options
+            .retry_interval_ms
+            .or_else(|| (options.max_syn_attempts == Some(1)).then_some(options.timeout_ms).flatten())
+            .map(time::Duration::from_millis)
+            .unwrap_or(TIMEOUT);
         let mut attempts = 0;
         let mut syn_ack_attempts = 0;
         loop {
             let crossed = matches!(self.state, State::SynReceived);
-            let (attempt, limit) = match max_syn_attempts {
+            let (attempt, limit) = match options.max_syn_attempts {
                 Some(_) if crossed => (&mut syn_ack_attempts, RETRIES),
                 Some(limit) => (&mut attempts, usize::from(limit)),
                 None => (&mut attempts, RETRIES),
@@ -366,7 +373,7 @@ impl Socket {
             if *attempt == 1 && !crossed {
                 observe(HandshakeObservation::FirstSyn);
             }
-            let buf = match time::timeout(TIMEOUT, self.incoming.recv_async()).await {
+            let buf = match time::timeout(step_timeout, self.incoming.recv_async()).await {
                 Ok(Ok(buf)) => buf,
                 Ok(Err(_)) => return None,
                 Err(_) => {
@@ -460,7 +467,7 @@ impl Stack {
         local_ip6: Option<Ipv6Addr>,
     ) -> Stack {
         let (ready_tx, ready_rx) = mpsc::channel(MPSC_BUFFER_LEN);
-        let (tuples_purge_tx, _tuples_purge_rx) = broadcast::channel(16);
+        let (tuples_purge_tx, _tuples_purge_rx) = broadcast::channel(1024);
         let (failure, _) = watch::channel(None);
         let shared = Arc::new(Shared {
             tuples: RwLock::new(Tuples::default()),
@@ -541,7 +548,7 @@ impl Stack {
                 tuples.insert(tuple, incoming);
             }
 
-            return sock.connect(None, |_| {}).await.map(|_| sock);
+            return sock.connect(HandshakeOptions::default(), |_| {}).await.map(|_| sock);
         }
 
         error!(
@@ -703,6 +710,8 @@ pub struct HandshakeOptions {
     pub max_syn_attempts: Option<u8>,
     pub suppress_timeout_rst: bool,
     pub timeout_ms: Option<u64>,
+    pub retry_interval_ms: Option<u64>,
+    pub candidate_capacity: Option<usize>,
 }
 
 impl HandshakeOptions {
@@ -738,7 +747,7 @@ impl Connector {
     ) -> Option<Socket> {
         let mut socket = self.open(addr, port)?;
         let mut on_syn = Some(on_syn);
-        socket.connect(None, |observation| match observation {
+        socket.connect(HandshakeOptions::default(), |observation| match observation {
             HandshakeObservation::FirstSyn => {
                 if let Some(report) = on_syn.take() {
                     report();
@@ -760,7 +769,11 @@ impl Connector {
             return None;
         }
         let deadline = options.deadline()?;
-        let mut socket = self.open(addr, port)?;
+        let limit = options
+            .candidate_capacity
+            .unwrap_or(MAX_CONNECTIONS)
+            .min(MAX_CANDIDATE_CONNECTIONS);
+        let mut socket = self.open_with_limit(addr, port, limit)?;
         let mut timed_out = false;
         let opened = tokio::select! {
             biased;
@@ -769,7 +782,7 @@ impl Connector {
                 observe(HandshakeObservation::Cancelled);
                 return None;
             }
-            result = time::timeout(deadline, socket.connect(options.max_syn_attempts, |observation| {
+            result = time::timeout(deadline, socket.connect(options, |observation| {
                 timed_out |= matches!(observation, HandshakeObservation::Timeout);
                 observe(observation);
             })) => result,
@@ -789,6 +802,10 @@ impl Connector {
     }
 
     fn open(&self, addr: SocketAddr, port: u16) -> Option<Socket> {
+        self.open_with_limit(addr, port, MAX_CONNECTIONS)
+    }
+
+    fn open_with_limit(&self, addr: SocketAddr, port: u16, limit: usize) -> Option<Socket> {
         if port == 0 {
             return None;
         }
@@ -800,7 +817,7 @@ impl Connector {
         let local = SocketAddr::new(ip, port);
         let tuple = AddrTuple::new(local, addr);
         let mut tuples = self.shared.tuples.write().unwrap();
-        if tuples.active.len() >= MAX_CONNECTIONS || tuples.active.contains_key(&tuple) {
+        if tuples.active.len() >= limit || tuples.active.contains_key(&tuple) {
             return None;
         }
         let (socket, incoming) = Socket::new(

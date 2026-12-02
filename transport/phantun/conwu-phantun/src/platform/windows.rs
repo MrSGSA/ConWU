@@ -19,16 +19,23 @@ impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
         let family = if config.source.is_ipv6() { "ipv6" } else { "ip" };
         let filter = if config.server {
-            let peer_scope = config.peer_ip.map(|ip| format!(" and ip.SrcAddr == {ip}")).unwrap_or_default();
-            format!(
-                "inbound and {family} and tcp and tcp.DstPort == {}{}{peer_scope}",
-                config.source.port(),
-                if config.source.ip().is_unspecified() {
-                    String::new()
-                } else {
-                    format!(" and {family}.DstAddr == {}", config.source.ip())
-                }
-            )
+            if let (Some(ip), Some(port)) = (config.peer_ip, config.peer_port) {
+                format!(
+                    "inbound and ip and tcp and ip.DstAddr == {} and ip.SrcAddr == {ip} and tcp.SrcPort == {port}",
+                    config.source.ip()
+                )
+            } else {
+                let peer_scope = config.peer_ip.map(|ip| format!(" and ip.SrcAddr == {ip}")).unwrap_or_default();
+                format!(
+                    "inbound and {family} and tcp and tcp.DstPort == {}{}{peer_scope}",
+                    config.source.port(),
+                    if config.source.ip().is_unspecified() {
+                        String::new()
+                    } else {
+                        format!(" and {family}.DstAddr == {}", config.source.ip())
+                    }
+                )
+            }
         } else {
             format!(
                 "inbound and {family} and tcp and {family}.SrcAddr == {} and {family}.DstAddr == {} and tcp.SrcPort == {} and tcp.DstPort == {}",

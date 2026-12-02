@@ -4,6 +4,7 @@ use conwu_core::{
     code::{raw_tcp_mode, stream_mode},
     crypto as c,
     identity::{Member, Profile},
+    nat_tcp_punch::collision::NatMappingKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +41,8 @@ pub(crate) struct PredictionUpdate {
     pub plan_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dual: Option<DualPrediction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_kind: Option<NatMappingKind>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -54,6 +57,7 @@ struct Declaration {
     role: Option<PredictionRole>,
     hash: Option<String>,
     dual: bool,
+    mapping: Option<NatMappingKind>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -180,7 +184,7 @@ impl PredictionUpdate {
     }
 
     fn declaration(&self) -> Declaration {
-        Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone(), dual: self.dual.is_some() }
+        Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone(), dual: self.dual.is_some(), mapping: self.mapping_kind }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -223,6 +227,8 @@ pub(crate) struct RoomPredictionReply {
     pub forecasts: Option<[Option<DualForecast>; ROUNDS]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_barrier: Option<ForecastBarrierReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_mapping: Option<NatMappingKind>,
 }
 
 impl RoomPredictionReply {
@@ -341,7 +347,8 @@ impl RoomPrediction {
                 .filter(|&&sender| usize::from(sender) == slot)
                 .and(state.forecasts[attempt].as_ref()).cloned()
         }));
-        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts, forecast_barrier })
+        let peer_mapping = state.ready[1 - slot].as_ref().and_then(|peer| peer.mapping);
+        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts, forecast_barrier, peer_mapping })
     }
 }
 
@@ -451,6 +458,8 @@ pub(crate) struct PredictionReply {
     offers: [Option<MemberRequest>; ROUNDS],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forecasts: Option<[Option<MemberRequest>; ROUNDS]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_mapping: Option<NatMappingKind>,
 }
 
 impl PredictionReply {
@@ -635,11 +644,13 @@ impl Assist {
         });
         let forecasts = state.dual(input.slot, peer.slot).then(|| state.forecasts.each_ref()
             .map(|report| report.as_ref().filter(|report| report.slot == peer.slot).cloned()));
+        let peer_mapping = state.ready.get(&peer.slot).and_then(|decl| decl.mapping);
         Ok(serde_json::to_value(PredictionReply {
             round: state.round,
             senders,
             offers,
             forecasts,
+            peer_mapping,
         })?)
     }
 }
@@ -698,6 +709,7 @@ mod tests {
         let role = PredictionUpdate {
             round, can_burst: true, offer: None, role_hint: Some(PredictionRole::Sequential),
             plan_hash: Some("a".repeat(64)), dual: Some(DualPrediction { forecast: None }),
+            mapping_kind: None,
         };
         let mut room = None;
         let window = |milliseconds, attempt| Some(ForecastWindow {

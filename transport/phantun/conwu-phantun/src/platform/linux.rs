@@ -109,6 +109,7 @@ impl Device {
         if ipv6 {
             // Phantun sends TCP directly after the base IPv6 header.
             instruction(&mut code, 0x28, 42);
+            equal(&mut code, config.source.port() as u32);
         } else {
             instruction(&mut code, 0x28, 6);
             code.push(libc::sock_filter {
@@ -119,9 +120,14 @@ impl Device {
             });
             instruction(&mut code, 0x06, 0);
             instruction(&mut code, 0xb1, 0);
-            instruction(&mut code, 0x48, 2);
+            if let Some(peer_port) = config.peer_port.filter(|_| peer_scope.is_some()) {
+                instruction(&mut code, 0x48, 0);
+                equal(&mut code, peer_port as u32);
+            } else {
+                instruction(&mut code, 0x48, 2);
+                equal(&mut code, config.source.port() as u32);
+            }
         }
-        equal(&mut code, config.source.port() as u32);
         if !config.source.ip().is_unspecified() {
             match_ip(&mut code, config.source.ip(), if ipv6 { 24 } else { 16 });
         }

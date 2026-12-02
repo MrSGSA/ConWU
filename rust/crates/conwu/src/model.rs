@@ -45,6 +45,8 @@ pub struct Settings {
     pub listen_port: u16,
     pub source_port: u16,
     pub stream_flow_lanes: bool,
+    #[serde(alias = "pacing_interval_ms", skip_serializing_if = "Option::is_none")]
+    pub pacing_interval_ms: Option<u32>,
     pub tcp_peer_reflexive: bool,
     pub connection_source: String,
     pub direct_mode: bool,
@@ -72,6 +74,7 @@ impl Default for Settings {
             listen_port: 44680,
             source_port: 44691,
             stream_flow_lanes: false,
+            pacing_interval_ms: None,
             tcp_peer_reflexive: true,
             connection_source: "custom".into(),
             direct_mode: true,

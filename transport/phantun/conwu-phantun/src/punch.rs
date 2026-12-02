@@ -20,6 +20,16 @@ pub struct PunchOptions {
     pub cancel_pending_on_established: bool,
     pub pacing_interval_ms: u64,
     pub timeout_ms: Option<u64>,
+    pub retry_interval_ms: Option<u64>,
+    pub local_port: Option<u16>,
+}
+
+impl PunchOptions {
+    pub fn is_controlled_batch(self) -> bool {
+        self.suppress_timeout_rst
+            && self.cancel_pending_on_established
+            && self.max_syn_attempts.is_some_and(|n| (1..=2).contains(&n))
+    }
 }
 
 impl From<PunchOptions> for HandshakeOptions {
@@ -28,6 +38,8 @@ impl From<PunchOptions> for HandshakeOptions {
             max_syn_attempts: options.max_syn_attempts,
             suppress_timeout_rst: options.suppress_timeout_rst,
             timeout_ms: options.timeout_ms,
+            retry_interval_ms: options.retry_interval_ms,
+            candidate_capacity: options.is_controlled_batch().then_some(512),
         }
     }
 }
@@ -80,8 +92,13 @@ pub fn parse(line: &[u8]) -> Option<Command> {
         }
         _ => return None,
     };
-    let options = serde_json::from_value(Value::Object(fields)).ok()?;
+    let options: PunchOptions = serde_json::from_value(Value::Object(fields)).ok()?;
     HandshakeOptions::from(options).deadline()?;
+    if options.local_port.is_some_and(|p| p < 1024)
+        || options.retry_interval_ms.is_some_and(|ms| ms == 0 || ms > 10_000)
+    {
+        return None;
+    }
     Some(Command::Punch(Punch { peer, greeting, probe, round, options }))
 }
 
@@ -256,6 +273,8 @@ mod tests {
             cancel_pending_on_established: true,
             pacing_interval_ms: 20,
             timeout_ms: None,
+            retry_interval_ms: None,
+            local_port: None,
         });
         configured["max_syn_attempts"] = json!(256);
         assert!(parse(&serde_json::to_vec(&configured).unwrap()).is_none());

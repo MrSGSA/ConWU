@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
@@ -108,6 +108,12 @@ pub(crate) struct PhantunPunchOptions {
     pub cancel_pending_on_established: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pacing_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_interval_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_port: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -121,6 +127,7 @@ pub struct Control {
     pub confirms_syn: bool,
     round_summary: bool,
     phantun_punch_options: bool,
+    multi_source_port: bool,
 }
 
 struct PendingReply<'a> {
@@ -150,7 +157,7 @@ impl Control {
         });
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
             handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
-            phantun_punch_options: false }
+            phantun_punch_options: false, multi_source_port: false }
     }
     pub(crate) fn visit_handshakes(&self, ip: IpAddr, since: i64, mut visit: impl FnMut(SocketAddr, &'static str, i64, Option<u32>)) {
         for (&(peer, stage), &(at, injected)) in self.handshake_stages.lock().unwrap().iter() {
@@ -217,6 +224,12 @@ impl Control {
         self.apply_phantun_options(&mut command, options);
         self.request(command, conwu_core::id(), wait)
             .await?.context("承载未返回 SYN 提交时间")
+    }
+    pub(crate) fn supports_punch_options(&self) -> bool {
+        self.phantun_punch_options
+    }
+    pub(crate) fn supports_multi_source_port(&self) -> bool {
+        self.multi_source_port
     }
     fn apply_phantun_options(&self, command: &mut Value, options: PhantunPunchOptions) {
         if self.phantun_punch_options && options != PhantunPunchOptions::default() {
@@ -322,6 +335,7 @@ enum Capture {
     LearnPort,
     SharedSource,
     Peer(Ipv4Addr),
+    RemoteEndpoint(SocketAddrV4),
 }
 
 impl Capture {
@@ -335,6 +349,14 @@ impl Capture {
     fn peer_scope(self) -> Option<Ipv4Addr> {
         match self {
             Self::Peer(ip) => Some(ip),
+            Self::RemoteEndpoint(addr) => Some(*addr.ip()),
+            _ => None,
+        }
+    }
+
+    fn peer_port(self) -> Option<u16> {
+        match self {
+            Self::RemoteEndpoint(addr) => Some(addr.port()),
             _ => None,
         }
     }
@@ -463,10 +485,21 @@ async fn spawn(
     if capture == Capture::LearnPort {
         cmd.arg("--peer-reflexive");
     }
-    if let Capture::Peer(ip) = capture {
-        cmd.args(["--peer-ip", &ip.to_string()]);
+    match capture {
+        Capture::Peer(ip) => {
+            cmd.args(["--peer-ip", &ip.to_string()]);
+        }
+        Capture::RemoteEndpoint(addr) => {
+            cmd.args([
+                "--peer-ip",
+                &addr.ip().to_string(),
+                "--peer-port",
+                &addr.port().to_string(),
+            ]);
+        }
+        _ => {}
     }
-    if cfg!(windows) && mode == "mimic" && matches!(capture, Capture::SharedSource | Capture::Peer(_)) {
+    if cfg!(windows) && mode == "mimic" && matches!(capture, Capture::SharedSource | Capture::Peer(_) | Capture::RemoteEndpoint(_)) {
         // The candidates own different remote tuples on one local port.
         // WinDivert can filter each tuple without sharing an XDP queue.
         cmd.env("CONWU_MIMIC_IO", "windivert");
@@ -557,7 +590,7 @@ async fn spawn(
     };
     ensure!(udp.ip().is_loopback(), "承载桥接必须只监听本机");
     let mut input = child.stdin.take().context("组件控制输入不可用")?;
-    let (commands, mut queue) = mpsc::channel::<Value>(32);
+    let (commands, mut queue) = mpsc::channel::<Value>(512);
     let pending = Arc::new(Mutex::new(HashMap::<String, oneshot::Sender<io::Result<Option<u64>>>>::new()));
     let replies = pending.clone();
     let diagnostic = engine.events.clone();
@@ -678,7 +711,8 @@ async fn spawn(
         source,
         confirms_syn: ready["synConfirmation"] == true,
         round_summary: ready["roundSummary"] == 1,
-        phantun_punch_options: mode == "phantun" && ready["punchOptions"] == 1,
+        phantun_punch_options: matches!(mode, "phantun" | "mimic") && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
+        multi_source_port: matches!(mode, "phantun" | "mimic") && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
     });
     Ok((
         Helper {
@@ -1086,8 +1120,8 @@ impl ClientObservation {
     ) -> Result<CandidateReceiver> {
         let socket = bind_bridge().await?;
         let peer_scope = capture.peer_scope();
-        let guard = Firewall::open_for_peer(mode, true, self.local, peer, peer_scope)?;
-        if mode != "tcpraw" { guard.protect(self.local, self.observer)?; }
+        let guard = Firewall::open_for_scope(mode, true, self.local, peer, peer_scope, capture.peer_port())?;
+        if mode != "tcpraw" && capture.peer_port().is_none() { guard.protect(self.local, self.observer)?; }
         let (child, _, control) = spawn(engine, mode, true, self.local, socket.local_addr()?,
             &[self.observer.to_string()], capture, "同源配对接收器", &engine.cancel).await?;
         Ok(CandidateReceiver { socket, control: control.context("同源接收器缺少控制句柄")?,
@@ -1534,6 +1568,30 @@ async fn serve_listener(
     }
 }
 
+pub(crate) async fn open_collision_opener(
+    engine: &Engine,
+    mode: &str,
+    local: SocketAddr,
+    peer: SocketAddrV4,
+    observer: SocketAddr,
+) -> Result<CandidateReceiver> {
+    ensure!(matches!(mode, "phantun" | "mimic"), "该承载不支持多源口碰撞");
+    let socket = bind_bridge().await?;
+    let capture = Capture::RemoteEndpoint(peer);
+    let guard = Firewall::open_for_scope(mode, true, local, peer.into(), capture.peer_scope(), capture.peer_port())?;
+    let (child, _, control) = spawn(
+        engine, mode, true, local, socket.local_addr()?, &[observer.to_string()],
+        capture, "一维碰撞开洞接收器", &engine.cancel,
+    ).await?;
+    Ok(CandidateReceiver {
+        socket,
+        control: control.context("碰撞接收器缺少控制句柄")?,
+        peer_scope: capture.peer_scope(),
+        child: Some(child),
+        guard: Some(guard),
+    })
+}
+
 pub(crate) fn free_tcp() -> Result<u16> {
     Ok(std::net::TcpListener::bind("0.0.0.0:0")?
         .local_addr()?
@@ -1565,6 +1623,17 @@ impl Firewall {
         local: SocketAddr,
         remote: SocketAddr,
         peer_scope: Option<Ipv4Addr>,
+    ) -> Result<Self> {
+        Self::open_for_scope(mode, server, local, remote, peer_scope, None)
+    }
+
+    pub(crate) fn open_for_scope(
+        mode: &str,
+        server: bool,
+        local: SocketAddr,
+        remote: SocketAddr,
+        peer_scope: Option<Ipv4Addr>,
+        peer_port: Option<u16>,
     ) -> Result<Self> {
         let name = format!("conwu_rust_{}", conwu_core::id());
         #[cfg(target_os = "linux")]
@@ -1627,6 +1696,14 @@ impl Firewall {
                 } else {
                     ("ipv6", "ip6")
                 };
+                if let (Some(peer), Some(port)) = (peer_scope, peer_port) {
+                    rule.extend([
+                        "meta".into(), "nfproto".into(), "ipv4".into(),
+                        "ip".into(), "daddr".into(), local.ip().to_string(),
+                        "ip".into(), "saddr".into(), peer.to_string(),
+                        "tcp".into(), "sport".into(), port.to_string(),
+                    ]);
+                } else {
                 rule.extend([
                     "meta".into(), "nfproto".into(), family.into(),
                     "tcp".into(), "dport".into(), local.port().to_string(),
@@ -1649,6 +1726,7 @@ impl Firewall {
                         remote.port().to_string(),
                     ]);
                 }
+                }
             }
             rule.push("drop".into());
             run("nft", &rule.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -1656,8 +1734,24 @@ impl Firewall {
         }
         #[cfg(windows)]
         {
-            let _ = (mode, remote, peer_scope);
-            if server {
+            let _ = (mode, remote);
+            if let (true, Some(peer), Some(port)) = (server, peer_scope, peer_port) {
+                run(
+                    "netsh.exe",
+                    &[
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        &format!("name={name}"),
+                        "dir=in",
+                        "action=allow",
+                        "protocol=TCP",
+                        &format!("remoteip={peer}"),
+                        &format!("remoteport={port}"),
+                    ],
+                )?;
+            } else if server {
                 run(
                     "netsh.exe",
                     &[
@@ -1770,6 +1864,7 @@ mod tests {
             suppress_timeout_rst: Some(true),
             cancel_pending_on_established: Some(true),
             pacing_interval_ms: Some(20),
+            ..Default::default()
         };
         control.round_punch_with_options(peer, round, options).await?;
         assert_eq!(queue.recv().await, Some(legacy.clone()));

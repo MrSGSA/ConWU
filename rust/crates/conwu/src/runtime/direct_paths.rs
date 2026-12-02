@@ -28,6 +28,7 @@ async fn connect<T, F>(
     tiers: DialTiers,
     window: Duration,
     stop: &CancellationToken,
+    pacing: Duration,
     attempt: impl Fn(SocketAddr, SocketAddr) -> F,
 ) -> Option<T>
 where
@@ -35,9 +36,23 @@ where
 {
     for candidates in tiers {
         let tier = async {
+            let last_started = tokio::sync::Mutex::new(None::<tokio::time::Instant>);
             let mut pending = candidates
                 .into_iter()
-                .map(|(peer, source)| attempt(peer, source))
+                .map(|(peer, source)| {
+                    let attempt = attempt(peer, source);
+                    let last_started = &last_started;
+                    async move {
+                        if !pacing.is_zero() {
+                            let mut last = last_started.lock().await;
+                            if let Some(started) = *last {
+                                tokio::time::sleep_until(started + pacing).await;
+                            }
+                            *last = Some(tokio::time::Instant::now());
+                        }
+                        attempt.await
+                    }
+                })
                 .collect::<FuturesUnordered<_>>();
             while let Some(result) = pending.next().await {
                 if let Ok(value) = result {
@@ -136,6 +151,7 @@ impl Engine {
                 MEMBER_PATH_WINDOW
             },
             stop,
+            Duration::ZERO,
             |peer, source| async move {
                 let tier = usize::from(paths.ipv6 == Some(peer));
                 attempted[tier].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -200,10 +216,16 @@ impl Engine {
             return false;
         };
         let window = if mode == "faketcp" { FAKETCP_MEMBER_PATH_WINDOW } else { MEMBER_PATH_WINDOW };
+        let pacing = if stream_mode(mode) {
+            Duration::from_millis(u64::from(network.settings.pacing_interval_ms.unwrap_or(0)))
+        } else {
+            Duration::ZERO
+        };
         let attempt = connect(
             paths.dial_tiers(true),
             window,
             &request,
+            pacing,
             |peer, source| async move {
                 if tcp_prediction::member_link_verified(running, None) {
                     return Ok(());
@@ -253,5 +275,86 @@ impl Engine {
         }
         drop(reservation);
         connected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncReadExt, net::TcpListener, time};
+
+    #[tokio::test]
+    async fn native_direct_path_pacing_closes_losers_after_a_verified_result() -> Result<()> {
+        let app = crate::tests::app().await?;
+        let settings: crate::model::Settings = serde_json::from_value(json!({"pacing_interval_ms": 250}))?;
+        assert!(serde_json::to_value(crate::model::Settings::default())?.get("pacingIntervalMs").is_none());
+        let pacing = Duration::from_millis(u64::from(settings.pacing_interval_ms.context("missing pacing")?));
+        let source: SocketAddr = "127.0.0.1:0".parse()?;
+        let identity = &app.engine.identity;
+        let stop = CancellationToken::new();
+        let _stop_guard = stop.clone().drop_guard();
+        let message = [0x52; 256];
+        let reply = [0x76; 256];
+
+        for mode in ["tcp", "https"] {
+            let listeners = [
+                TcpListener::bind(source).await?,
+                TcpListener::bind(source).await?,
+                TcpListener::bind(source).await?,
+                TcpListener::bind(source).await?,
+            ];
+            let peers = listeners.iter().map(TcpListener::local_addr).collect::<std::io::Result<Vec<_>>>()?;
+            println!("direct path fixture {}", json!({"mode": mode, "targets": peers, "intervalMs": pacing.as_millis()}));
+            let tiers = [peers.iter().map(|&peer| (peer, source)).collect(), Vec::new()];
+            let starts = std::sync::Mutex::new(Vec::new());
+            let connect_to_peer = connect(tiers, MEMBER_PATH_WINDOW, &stop, pacing, |peer, local| {
+                let stop = &stop;
+                let starts = &starts;
+                async move {
+                    starts.lock().unwrap().push((peer, time::Instant::now()));
+                    let stream = transport::tcp_open_from(peer, local).await?;
+                    let mut pipe = transport::client_socket(mode, stream, &identity.pin, false, stop).await?;
+                    pipe.tx.send(message.to_vec()).await?;
+                    ensure!(pipe.rx.recv().await.as_deref() == Some(reply.as_slice()), "peer reply invalid");
+                    Ok((peer, pipe))
+                }
+            });
+            let stalled = async {
+                let (mut socket, _) = listeners[0].accept().await?;
+                let mut buf = [0; 512];
+                loop {
+                    match socket.read(&mut buf).await {
+                        Ok(0) => return Ok::<_, anyhow::Error>(()),
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => return Ok(()),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            };
+            let success = async {
+                let (socket, _) = listeners[1].accept().await?;
+                let mut pipe = transport::accept(mode, socket, identity, &stop).await?;
+                ensure!(pipe.rx.recv().await.as_deref() == Some(message.as_slice()), "peer message invalid");
+                pipe.tx.send(reply.to_vec()).await?;
+                ensure!(pipe.rx.recv().await.as_deref() == Some(b"received"), "winner closed prematurely");
+                Ok::<_, anyhow::Error>(())
+            };
+            let client = async {
+                let (peer, pipe) = connect_to_peer.await.context("registered peer did not connect")?;
+                ensure!(peer == peers[1], "unexpected winner");
+                pipe.tx.send(b"received".to_vec()).await?;
+                Ok::<_, anyhow::Error>(pipe)
+            };
+            let (_, _, _winner) = time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(stalled, success, client)
+            }).await??;
+
+            let launched = starts.into_inner().unwrap();
+            assert_eq!(launched.iter().map(|&(peer, _)| peer).collect::<Vec<_>>(), peers[..2]);
+            let gap = launched[1].1 - launched[0].1;
+            assert!(gap >= pacing, "{mode}: {gap:?}");
+        }
+        app.engine.shutdown().await?;
+        Ok(())
     }
 }

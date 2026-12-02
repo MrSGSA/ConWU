@@ -40,6 +40,7 @@ pub struct Config {
     pub remote: SocketAddr,
     pub parent: u32,
     pub peer_ip: Option<Ipv4Addr>,
+    pub peer_port: Option<u16>,
     pub protected_tcp_peer: Option<SocketAddrV4>,
     pub control_peer: std::sync::Arc<std::sync::RwLock<Option<SocketAddrV4>>>,
 }
@@ -64,6 +65,7 @@ fn arguments() -> io::Result<Config> {
     let mut args = std::env::args().skip(1);
     let mut role = None;
     let mut peer_ip = None;
+    let mut peer_port = None;
     let mut protected_tcp_peer = None;
     let (mut source, mut remote, mut owner) = (None, None, None);
     while let Some(flag) = args.next() {
@@ -83,6 +85,13 @@ fn arguments() -> io::Result<Config> {
                 }
                 peer_ip = Some(args.next().ok_or_else(|| invalid("missing coordinated peer IP"))?
                     .parse::<Ipv4Addr>().map_err(|_| invalid("invalid coordinated peer IP"))?);
+            }
+            "--peer-port" => {
+                if peer_port.is_some() {
+                    return Err(invalid("duplicate coordinated peer port"));
+                }
+                peer_port = Some(args.next().ok_or_else(|| invalid("missing coordinated peer port"))?
+                    .parse::<u16>().map_err(|_| invalid("invalid coordinated peer port"))?);
             }
             "--source" => {
                 if source.is_some() {
@@ -126,6 +135,7 @@ fn arguments() -> io::Result<Config> {
         remote: remote.ok_or_else(|| invalid("missing remote"))?,
         parent: owner.ok_or_else(|| invalid("missing parent"))?,
         peer_ip,
+        peer_port,
         protected_tcp_peer,
         control_peer: std::sync::Arc::new(std::sync::RwLock::new(protected_tcp_peer)),
     };
@@ -149,6 +159,9 @@ fn arguments() -> io::Result<Config> {
     }) {
         return Err(invalid("peer IP scope requires an IPv4 Phantun listener"));
     }
+    if result.peer_port.is_some_and(|port| port == 0 || result.peer_ip.is_none()) {
+        return Err(invalid("peer port scope requires --peer-ip"));
+    }
     if result.protected_tcp_peer.is_some_and(|peer| !result.source.is_ipv4()
         || result.source.ip().is_unspecified() || peer.port()==0 || peer.ip().is_unspecified()
         || peer.ip().is_multicast() || peer.ip().is_broadcast()) {
@@ -165,7 +178,7 @@ fn event(value: serde_json::Value) {
 
 fn info() -> serde_json::Value {
     json!({"component":"ConWU.Phantun", "abi":ABI, "wire":"phantun-0.8", "maxDatagram":MAX_DATAGRAM_IPV4,
-        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"punchOptions":1,
+        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"punchOptions":1,"multiSourcePort":1,
         "ipv6":true,"ipv6MaxDatagram":MAX_DATAGRAM_IPV6,"ipv6MinMtu":IPV6_MIN_MTU,"ipv6Framing":1})
 }
 
@@ -235,7 +248,7 @@ async fn run(config: Config) -> io::Result<()> {
         let port = config.source.port();
         stack.listen(port);
         event(
-            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1}),
+            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1,"multiSourcePort":1}),
         );
         let connector=stack.connector();
         let mut peers=std::collections::HashMap::<PeerKey,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
@@ -266,18 +279,22 @@ async fn run(config: Config) -> io::Result<()> {
                                 },
                                 Command::Punch(punch::Punch { peer, greeting, mut probe, round, options }) => {
                                     let remote = SocketAddr::V4(peer);
-                                    let key = (port, remote);
+                                    let local_port = options.local_port.unwrap_or(port);
+                                    let key = (local_port, remote);
                                     let reused = peers.contains_key(&key);
                                     let blocked = Some(peer) == *config.control_peer.read().unwrap()
-                                        || config.peer_ip.is_some_and(|ip| *peer.ip() != ip);
+                                        || config.peer_ip.is_some_and(|ip| *peer.ip() != ip)
+                                        || config.peer_port.is_some_and(|p| peer.port() != p)
+                                        || (local_port != port && config.peer_port.is_none());
                                     let mut schedule = round.as_deref().filter(|_| !blocked).map(|id| {
                                         let row = rounds.get(id);
                                         row.configure(options);
                                         row
                                     });
                                     let cancelled = schedule.as_ref().is_some_and(|row| row.cancelled(key, reused));
+                                    let limit = if options.is_controlled_batch() { 512 } else { 64 };
                                     let skipped = blocked || !reused && !cancelled
-                                        && (peers.len() >= 64 || options.max_syn_attempts == Some(0));
+                                        && (peers.len() >= limit || options.max_syn_attempts == Some(0));
                                     let stats = round.as_deref().map(|id| counts.command(id, remote,
                                         reused && !blocked && !cancelled, skipped)).unwrap_or_default();
                                     if cancelled {
@@ -333,7 +350,7 @@ async fn run(config: Config) -> io::Result<()> {
                                                 None
                                             }
                                             () = schedule.ready() => active.connect_candidate(
-                                                remote, port, options.into(), schedule.cancelled(), observe,
+                                                remote, local_port, options.into(), schedule.cancelled(), observe,
                                             ).await,
                                         };
                                         schedule.release_turn();
@@ -449,7 +466,7 @@ fn main() {
 }
 
 fn input_commands()->io::Result<(tokio::sync::mpsc::Receiver<Command>,tokio::sync::oneshot::Receiver<()>)>{
-    let(tx,rx)=tokio::sync::mpsc::channel(8);let(stop,stopped)=tokio::sync::oneshot::channel();
+    let(tx,rx)=tokio::sync::mpsc::channel(512);let(stop,stopped)=tokio::sync::oneshot::channel();
     std::thread::Builder::new().name("phantun-control".into()).spawn(move||{
         use std::io::{BufRead,Read};let stdin=std::io::stdin();let mut reader=stdin.lock();
         loop {

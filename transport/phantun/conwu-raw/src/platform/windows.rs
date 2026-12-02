@@ -23,8 +23,16 @@ impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
         let mimic = config.carrier == Carrier::Mimic;
         let family = if config.source.is_ipv6() { "ipv6" } else { "ip" };
+        let multi_source = config.server && mimic && config.peer_ip.is_some() && config.peer_port.is_some();
         let peer_scope = config.peer_ip.map(|ip| format!(" and {family}.SrcAddr == {ip}")).unwrap_or_default();
-        let filter = if config.server {
+        let filter = if multi_source {
+            let ip = config.peer_ip.unwrap();
+            let port = config.peer_port.unwrap();
+            format!(
+                "inbound and ip and tcp and ip.DstAddr == {} and ip.SrcAddr == {ip} and tcp.SrcPort == {port}",
+                config.source.ip()
+            )
+        } else if config.server {
             format!(
                 "inbound and {family} and tcp and tcp.DstPort == {}{}{peer_scope}",
                 config.source.port(),
@@ -69,7 +77,14 @@ impl Device {
             // Inbound ownership suppresses kernel SYN-ACK/RST. Also catch a
             // kernel RST for this owned local port, preserving protected STUN
             // packets in the worker instead of dropping their control flow.
-            let reset_scope = if config.server { format!("tcp.SrcPort == {}{}{}", config.source.port(),
+            let reset_scope = if multi_source {
+                format!(
+                    "ip.SrcAddr == {} and ip.DstAddr == {} and tcp.DstPort == {}",
+                    config.source.ip(),
+                    config.peer_ip.unwrap(),
+                    config.peer_port.unwrap()
+                )
+            } else if config.server { format!("tcp.SrcPort == {}{}{}", config.source.port(),
                 if config.source.ip().is_unspecified() { String::new() } else { format!(" and {family}.SrcAddr == {}", config.source.ip()) },
                 config.peer_ip.map(|ip| format!(" and {family}.DstAddr == {ip}")).unwrap_or_default())
             } else if config.peer_reflexive { format!("{family}.SrcAddr == {} and {family}.DstAddr == {} and tcp.SrcPort == {}",

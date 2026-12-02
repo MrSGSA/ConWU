@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     assistance::RawRoundExpired,
     native_map::ReflexiveSyns,
-    raw::{CandidateReceiver, ClientObservation, Firewall},
+    raw::{CandidateReceiver, ClientObservation, Firewall, PhantunPunchOptions},
     runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, rpc, validate_pair_ticket},
     transport::{PINNED_HTTP_TIMEOUT, Pipe},
 };
@@ -107,9 +107,24 @@ impl Engine {
                     Participant::Host(_) => None,
                 };
                 trace.stage("warmup");
+                let collision_capable = matches!(mode, "phantun" | "mimic");
                 let observer = client.room_tcp_observers(state, path.observer);
+                let local_mapping = if collision_capable {
+                    entry.triage_mapping(path, observer, stop, Some(&trace)).await
+                } else {
+                    NatMappingKind::Unknown
+                };
+                if collision_capable && local_mapping == NatMappingKind::EdmDifferentIp {
+                    trace.block_prediction("observer_public_ip_changed", 2);
+                    anyhow::bail!("双 IP STUN 检测到跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
+                }
+                let skip_warmup = collision_capable && matches!(local_mapping, NatMappingKind::Eim | NatMappingKind::EdmSameIp);
                 let peer_observer = peer_pool_observer(alternate, observer, target);
-                let estimate = entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?;
+                let estimate = if skip_warmup {
+                    None
+                } else {
+                    entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?
+                };
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
                     Participant::Guest(_, observed, _) if mode != "faketcp" => {
@@ -133,8 +148,27 @@ impl Engine {
                 let prediction = estimate.as_ref().filter(|_| sender_ready);
                 let session = session.enable_dual(prediction);
                 let remaining = round_deadline.saturating_duration_since(time::Instant::now());
-                let selection = session.plan(prediction, role_wait(remaining)).await?;
-                let Some(plan) = selection.filter(|plan| !plan.senders.is_empty()) else {
+                let advertised_mapping = collision_capable.then_some(local_mapping);
+                let selection = session.plan_with_mapping(prediction, role_wait(remaining), advertised_mapping).await?;
+                let peer_mapping = selection.as_ref().and_then(|(_, pm)| *pm);
+                if collision_capable && let Some(pm) = peer_mapping {
+                    match collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
+                        CollisionAction::StopRecommendIpv6 => {
+                            trace.stage("collision_stopped_different_ip");
+                            anyhow::bail!("对端或本端跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
+                        }
+                        CollisionAction::UnsupportedTwoDimensional => {
+                            trace.stage("collision_stopped_dual_edm");
+                            anyhow::bail!("双端均为对称 NAT（跨目标换端口），一维碰撞不可行。请启用双方公网 IPv6 或在一端配置端口转发");
+                        }
+                        CollisionAction::Run(rounds) if matches!((local_mapping, pm), (NatMappingKind::Eim, NatMappingKind::EdmSameIp) | (NatMappingKind::EdmSameIp, NatMappingKind::Eim)) => {
+                            trace.stage("collision_direct_eim_edm");
+                            return self.run_raw_first_pair_collision(side, mode, path, target, state, &trace, receiver.as_mut(), &rounds, stop).await;
+                        }
+                        CollisionAction::Run(_) => {}
+                    }
+                }
+                let Some((plan, _)) = selection.filter(|(plan, _)| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
                     let registered = match (side, receiver.as_mut()) {
@@ -146,6 +180,12 @@ impl Engine {
                         (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
                             vec![peer], request, stop, &trace, 0, reflexive.as_mut()).await.map(Some),
                     };
+                    if registered.is_err() && collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
+                        if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
+                            trace.stage("collision_fallback_after_registered");
+                            return self.run_raw_first_pair_collision(side, mode, path, target, state, &trace, receiver.as_mut(), &rounds, stop).await;
+                        }
+                    }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
                         anyhow::bail!("登记端点未完成配对，重复观测也未得到可用的 IPv4 预测候选。可启用双方公网 IPv6 或在一端配置端口转发");
@@ -188,6 +228,12 @@ impl Engine {
                         time::sleep_until(deadline).await;
                     }
                 }
+                if collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
+                    if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
+                        trace.stage("collision_fallback_after_prediction");
+                        return self.run_raw_first_pair_collision(side, mode, path, target, state, &trace, receiver.as_mut(), &rounds, stop).await;
+                    }
+                }
                 if deferred != 0 && deferred == plan.senders.len() {
                     trace.stop_dual_prediction();
                     anyhow::bail!("双端 IPv4 出口端口分配漂移，已停止本轮候选探测。可启用双方公网 IPv6 或在一端配置端口转发");
@@ -207,6 +253,172 @@ impl Engine {
             trace.close(if error.is::<RawRoundExpired>() { "round_expired" } else { "pairing_failed" });
         }
         result
+    }
+}
+
+impl Engine {
+    async fn run_raw_first_pair_collision(
+        self: &Arc<Self>,
+        side: Participant<'_>,
+        mode: &str,
+        path: ObservedPath,
+        target: SocketAddrV4,
+        state: &Value,
+        trace: &Trace,
+        mut receiver: Option<&mut CandidateReceiver>,
+        rounds: &[CollisionRound],
+        stop: &CancellationToken,
+    ) -> Result<Option<Joined>> {
+        let local_slot = u8::from(matches!(side, Participant::Guest(..)));
+        let mut tried_bridges = std::collections::HashSet::<SocketAddr>::new();
+        for (idx, round_plan) in rounds.iter().enumerate() {
+            if stop.is_cancelled() { return Ok(None); }
+            let sub_round = Uuid::new_v4();
+            let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
+            let is_sprayer = round_plan.sprayer == local_slot;
+            trace.stage(if is_sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
+            let _ = self.events.try_send(crate::runtime::Event::Log {
+                level: "INFO".into(),
+                text: format!("{mode} 一维分层随机网格碰撞第 {}/{} 轮开始（角色：{}）", idx + 1, rounds.len(), if is_sprayer { "EIM 喷射端" } else { "EDM 开洞端" }),
+            });
+            if is_sprayer {
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(None),
+                    _ = time::sleep(collision::EIM_SPRAY_DELAY) => {}
+                }
+                let ports = collision::stratified_grid_ports(seed);
+                let options = PhantunPunchOptions {
+                    max_syn_attempts: Some(1),
+                    suppress_timeout_rst: Some(true),
+                    cancel_pending_on_established: Some(true),
+                    pacing_interval_ms: Some(collision::PACING_INTERVAL.as_millis() as u64),
+                    timeout_ms: Some(2500),
+                    retry_interval_ms: Some(2500),
+                    local_port: None,
+                };
+                match side {
+                    Participant::Host(_) => {
+                        let control = self.raw_controls.lock().unwrap().get(&(mode.into(), path.local.port())).cloned();
+                        let Some(control) = control.filter(|c| c.supports_punch_options()) else {
+                            anyhow::bail!("{mode} 主机承载组件不支持轻量一维碰撞控制");
+                        };
+                        for port in ports {
+                            if stop.is_cancelled() { return Ok(None); }
+                            let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
+                            let _ = control.round_punch_with_options(dst, sub_round, options).await;
+                        }
+                        tokio::select! {
+                            _ = stop.cancelled() => return Ok(None),
+                            _ = time::sleep(collision::COLLISION_ROUND_WINDOW) => {}
+                        }
+                    }
+                    Participant::Guest(_, _, request) => {
+                        let Some(prepared) = receiver.as_deref_mut() else {
+                            anyhow::bail!("{mode} 缺少同源碰撞接收器");
+                        };
+                        ensure!(prepared.control.supports_punch_options(), "{mode} 从机承载组件不支持轻量一维碰撞控制");
+                        for port in ports {
+                            if stop.is_cancelled() { return Ok(None); }
+                            let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
+                            let _ = prepared.control.round_punch_with_options(dst, sub_round, options).await;
+                        }
+                        let deadline = time::Instant::now() + collision::COLLISION_ROUND_WINDOW;
+                        if let Some(joined) = self.await_collision_guest_bridge(prepared, *target.ip(), state, request, &mut tried_bridges, deadline, stop).await? {
+                            trace.stage("collision_ticket_handoff");
+                            return Ok(Some(joined));
+                        }
+                    }
+                }
+            } else {
+                let local_ports = collision::opener_local_ports(seed, path.local.port());
+                let mut opener = crate::raw::open_collision_opener(self, mode, path.local.into(), target, path.observer.into()).await?;
+                ensure!(opener.control.supports_multi_source_port(), "{mode} 承载组件不支持多源口碰撞");
+                let base_options = PhantunPunchOptions {
+                    max_syn_attempts: Some(2),
+                    suppress_timeout_rst: Some(true),
+                    cancel_pending_on_established: Some(true),
+                    pacing_interval_ms: Some(collision::PACING_INTERVAL.as_millis() as u64),
+                    timeout_ms: Some(3600),
+                    retry_interval_ms: Some(collision::EDM_SECOND_PULSE_DELAY.as_millis() as u64),
+                    local_port: None,
+                };
+                match side {
+                    Participant::Host(id) => {
+                        let running = self.current(id).context("网络已删除")?;
+                        let member_rx = opener.serve_member(self, mode, &running.cancel, &running.raw_reconnect_workers);
+                        for port in local_ports {
+                            if stop.is_cancelled() { break; }
+                            let opts = PhantunPunchOptions { local_port: Some(port), ..base_options };
+                            let _ = member_rx.control.round_punch_with_options(target.into(), sub_round, opts).await;
+                        }
+                        tokio::select! {
+                            _ = stop.cancelled() => {}
+                            _ = time::sleep(collision::COLLISION_ROUND_WINDOW) => {}
+                        }
+                        if member_rx.owns_peer(target.into()) {
+                            member_rx.retain(&self.tracker, running.cancel.clone());
+                            trace.stage("collision_host_opener_retained");
+                            return Ok(None);
+                        }
+                        member_rx.finish().await;
+                    }
+                    Participant::Guest(_, _, request) => {
+                        for port in local_ports {
+                            if stop.is_cancelled() { break; }
+                            let opts = PhantunPunchOptions { local_port: Some(port), ..base_options };
+                            let _ = opener.control.round_punch_with_options(target.into(), sub_round, opts).await;
+                        }
+                        let deadline = time::Instant::now() + collision::COLLISION_ROUND_WINDOW;
+                        let mut opener_tried = std::collections::HashSet::new();
+                        let found = self.await_collision_guest_bridge(&mut opener, *target.ip(), state, request, &mut opener_tried, deadline, stop).await?;
+                        if let Some(joined) = found {
+                            trace.stage("collision_ticket_handoff");
+                            return Ok(Some(joined));
+                        }
+                        opener.finish().await;
+                    }
+                }
+            }
+            if idx + 1 < rounds.len() {
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(None),
+                    _ = time::sleep(collision::COLLISION_ROUND_COOLDOWN) => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn await_collision_guest_bridge(
+        &self,
+        receiver: &mut CandidateReceiver,
+        peer_ip: Ipv4Addr,
+        state: &Value,
+        request: &Request,
+        tried: &mut std::collections::HashSet<SocketAddr>,
+        deadline: time::Instant,
+        stop: &CancellationToken,
+    ) -> Result<Option<Joined>> {
+        loop {
+            if let Some((bridge, peer_addr)) = receiver.bridges().into_iter().find_map(|bridge| {
+                if tried.contains(&bridge) { return None; }
+                receiver.peer(bridge).filter(|addr| addr.ip() == IpAddr::V4(peer_ip)).map(|addr| (bridge, addr))
+            }) {
+                tried.insert(bridge);
+                let mut pipe = receiver.select(bridge, self, stop).await?;
+                let ticket = rpc(&mut pipe, &mut request.clone(), stop).await?.ticket.context("主机未返回配对票据")?;
+                validate_pair_ticket(&ticket, Some(state))?;
+                return Ok(Some((pipe, ticket, peer_addr)));
+            }
+            if time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return Ok(None),
+                _ = time::sleep_until(deadline) => return Ok(None),
+                _ = receiver.wait_bridge() => {}
+            }
+        }
     }
 }
 

@@ -6,7 +6,8 @@ mod raw_first_pair;
 pub(super) use crate::assistance::raw_pair_roles;
 pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
-use crate::discovery::tcp_nat::DualIpCheck;
+use crate::discovery::tcp_nat::{DualIpCheck, DualIpMapping};
+use conwu_core::nat_tcp_punch::collision::{self, CollisionAction, CollisionRound, NatMappingKind};
 use super::{Engine, OuterPath, Route, Running, remote_member};
 use crate::{
     assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply,
@@ -436,6 +437,50 @@ impl CachedEgress {
             recent.insert(anchor.port(), now);
         }
         Ok(anchors)
+    }
+
+    async fn triage_mapping(&self, path: ObservedPath, observer: Option<SocketAddrV4>, stop: &CancellationToken, trace: Option<&Trace>) -> NatMappingKind {
+        if path.local == path.mapped {
+            return NatMappingKind::Eim;
+        }
+        let Some(observer) = observer else {
+            return NatMappingKind::Unknown;
+        };
+        let deadline = time::Instant::now() + WARMUP_WAIT / 2;
+        let check = async {
+            let mut cached = time::timeout_at(deadline, self.dual_ip.lock()).await?;
+            if cached.as_ref().is_none_or(|saved| saved.alternate != observer || saved.measured.elapsed() >= TARGET_POOL_RECHECK) {
+                let result = time::timeout_at(deadline, discovery::tcp_nat::dual_ip_check(path.observer, observer)).await?;
+                *cached = Some(CachedDualIp { alternate: observer, measured: time::Instant::now(), result });
+            }
+            Ok::<_, time::error::Elapsed>(cached.as_ref().unwrap().result.clone())
+        };
+        let observed = tokio::select! {
+            _ = stop.cancelled() => return NatMappingKind::Unknown,
+            _ = self.retired.cancelled() => return NatMappingKind::Unknown,
+            result = check => result,
+        };
+        match observed {
+            Ok(result) => {
+                let current = result.confirms_egress(self.key.interface, self.key.local, self.key.public);
+                let mapping = if current {
+                    match result.mapping {
+                        DualIpMapping::Same => NatMappingKind::Eim,
+                        DualIpMapping::DifferentPort => NatMappingKind::EdmSameIp,
+                        DualIpMapping::DifferentPublicIp => NatMappingKind::EdmDifferentIp,
+                        DualIpMapping::Unknown => NatMappingKind::Unknown,
+                    }
+                } else {
+                    NatMappingKind::Unknown
+                };
+                if let Some(trace) = trace { trace.dual_ip(result); }
+                mapping
+            }
+            Err(_) => {
+                if let Some(trace) = trace { trace.stage("dual_ip_check_timeout"); }
+                NatMappingKind::Unknown
+            }
+        }
     }
 
     async fn measure_target_pools(&self, primary: SocketAddrV4, alternate: SocketAddrV4) -> TargetPools {
@@ -894,6 +939,7 @@ struct Feedback {
     dual: bool,
     forecast: Option<DualForecast>,
     forecast_barrier: Option<crate::assistance::ForecastBarrierReply>,
+    peer_mapping: Option<NatMappingKind>,
     round_trip: Duration,
 }
 
@@ -971,17 +1017,25 @@ impl Session<'_> {
         offer: Option<PredictionOffer>,
         peer_attempt: Option<usize>,
     ) -> Result<Feedback> {
-        self.signal_update(can_burst, role_hint, offer, peer_attempt, None, None).await
+        self.signal_update_with_mapping(can_burst, role_hint, offer, peer_attempt, None, None, None).await
     }
 
     async fn signal_update(
         &self, can_burst: bool, role_hint: Option<PredictionRole>, offer: Option<PredictionOffer>,
         peer_attempt: Option<usize>, forecast: Option<DualForecast>, forecast_attempt: Option<usize>,
     ) -> Result<Feedback> {
+        self.signal_update_with_mapping(can_burst, role_hint, offer, peer_attempt, forecast, forecast_attempt, None).await
+    }
+
+    async fn signal_update_with_mapping(
+        &self, can_burst: bool, role_hint: Option<PredictionRole>, offer: Option<PredictionOffer>,
+        peer_attempt: Option<usize>, forecast: Option<DualForecast>, forecast_attempt: Option<usize>,
+        mapping_kind: Option<NatMappingKind>,
+    ) -> Result<Feedback> {
         let supports_dual = can_burst && matches!(self.signal,
             Signal::Room { supports_dual: true, .. } | Signal::Member { supports_dual: true, .. });
         let update = PredictionUpdate { round: self.round, can_burst, offer, role_hint, plan_hash: self.plan_hash.clone(),
-            dual: supports_dual.then_some(DualPrediction { forecast }) };
+            dual: supports_dual.then_some(DualPrediction { forecast }), mapping_kind };
         match &self.signal {
             Signal::Member { profile, peer, boot, .. } => {
                 let reply = self.client.prediction(profile, *boot, self.path.mapped.into(), update).await?;
@@ -996,7 +1050,7 @@ impl Session<'_> {
                 } else { None };
                 let dual = supports_dual && reply.supports_dual();
                 Ok(Feedback { senders: reply.senders, offer, dual, forecast, forecast_barrier: None,
-                    round_trip: Duration::ZERO })
+                    peer_mapping: reply.peer_mapping, round_trip: Duration::ZERO })
             }
             Signal::Room { state, slot, .. } => {
                 let room = state["Room"].as_str().context("配对房间编号缺失")?;
@@ -1020,7 +1074,7 @@ impl Session<'_> {
                 let offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
                 let forecast = peer_attempt.and_then(|attempt| reply.forecasts.as_ref()?.get(attempt)?.clone());
                 Ok(Feedback { senders: reply.senders, offer, dual: supports_dual && reply.forecasts.is_some(),
-                    forecast, forecast_barrier: reply.forecast_barrier, round_trip })
+                    forecast, forecast_barrier: reply.forecast_barrier, peer_mapping: reply.peer_mapping, round_trip })
             }
         }
     }
@@ -1050,14 +1104,31 @@ impl Session<'_> {
     }
 
     async fn plan(&self, estimate: Option<&Estimate>, wait: Duration) -> Result<Option<SenderPlan>> {
+        Ok(self.plan_with_mapping(estimate, wait, None).await?.map(|(plan, _)| plan))
+    }
+
+    async fn plan_with_mapping(
+        &self, estimate: Option<&Estimate>, wait: Duration, local_mapping: Option<NatMappingKind>,
+    ) -> Result<Option<(SenderPlan, Option<NatMappingKind>)>> {
         let raw_pair = matches!(self.signal, Signal::Room { state, .. } if raw_pair_roles(state));
         let estimate = estimate.filter(|e| !raw_pair || e.raw_pair_sender(self.path));
         let can_burst = estimate.is_some_and(|e| e.budget().is_some());
         let role_hint = estimate.and_then(Estimate::role_hint);
         self.trace.stage(if can_burst { "offer_sender_role" } else { "offer_dial_only" });
-        let Some((senders, dual)) = self
-            .poll(can_burst, role_hint, wait, None, |reply| reply.senders.map(|senders| (senders, reply.dual)))
-            .await?
+        let interval = match self.signal {
+            Signal::Room { state, .. } if raw_pair_roles(state) || state["Mode"].as_str().is_some_and(stream_mode) => ROOM_ROLE_POLL,
+            _ => SIGNAL_POLL,
+        };
+        let responses = async {
+            loop {
+                let reply = self.signal_update_with_mapping(can_burst, role_hint, None, None, None, None, local_mapping).await?;
+                if let Some(senders) = reply.senders {
+                    return Ok::<_, anyhow::Error>(Some((senders, reply.dual, reply.peer_mapping)));
+                }
+                time::sleep(interval).await;
+            }
+        };
+        let Some((senders, dual, peer_mapping)) = time::timeout(wait, responses).await.unwrap_or(Ok(None))?
         else {
             self.trace.close("plan_timeout");
             if raw_pair { return Err(crate::assistance::RawRoundExpired.into()); }
@@ -1083,7 +1154,7 @@ impl Session<'_> {
             }
             self.trace.close("neither_can_burst");
         }
-        Ok(Some(SenderPlan { senders, local_slot, can_burst, role_hint, dual }))
+        Ok(Some((SenderPlan { senders, local_slot, can_burst, role_hint, dual }, peer_mapping)))
     }
 
     fn synchronized_forecast(&self, plan: &SenderPlan) -> bool {

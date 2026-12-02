@@ -40,6 +40,7 @@ pub struct Config {
     pub peer_reflexive: bool,
     // Temporary listener for one coordinated peer, including changed source ports.
     pub peer_ip: Option<Ipv4Addr>,
+    pub peer_port: Option<u16>,
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -71,7 +72,7 @@ fn arguments() -> io::Result<Config> {
         }
         if !matches!(
             flag.as_str(),
-            "--source" | "--remote" | "--parent" | "--carrier" | "--protected-tcp-peer" | "--peer-ip"
+            "--source" | "--remote" | "--parent" | "--carrier" | "--protected-tcp-peer" | "--peer-ip" | "--peer-port"
         ) {
             return Err(invalid("unknown argument"));
         }
@@ -87,6 +88,9 @@ fn arguments() -> io::Result<Config> {
         .transpose()?;
     let peer_ip = flags.remove("--peer-ip")
         .map(|value| value.parse::<Ipv4Addr>().map_err(|_| invalid("invalid coordinated peer IP")))
+        .transpose()?;
+    let peer_port = flags.remove("--peer-port")
+        .map(|value| value.parse::<u16>().map_err(|_| invalid("invalid coordinated peer port")))
         .transpose()?;
     let mut take = |name| {
         flags
@@ -113,6 +117,7 @@ fn arguments() -> io::Result<Config> {
         control_peer: std::sync::Arc::new(std::sync::RwLock::new(protected_tcp_peer)),
         peer_reflexive,
         peer_ip,
+        peer_port,
     };
     if config.parent == 0
         || config.parent == std::process::id()
@@ -138,6 +143,9 @@ fn arguments() -> io::Result<Config> {
             || ip.is_multicast() || ip.is_broadcast()
     }) {
         return Err(invalid("peer IP scope requires an IPv4 raw carrier listener on Windows or Linux"));
+    }
+    if config.peer_port.is_some_and(|port| port == 0 || config.peer_ip.is_none() || config.carrier != Carrier::Mimic) {
+        return Err(invalid("peer port scope requires a Mimic listener with --peer-ip"));
     }
     if config.protected_tcp_peer.is_some_and(|peer| {
         config.source.is_ipv6() || config.source.ip().is_unspecified() || peer.port() == 0
@@ -190,7 +198,7 @@ fn main() {
             "{}",
             json!({"component":"ConWU.RawCarriers","abi":1,"platform":std::env::consts::OS,
                 "carriers":["mimic-v1-zero-padding","tcpraw-v1-kernel-handshake"],
-                "mimic":{"roundSummary":1},"mimicIpv6":true,"tcprawIpv6":true,
+                "mimic":{"roundSummary":1,"punchOptions":1,"multiSourcePort":1},"mimicIpv6":true,"tcprawIpv6":true,
                 "maxDatagram":MAX_DATAGRAM,"fixedSourcePort":true,"boundedConnections":true,
                 "parentWatchdog":true,"inputStop":true,"routeCloseEvents":true,"routeOpenEvents":true,
                 "samePortMimic":true,"samePortTcpraw":true,"tcpControlGuard":1,"assistedPunch":1,
