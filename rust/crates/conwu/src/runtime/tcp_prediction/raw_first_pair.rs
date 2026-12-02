@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    assistance::RawRoundExpired,
+    assistance::{RawRoundExpired, raw_collision},
     native_map::ReflexiveSyns,
     raw::{CandidateReceiver, ClientObservation, Firewall, PhantunPunchOptions},
     runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, rpc, validate_pair_ticket},
@@ -82,12 +82,16 @@ impl Engine {
             signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
             plan_hash: Some(plan.hash()?), mapping_kind: None, path, observation, target, stop,
         };
-        let entry = self.tcp_prediction.entry(Egress::read(path).await?);
-        let mut receiver = None;
         let window = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
-            .filter(|window| !window.is_zero() && *window <= crate::assistance::TCP_PREDICTION_TTL)
+            .filter(|window| !window.is_zero() && *window <= crate::assistance::prediction_window_limit(state))
             .context(RawRoundExpired)?;
         let round_deadline = time::Instant::now() + window;
+        let collision_sync = raw_collision::enabled(state);
+        let prediction_deadline = if collision_sync {
+            round_deadline - raw_collision::RESERVE.min(window)
+        } else { round_deadline };
+        let entry = self.tcp_prediction.entry(Egress::read(path).await?);
+        let mut receiver = None;
         let operation = StunLease::during(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
             |status| trace.stun_lease(status), async { Ok(()) }, |_| async {
                 let mut reflexive = match side {
@@ -107,7 +111,7 @@ impl Engine {
                     Participant::Host(_) => None,
                 };
                 trace.stage("warmup");
-                let collision_capable = matches!(mode, "phantun" | "mimic");
+                let collision_capable = raw_collision::supported(mode);
                 let observer = client.room_tcp_observers(state, path.observer);
                 let local_mapping = if collision_capable {
                     entry.triage_mapping(path, observer, configured_observer, stop, &trace).await
@@ -151,7 +155,7 @@ impl Engine {
                     mapping_kind: collision_capable.then_some(local_mapping),
                     ..session.enable_dual(prediction)
                 };
-                let remaining = round_deadline.saturating_duration_since(time::Instant::now());
+                let remaining = prediction_deadline.saturating_duration_since(time::Instant::now());
                 let selection = session.plan_with_mapping(prediction, role_wait(remaining)).await?;
                 let peer_mapping = selection.as_ref().and_then(|(_, pm)| *pm);
                 if collision_capable && let Some(pm) = peer_mapping {
@@ -166,7 +170,7 @@ impl Engine {
                         }
                         CollisionAction::Run(rounds) if matches!((local_mapping, pm), (NatMappingKind::Eim, NatMappingKind::EdmSameIp) | (NatMappingKind::EdmSameIp, NatMappingKind::Eim)) => {
                             trace.stage("collision_direct_eim_edm");
-                            return self.run_raw_first_pair_collision(side, mode, path, target, state, &trace, receiver.as_mut(), &rounds, stop).await;
+                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds).await;
                         }
                         CollisionAction::Run(_) => {}
                     }
@@ -174,7 +178,7 @@ impl Engine {
                 let Some((plan, _)) = selection.filter(|(plan, _)| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
-                    let registered = match (side, receiver.as_mut()) {
+                    let registered = async { match (side, receiver.as_mut()) {
                         (Participant::Host(id), _) => self.punch_unpaired_round(id, peer, None, round).await.map(|()| None),
                         (Participant::Guest(_, _, request), Some(prepared)) => {
                             self.join_receiver_candidates(prepared, &trace, &mut None, state,
@@ -182,11 +186,15 @@ impl Engine {
                         }
                         (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
                             vec![peer], request, stop, &trace, 0, reflexive.as_mut()).await.map(Some),
-                    };
-                    if registered.is_err() && collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
+                    }};
+                    let registered = time::timeout_at(prediction_deadline, registered).await
+                        .unwrap_or_else(|_| Err(RawRoundExpired.into()));
+                    // A host handing off to its listener does not know whether the guest will join.
+                    let fallback = registered.is_err() || collision_sync && matches!(&registered, Ok(None));
+                    if fallback && collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
                         if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
                             trace.stage("collision_fallback_after_registered");
-                            return self.run_raw_first_pair_collision(side, mode, path, target, state, &trace, receiver.as_mut(), &rounds, stop).await;
+                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds).await;
                         }
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
@@ -197,13 +205,19 @@ impl Engine {
                 };
                 let mut deferred = 0;
                 for (attempt, &sender) in plan.senders.iter().enumerate() {
+                    if time::Instant::now() >= prediction_deadline { break; }
                     let burst = sender == plan.local_slot;
                     trace.attempt(attempt, if burst { "burst" } else { "dial" });
                     let synchronized = if session.synchronized_forecast(&plan) {
-                        Some(session.prepare_dual(&plan, burst, attempt).await?)
+                        let forecast = session.prepare_dual(&plan, burst, attempt);
+                        let Ok(dual) = time::timeout_at(prediction_deadline, forecast).await else {
+                            trace.close("attempt_deadline");
+                            break;
+                        };
+                        Some(dual?)
                     } else { None };
                     let (_, attempt_window) = first_pair_waits(&plan, attempt);
-                    let deadline = time::Instant::now() + attempt_window;
+                    let deadline = (time::Instant::now() + attempt_window).min(prediction_deadline);
                     let step = async {
                         let dual = match synchronized {
                             Some(result) => result,
@@ -234,7 +248,7 @@ impl Engine {
                 if collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
                     if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
                         trace.stage("collision_fallback_after_prediction");
-                        return self.run_raw_first_pair_collision(side, mode, path, target, state, &trace, receiver.as_mut(), &rounds, stop).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds).await;
                     }
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
@@ -264,30 +278,55 @@ impl Engine {
         self: &Arc<Self>,
         side: Participant<'_>,
         mode: &str,
-        path: ObservedPath,
-        target: SocketAddrV4,
-        state: &Value,
-        trace: &Trace,
+        session: &Session<'_>,
         mut receiver: Option<&mut CandidateReceiver>,
         rounds: &[CollisionRound],
-        stop: &CancellationToken,
     ) -> Result<Option<Joined>> {
-        let local_slot = u8::from(matches!(side, Participant::Guest(..)));
+        enum Carrier {
+            Sprayer(crate::raw::Control),
+            Opener(CandidateReceiver),
+        }
+        let Signal::Room { state, slot, .. } = session.signal else {
+            anyhow::bail!("首配碰撞需要协调房间");
+        };
+        let (path, target, trace, stop) = (session.path, session.target, &session.trace, session.stop);
+        let synchronized = raw_collision::enabled(state);
         let mut tried_bridges = std::collections::HashSet::<SocketAddr>::new();
         for (idx, round_plan) in rounds.iter().enumerate() {
             if stop.is_cancelled() { return Ok(None); }
-            let sub_round = Uuid::new_v4();
+            let is_sprayer = round_plan.sprayer == slot;
+            // Start the potentially slow helper before advertising readiness.
+            let carrier = if is_sprayer {
+                let control = match side {
+                    Participant::Host(_) => self.raw_controls.lock().unwrap()
+                        .get(&(mode.into(), path.local.port())).cloned().context("主机缺少同源碰撞接收器")?,
+                    Participant::Guest(..) => receiver.as_deref().context("从机缺少同源碰撞接收器")?.control.clone(),
+                };
+                ensure!(control.supports_punch_options(), "{mode} 承载组件不支持轻量一维碰撞控制");
+                Carrier::Sprayer(control)
+            } else {
+                let opener = crate::raw::open_collision_opener(self, mode, path.local.into(), target, path.observer.into()).await?;
+                ensure!(opener.control.supports_multi_source_port(), "{mode} 承载组件不支持多源口碰撞");
+                Carrier::Opener(opener)
+            };
+            let (sub_round, start) = if synchronized {
+                trace.stage("collision_wait_peer");
+                session.client.wait_raw_collision(state, session.round, idx).await?
+            } else { (Uuid::new_v4(), time::Instant::now()) };
+            let subround_end = || if synchronized { start + raw_collision::ACTIVE_WINDOW }
+                else { time::Instant::now() + collision::COLLISION_ROUND_WINDOW };
             let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
-            let is_sprayer = round_plan.sprayer == local_slot;
             trace.stage(if is_sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
+            trace.stage(if idx == 0 { "collision_subround_1" } else { "collision_subround_2" });
             let _ = self.events.try_send(crate::runtime::Event::Log {
                 level: "INFO".into(),
-                text: format!("{mode} 一维分层随机网格碰撞第 {}/{} 轮开始（角色：{}）", idx + 1, rounds.len(), if is_sprayer { "EIM 喷射端" } else { "EDM 开洞端" }),
+                text: format!("{mode} 一维分层随机网格碰撞第 {}/{} 轮开始（角色：{}） round={} collision={sub_round}",
+                    idx + 1, rounds.len(), if is_sprayer { "EIM 喷射端" } else { "EDM 开洞端" }, session.round),
             });
-            if is_sprayer {
+            if let Carrier::Sprayer(control) = carrier {
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(None),
-                    _ = time::sleep(collision::EIM_SPRAY_DELAY) => {}
+                    _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
                 }
                 let ports = collision::stratified_grid_ports(seed);
                 let options = PhantunPunchOptions {
@@ -299,43 +338,28 @@ impl Engine {
                     retry_interval_ms: Some(2500),
                     local_port: None,
                 };
+                for port in ports {
+                    if stop.is_cancelled() { return Ok(None); }
+                    let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
+                    let _ = control.round_punch_with_options(dst, sub_round, options).await;
+                }
                 match side {
-                    Participant::Host(_) => {
-                        let control = self.raw_controls.lock().unwrap().get(&(mode.into(), path.local.port())).cloned();
-                        let Some(control) = control.filter(|c| c.supports_punch_options()) else {
-                            anyhow::bail!("{mode} 主机承载组件不支持轻量一维碰撞控制");
-                        };
-                        for port in ports {
-                            if stop.is_cancelled() { return Ok(None); }
-                            let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
-                            let _ = control.round_punch_with_options(dst, sub_round, options).await;
-                        }
-                        tokio::select! {
-                            _ = stop.cancelled() => return Ok(None),
-                            _ = time::sleep(collision::COLLISION_ROUND_WINDOW) => {}
-                        }
-                    }
+                    Participant::Host(_) => tokio::select! {
+                        _ = stop.cancelled() => return Ok(None),
+                        _ = time::sleep_until(subround_end()) => {}
+                    },
                     Participant::Guest(_, _, request) => {
-                        let Some(prepared) = receiver.as_deref_mut() else {
-                            anyhow::bail!("{mode} 缺少同源碰撞接收器");
-                        };
-                        ensure!(prepared.control.supports_punch_options(), "{mode} 从机承载组件不支持轻量一维碰撞控制");
-                        for port in ports {
-                            if stop.is_cancelled() { return Ok(None); }
-                            let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
-                            let _ = prepared.control.round_punch_with_options(dst, sub_round, options).await;
-                        }
-                        let deadline = time::Instant::now() + collision::COLLISION_ROUND_WINDOW;
+                        let prepared = receiver.as_deref_mut().context("从机缺少同源碰撞接收器")?;
+                        let deadline = subround_end();
                         if let Some(joined) = self.await_collision_guest_bridge(prepared, *target.ip(), state, request, &mut tried_bridges, deadline, stop).await? {
                             trace.stage("collision_ticket_handoff");
+                            trace.close("ticket_handoff");
                             return Ok(Some(joined));
                         }
                     }
                 }
-            } else {
+            } else if let Carrier::Opener(mut opener) = carrier {
                 let local_ports = collision::opener_local_ports(seed, path.local.port());
-                let mut opener = crate::raw::open_collision_opener(self, mode, path.local.into(), target, path.observer.into()).await?;
-                ensure!(opener.control.supports_multi_source_port(), "{mode} 承载组件不支持多源口碰撞");
                 let base_options = PhantunPunchOptions {
                     max_syn_attempts: Some(2),
                     suppress_timeout_rst: Some(true),
@@ -356,11 +380,12 @@ impl Engine {
                         }
                         tokio::select! {
                             _ = stop.cancelled() => {}
-                            _ = time::sleep(collision::COLLISION_ROUND_WINDOW) => {}
+                            _ = time::sleep_until(subround_end()) => {}
                         }
                         if member_rx.owns_peer(target.into()) {
                             member_rx.retain(&self.tracker, running.cancel.clone());
                             trace.stage("collision_host_opener_retained");
+                            trace.close("listener_handoff");
                             return Ok(None);
                         }
                         member_rx.finish().await;
@@ -371,11 +396,12 @@ impl Engine {
                             let opts = PhantunPunchOptions { local_port: Some(port), ..base_options };
                             let _ = opener.control.round_punch_with_options(target.into(), sub_round, opts).await;
                         }
-                        let deadline = time::Instant::now() + collision::COLLISION_ROUND_WINDOW;
+                        let deadline = subround_end();
                         let mut opener_tried = std::collections::HashSet::new();
                         let found = self.await_collision_guest_bridge(&mut opener, *target.ip(), state, request, &mut opener_tried, deadline, stop).await?;
                         if let Some(joined) = found {
                             trace.stage("collision_ticket_handoff");
+                            trace.close("ticket_handoff");
                             return Ok(Some(joined));
                         }
                         opener.finish().await;
@@ -387,7 +413,16 @@ impl Engine {
                     _ = stop.cancelled() => return Ok(None),
                     _ = time::sleep(collision::COLLISION_ROUND_COOLDOWN) => {}
                 }
+            } else if synchronized && matches!(side, Participant::Guest(..)) {
+                // Do not withdraw while a peer whose estimate is slightly later is still listening.
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(None),
+                    _ = time::sleep_until(subround_end() + raw_collision::FINISH_GRACE) => {}
+                }
             }
+        }
+        if !stop.is_cancelled() {
+            trace.close("collision_exhausted");
         }
         Ok(None)
     }

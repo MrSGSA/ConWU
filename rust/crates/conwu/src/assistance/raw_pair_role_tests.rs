@@ -180,6 +180,10 @@ fn product_room_messages_and_offers_match_both_first_pair_directions() -> Result
 
 impl Pair {
     fn open(mode: &str, capabilities: [Option<u8>; 2]) -> Result<Self> {
+        Self::open_with_collision(mode, capabilities, [false; 2])
+    }
+
+    fn open_with_collision(mode: &str, capabilities: [Option<u8>; 2], collision: [bool; 2]) -> Result<Self> {
         let service = Assist::default();
         let addresses = ["192.0.2.1".parse()?, "198.51.100.1".parse()?];
         let plan = ProbePlan::new(mode, "192.0.2.2:3478".parse()?);
@@ -188,11 +192,13 @@ impl Pair {
             "Commitment":"A".repeat(64),"ProbePlan":plan,"ProbeHash":hash,
             "RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
         if let Some(version) = capabilities[0] { create["RawPairRoles"] = json!(version); }
+        if collision[0] { create[raw_collision::CAPABILITY] = json!(1); }
         let host = service.request("create", &create, addresses[0])?;
         let room = host["Room"].as_str().unwrap().to_owned();
         let mut join = json!({"Code":room,"Mode":mode,"RequestId":conwu_core::id(),
             "Commitment":"B".repeat(64),"RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
         if let Some(version) = capabilities[1] { join["RawPairRoles"] = json!(version); }
+        if collision[1] { join[raw_collision::CAPABILITY] = json!(1); }
         let guest = service.request("join", &join, addresses[1])?;
         let guest = service.request(&room, &json!({"Token":guest["Token"],"ProbeHash":hash,
             "Endpoint":"198.51.100.1:48001","Ready":true}), addresses[1])?;
@@ -207,6 +213,51 @@ impl Pair {
         self.service.request(&self.room, &json!({"Token":participant["Token"],"RawPairRoleUpdate":value}),
             self.addresses[slot])
     }
+}
+
+#[test]
+fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_expiry() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind;
+
+    for mode in ["mimic", "phantun"] {
+        let pair = Pair::open_with_collision(mode, [Some(1); 2], [true; 2])?;
+        assert!(raw_collision::enabled(&pair.host) && raw_collision::enabled(&pair.guest));
+        let peers = [&pair.host, &pair.guest];
+        let invoke = |slot: usize, round, ack| {
+            let update = raw_collision::Update { round, index: 0, ack };
+            let input = json!({"Token":peers[slot]["Token"],"ProbeHash":peers[slot]["ProbeHash"],
+                (raw_collision::UPDATE):update});
+            pair.service.request(&pair.room, &input, pair.addresses[slot])
+        };
+        assert!(invoke(0, pair.round, None).is_err());
+        for slot in 0..2 {
+            pair.update(slot, &json!(PredictionUpdate {
+                round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
+                mapping_kind: Some(NatMappingKind::Unknown), ..Default::default()
+            }))?;
+        }
+        let mut delayed = pair.host.clone();
+        delayed["StartAfterMilliseconds"] = json!(-3000);
+        assert!(matches!(Schedule::read(&delayed, Duration::ZERO)?, Schedule::Ready(round, _) if round == pair.round));
+        pair.service.rooms.lock().unwrap().get_mut(&pair.room).unwrap().start =
+            Some(Instant::now() - TCP_PREDICTION_TTL - Duration::from_secs(1));
+        assert!(invoke(0, uuid::Uuid::new_v4(), None).unwrap_err().is::<RawRoundExpired>());
+        assert!(invoke(0, pair.round, None)?["RawCollision"].is_null());
+        let offer: raw_collision::Start = serde_json::from_value(invoke(1, pair.round, None)?["RawCollision"].clone())?;
+        assert!(!offer.armed);
+        assert_eq!(invoke(0, pair.round, Some(offer.id))?["RawCollision"]["Armed"], false);
+        assert_eq!(invoke(1, pair.round, Some(offer.id))?["RawCollision"]["Armed"], true);
+        let withdraw = json!({"Token":pair.guest["Token"],"Withdraw":true});
+        pair.service.request(&pair.room, &withdraw, pair.addresses[1])?;
+        assert!(invoke(0, pair.round, Some(offer.id)).unwrap_err().is::<RawRoundExpired>());
+    }
+
+    for (mode, supported) in [("mimic", [true, false]), ("faketcp", [true; 2])] {
+        let pair = Pair::open_with_collision(mode, [Some(1); 2], supported)?;
+        assert!(!raw_collision::enabled(&pair.host) && !raw_collision::enabled(&pair.guest));
+        assert_eq!(prediction_window_limit(&pair.host), TCP_PREDICTION_TTL);
+    }
+    Ok(())
 }
 
 #[test]

@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod port_prediction;
+pub(crate) mod raw_collision;
 pub(crate) use port_prediction::{DualForecast, DualPrediction, FORECAST_CAPABILITY, ForecastBarrierReply,
     ForecastDecision, MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, ROOM_CANDIDATE_WINDOW,
     RoomPredictionReply, raw_pair_roles};
@@ -164,8 +165,13 @@ const WAITING_MEMBER_LEAD: Duration = Duration::from_secs(2);
 const MEMBER_WAIT: Duration = Duration::from_secs(4);
 const MEMBER_POLL_GRACE: Duration = Duration::from_secs(6);
 const MEMBER_TTL: Duration = Duration::from_secs(30);
+const ROOM_LIFETIME: Duration = Duration::from_secs(300);
 // A scheduled TCP attempt can include discovery, warmup, and two candidate rounds.
 pub(crate) const TCP_PREDICTION_TTL: Duration = Duration::from_secs(45);
+
+pub(crate) fn prediction_window_limit(state: &Value) -> Duration {
+    if raw_collision::enabled(state) { raw_collision::ROUND_LIFETIME } else { TCP_PREDICTION_TTL }
+}
 
 pub enum Schedule {
     Waiting,
@@ -205,7 +211,7 @@ impl Schedule {
         let remaining = delay - transit;
         if remaining < -(LATE_TOLERANCE.as_millis() as i64) {
             if state["PredictionWindowMilliseconds"].as_u64().is_some_and(|window| {
-                window <= TCP_PREDICTION_TTL.as_millis() as u64 && window > transit as u64
+                window <= prediction_window_limit(state).as_millis() as u64 && window > transit as u64
             }) {
                 return Ok(Self::Ready(round, Duration::ZERO));
             }
@@ -301,6 +307,7 @@ struct Participant {
     raw_round_sync: bool,
     raw_pair_roles_v1: bool,
     forecast_barrier_v1: bool,
+    raw_collision_sync: bool,
     direct_paths: Option<DirectPaths>,
 }
 struct Room {
@@ -336,16 +343,16 @@ struct Room {
     start: Option<Instant>,
     attempts: u8,
     prediction: Option<port_prediction::RoomPrediction>,
+    collision: raw_collision::Schedule,
 }
 
 impl Room {
     fn live(&self) -> bool {
-        self.expires > unix_seconds() && self.began.elapsed() < Duration::from_secs(300)
+        self.expires > unix_seconds() && self.began.elapsed() < ROOM_LIFETIME
     }
 
     fn record_expiry(&mut self, events: &mut Vec<String>) {
-        let lifetime = self.prediction_window().unwrap_or(FIRST_CONTACT_LEAD + LATE_TOLERANCE);
-        if !self.logged_expiry && self.start.is_some_and(|start| start.elapsed() >= lifetime) {
+        if !self.logged_expiry && self.round_deadline().is_some_and(|end| Instant::now() >= end) {
             events.push(self.event("round_expired"));
             self.logged_expiry = true;
         }
@@ -364,6 +371,7 @@ impl Room {
         self.round = uuid::Uuid::nil();
         self.start = None;
         self.prediction = None;
+        self.collision = Default::default();
         self.raw_host_port = None;
         self.raw_host_ports = None;
         self.raw_published = None;
@@ -392,8 +400,25 @@ impl Room {
             && (self.raw_pair_roles_v1() || self.predicts())
     }
 
+    fn raw_collision_sync(&self) -> bool {
+        self.raw_pair_roles_v1() && raw_collision::supported(&self.mode) && self.owner.raw_collision_sync
+            && self.guest.as_ref().is_some_and(|guest| guest.raw_collision_sync)
+    }
+
     fn prediction_window(&self) -> Option<Duration> {
-        (self.predicts() || self.stable_raw_round()).then_some(TCP_PREDICTION_TTL)
+        if self.raw_collision_sync() {
+            Some(raw_collision::ROUND_LIFETIME)
+        } else {
+            (self.predicts() || self.stable_raw_round()).then_some(TCP_PREDICTION_TTL)
+        }
+    }
+
+    fn round_deadline(&self) -> Option<Instant> {
+        let end = self.start? + self.prediction_window().unwrap_or(FIRST_CONTACT_LEAD + LATE_TOLERANCE);
+        // Room expiry is also enforced against whole wall-clock seconds.
+        Some(if self.raw_collision_sync() {
+            end.min(self.began + ROOM_LIFETIME - Duration::from_secs(1))
+        } else { end })
     }
 }
 #[derive(Clone, Copy)]
@@ -612,6 +637,7 @@ impl Assist {
                     raw_round_sync: input["RawRoundSync"] == true,
                     raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
                     forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
+                    raw_collision_sync: input[raw_collision::CAPABILITY] == 1,
                     direct_paths: paths,
                 },
                 guest: None,
@@ -638,6 +664,7 @@ impl Assist {
                 start: None,
                 attempts: 0,
                 prediction: None,
+                collision: Default::default(),
             };
             let result = room_state(&room, &row, &row.owner);
             events.push(row.event("room_created"));
@@ -689,6 +716,7 @@ impl Assist {
                     raw_round_sync: input["RawRoundSync"] == true,
                     raw_pair_roles_v1: input["RawPairRoles"].as_u64() == Some(1),
                     forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
+                    raw_collision_sync: input[raw_collision::CAPABILITY] == 1,
                     direct_paths: paths,
                 });
                 r.generation = conwu_core::id();
@@ -786,13 +814,31 @@ impl Assist {
             if arm { r.raw_guest_ready = true; }
             return Ok(room_state(&key, r, if owner { &r.owner } else { r.guest.as_ref().unwrap() }));
         }
+        if let Some(update) = input.get(raw_collision::UPDATE) {
+            let request: raw_collision::Update = serde_json::from_value(update.clone())?;
+            let now = Instant::now();
+            let end = r.round_deadline().filter(|end| *end > now).context(RawRoundExpired)?;
+            ensure!(r.raw_collision_sync() && input.get("RawPairRoleUpdate").is_none()
+                && input.get("PredictionUpdate").is_none() && r.probe_hash.as_ref().is_some_and(|hash| input["ProbeHash"] == *hash),
+                "此会话未协商碰撞同步或探测配置不符");
+            ensure!(r.round == request.round && r.next_host_endpoint.is_none(), RawRoundExpired);
+            ensure!(r.prediction.as_ref().is_some_and(port_prediction::RoomPrediction::collision_allowed),
+                "碰撞角色尚未确定");
+            let (start, scheduled) = r.collision.update(usize::from(!owner), request, now, end)?;
+            if scheduled && let Some(start) = &start {
+                events.push(r.event(&format!("collision_scheduled index={} collision={}", start.index + 1, start.id)));
+            }
+            let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
+            let mut response = room_state(&key, r, participant);
+            response["RawCollision"] = json!(start);
+            return Ok(response);
+        }
         let raw_update = input.get("RawPairRoleUpdate");
         if let Some(update) = raw_update.or_else(|| input.get("PredictionUpdate")) {
             let update: PredictionUpdate = serde_json::from_value(update.clone())?;
             ensure!(r.probe_hash.as_ref().is_none_or(|hash| update.plan_hash.as_ref() == Some(hash)),
                 "TCP 探测配置未确认");
-            let active = r.round == update.round
-                && r.start.is_some_and(|start| start.elapsed() < TCP_PREDICTION_TTL);
+            let active = r.round == update.round && r.round_deadline().is_some_and(|end| Instant::now() < end);
             if raw_update.is_some() {
                 ensure!(r.raw_pair_roles_v1() && input.get("PredictionUpdate").is_none(),
                     "此会话未协商该首配预测方式");
@@ -895,9 +941,8 @@ impl Assist {
         }
         // Only the current expired schedule can be replaced. Both peers may
         // report it concurrently; a delayed report must not replace a new one.
-        let round_lifetime = r.prediction_window().unwrap_or(FIRST_CONTACT_LEAD + LATE_TOLERANCE);
         if retry == Some(r.round)
-            && r.start.is_some_and(|t| t.elapsed() > round_lifetime)
+            && r.round_deadline().is_some_and(|end| Instant::now() > end)
         {
             ensure!(r.attempts <= PAIRING_RETRIES, "协调探测连续过期，请重新生成直连码");
             r.record_expiry(events);
@@ -1167,8 +1212,8 @@ impl Assist {
     }
 }
 fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
-    let window = r.start.zip(r.prediction_window())
-        .map(|(start, lifetime)| lifetime.saturating_sub(start.elapsed()).as_millis() as u64);
+    let window = r.prediction_window().and_then(|_| r.round_deadline())
+        .map(|end| end.saturating_duration_since(Instant::now()).as_millis() as u64);
     let dynamic = r.raw_pair_roles_v1();
     let mut state = json!({"Room":key,"Token":p.token,"Expires":r.expires,"HostRoom":r.host_room,"Commitment":r.commitment,"HostEndpoint":r.owner.endpoint,"GuestEndpoint":r.guest.as_ref().map(|g|g.endpoint.as_str()).unwrap_or(""),"Round":r.round,"StartAfterMilliseconds":r.start.map(|t|(FIRST_CONTACT_LEAD.as_millis() as i64-t.elapsed().as_millis() as i64).max(-30000)).unwrap_or(0),"PredictionWindowMilliseconds":window,"Mode":r.mode,"TcpPrediction":r.predicts(),
         "RawPredictionSupported":r.raw_prediction_supported,"RawHostPrediction":r.raw_prediction_requested && !dynamic,
@@ -1178,6 +1223,9 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
         "RawHostPort":r.raw_host_port,"RawGuestReady":r.raw_guest_ready,"ProbePlan":r.probe,"ProbeHash":r.probe_hash,"ShortCode":r.probe.is_some()});
     if dynamic {
         state["RawPairRoles"] = json!(1);
+    }
+    if r.raw_collision_sync() {
+        state[raw_collision::CAPABILITY] = json!(1);
     }
     if r.requires_host_ack() {
         state["HostAckV1"] = json!(1);
@@ -2286,7 +2334,8 @@ impl Client {
             crate::dns::remember_coordinator(&self.base, remote);
         }
         if status == reqwest::StatusCode::BAD_REQUEST
-            && (input.get("RawPredictionRound").is_some() || input.get("RawPairRoleUpdate").is_some())
+            && (input.get("RawPredictionRound").is_some() || input.get("RawPairRoleUpdate").is_some()
+                || input.get(raw_collision::UPDATE).is_some())
             && result["Error"] == RAW_ROUND_EXPIRED
         {
             return Err(RawRoundExpired.into());

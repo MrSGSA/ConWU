@@ -1904,7 +1904,12 @@ impl Engine {
                 create["Ipv6ListenPort"] = json!(native_port);
             }
         }
-        if raw_tcp_mode(mode) && automatic && probe.is_some() { create["RawPairRoles"] = json!(1); }
+        if raw_tcp_mode(mode) && automatic && probe.is_some() {
+            create["RawPairRoles"] = json!(1);
+            if crate::assistance::raw_collision::supported(mode) {
+                create[crate::assistance::raw_collision::CAPABILITY] = json!(1);
+            }
+        }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
         create["HostAckV1"] = json!(1);
         let (state, retries) = client.create_pair_room(create).await?;
@@ -3407,7 +3412,12 @@ impl Engine {
                 "Code":code.room,"RequestId":conwu_core::id(),"Commitment":exchange.key.commitment,
                 "Mode":code.mode,"TcpPrediction":stream_mode(&code.mode),"RawHostPrediction":raw_retry,"RawMultiCandidate":true,"RawRoundSync":true
             });
-            if raw_retry { input["RawPairRoles"] = json!(1); }
+            if raw_retry {
+                input["RawPairRoles"] = json!(1);
+                if crate::assistance::raw_collision::supported(&code.mode) {
+                    input[crate::assistance::raw_collision::CAPABILITY] = json!(1);
+                }
+            }
             input[crate::assistance::FORECAST_CAPABILITY] = json!(1);
             input["HostAckV1"] = json!(1);
             if conwu_core::code::supports_coordinated_direct_paths(&code.mode) {
@@ -3991,6 +4001,7 @@ impl Engine {
                                     "Mode",
                                     "RawMultiCandidate",
                                     "RawPairRoles",
+                                    crate::assistance::raw_collision::CAPABILITY,
                                     "ProbePlan",
                                     "ProbeHash"
                                 ]
@@ -4019,7 +4030,7 @@ impl Engine {
                                         else { format!("已同步双向探测，正在尝试 {} 握手", code.mode) };
                                     self.guest_state(id,json!({"active":true,"owner":false,
                                         "state":phase,
-                                        "expires":unix_seconds()+45})).await;
+                                        "expires":unix_seconds()+crate::assistance::prediction_window_limit(&update).as_secs() as i64})).await;
                                     return Ok((round, update));
                                 }
                                 crate::assistance::Schedule::Expired(round) => {

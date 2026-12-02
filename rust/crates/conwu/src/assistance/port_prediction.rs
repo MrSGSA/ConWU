@@ -4,7 +4,7 @@ use conwu_core::{
     code::{raw_tcp_mode, stream_mode},
     crypto as c,
     identity::{Member, Profile},
-    nat_tcp_punch::collision::NatMappingKind,
+    nat_tcp_punch::collision::{CollisionAction, NatMappingKind, negotiate_collision},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -231,15 +231,20 @@ pub(crate) struct RoomPredictionReply {
     pub peer_mapping: Option<NatMappingKind>,
 }
 
+pub(super) fn check_room_prediction(state: &Value, response: &Value, round: Uuid) -> Result<()> {
+    let raw = raw_pair_roles(state);
+    if raw {
+        ensure!(raw_pair_roles(response) && response["Round"] == round.to_string(), super::RawRoundExpired);
+    }
+    ensure!(["Room","Token","HostRoom","Commitment","HostEndpoint","GuestEndpoint","Mode","ProbePlan","ProbeHash"]
+        .iter().all(|key| response[*key] == state[*key]) && (raw || response["TcpPrediction"] == true),
+        "首次配对预测与本轮端点不符");
+    Ok(())
+}
+
 impl RoomPredictionReply {
     pub(crate) fn read(state: &Value, response: &Value, round: Uuid, slot: u8) -> Result<Self> {
-        let raw = raw_pair_roles(state);
-        if raw {
-            ensure!(raw_pair_roles(response) && response["Round"] == round.to_string(), super::RawRoundExpired);
-        }
-        ensure!(["Room","Token","HostRoom","Commitment","HostEndpoint","GuestEndpoint","Mode","ProbePlan","ProbeHash"]
-            .iter().all(|key| response[*key] == state[*key]) && (raw || response["TcpPrediction"] == true),
-            "首次配对预测与本轮端点不符");
+        check_room_prediction(state, response, round)?;
         let reply: Self = serde_json::from_value(response["Prediction"].clone())?;
         ensure!(reply.round == round && slot < 2, "首次配对预测轮次或槽位无效");
         for (attempt, offer) in reply.offers.iter().enumerate() {
@@ -264,6 +269,11 @@ impl RoomPredictionReply {
 }
 
 impl RoomPrediction {
+    pub(super) fn collision_allowed(&self) -> bool {
+        let [host, guest] = self.ready.each_ref().map(|role| role.as_ref().and_then(|role| role.mapping));
+        host.zip(guest).is_some_and(|(host, guest)| matches!(negotiate_collision(0, host, 1, guest), CollisionAction::Run(_)))
+    }
+
     pub(super) fn update(
         state: &mut Option<Self>,
         slot: usize,
