@@ -330,7 +330,11 @@ async fn quiet_timeout_and_cancellation_release_a_tuple_without_late_resets() {
         let connector = stack.connector();
         let (stop, cancelled) = tokio::sync::oneshot::channel();
         let mut observations = Vec::new();
-        let options = HandshakeOptions { max_syn_attempts: Some(1), suppress_timeout_rst: !cancel };
+        let options = HandshakeOptions {
+            max_syn_attempts: Some(1),
+            suppress_timeout_rst: !cancel,
+            ..Default::default()
+        };
         let probe = connector.connect_candidate(remote, local.port(), options, async {
             let _ = cancelled.await;
         }, |observation| observations.push(observation));
@@ -353,4 +357,39 @@ async fn quiet_timeout_and_cancellation_release_a_tuple_without_late_resets() {
         assert!(stack.shared.tuples.read().unwrap().quiet.is_empty());
         drop(reopened);
     }
+}
+
+#[tokio::test]
+async fn candidate_deadline_bounds_handshake_and_releases_the_tuple() {
+    let local: SocketAddr = "192.0.2.1:43000".parse().unwrap();
+    let remote = "192.0.2.2:40002".parse().unwrap();
+    let (sent, packets) = flume::unbounded();
+    let (_inject, receive) = flume::unbounded();
+    let device = Arc::new(Memory {
+        send: sent,
+        receive,
+        fail_send: false.into(),
+        fail_try_send: false.into(),
+    });
+    let stack = Stack::new(vec![device], "192.0.2.1".parse().unwrap(), None);
+    let connector = stack.connector();
+    let options = HandshakeOptions { timeout_ms: Some(25), ..Default::default() };
+    let mut observations = Vec::new();
+    let started = time::Instant::now();
+    let opened = time::timeout(
+        time::Duration::from_millis(800),
+        connector.connect_candidate(remote, local.port(), options, std::future::pending(), |event| {
+            observations.push(event);
+        }),
+    ).await.expect("candidate exceeded the configured deadline");
+    assert!(opened.is_none());
+    assert!(started.elapsed() >= time::Duration::from_millis(25));
+    assert!(matches!(observations.as_slice(), [
+        HandshakeObservation::FirstSyn,
+        HandshakeObservation::Timeout,
+        HandshakeObservation::ResetSent,
+    ]));
+    assert!(stack.shared.tuples.read().unwrap().active.is_empty());
+    let flags: Vec<_> = packets.try_iter().map(|buf| parse_ip_packet(&buf).unwrap().1.get_flags()).collect();
+    assert_eq!(flags, [tcp::TcpFlags::SYN, tcp::TcpFlags::RST]);
 }

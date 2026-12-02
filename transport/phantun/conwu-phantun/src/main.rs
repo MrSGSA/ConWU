@@ -8,7 +8,7 @@ mod platform;
 
 use datagram::{Datagrams, IPV6_MIN_MTU, MAX_DATAGRAM_IPV4, MAX_DATAGRAM_IPV6};
 use fake_tcp::{HandshakeObservation, Socket, Stack};
-use punch::Command;
+use punch::{Command, PeerKey};
 use serde_json::json;
 use std::{
     io,
@@ -232,12 +232,13 @@ async fn run(config: Config) -> io::Result<()> {
     let mut stack = Stack::new(vec![device], ipv4, ipv6);
     let mut capture_failure = stack.failures();
     if config.server {
-        stack.listen(config.source.port());
+        let port = config.source.port();
+        stack.listen(port);
         event(
             json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1}),
         );
         let connector=stack.connector();
-        let mut peers=std::collections::HashMap::<SocketAddr,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
+        let mut peers=std::collections::HashMap::<PeerKey,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
         let mut tasks=tokio::task::JoinSet::new();
         let mut counts = round_counts::RoundCounts::for_attempts(event);
         let mut rounds = punch::Rounds::default();
@@ -265,7 +266,8 @@ async fn run(config: Config) -> io::Result<()> {
                                 },
                                 Command::Punch(punch::Punch { peer, greeting, mut probe, round, options }) => {
                                     let remote = SocketAddr::V4(peer);
-                                    let reused = peers.contains_key(&remote);
+                                    let key = (port, remote);
+                                    let reused = peers.contains_key(&key);
                                     let blocked = Some(peer) == *config.control_peer.read().unwrap()
                                         || config.peer_ip.is_some_and(|ip| *peer.ip() != ip);
                                     let mut schedule = round.as_deref().filter(|_| !blocked).map(|id| {
@@ -273,7 +275,7 @@ async fn run(config: Config) -> io::Result<()> {
                                         row.configure(options);
                                         row
                                     });
-                                    let cancelled = schedule.as_ref().is_some_and(|row| row.cancelled(remote, reused));
+                                    let cancelled = schedule.as_ref().is_some_and(|row| row.cancelled(key, reused));
                                     let skipped = blocked || !reused && !cancelled
                                         && (peers.len() >= 64 || options.max_syn_attempts == Some(0));
                                     let stats = round.as_deref().map(|id| counts.command(id, remote,
@@ -289,17 +291,16 @@ async fn run(config: Config) -> io::Result<()> {
                                         }
                                         continue;
                                     }
-                                    if let Some(tx) = peers.get(&remote) {
+                                    if let Some(tx) = peers.get(&key) {
                                         let _ = tx.try_send(greeting);
                                         continue;
                                     }
                                     let schedule = schedule.take().map(punch::Round::schedule).unwrap_or_default();
                                     let (tx, rx) = tokio::sync::mpsc::channel(8);
                                     let _ = tx.try_send(greeting);
-                                    peers.insert(remote, tx);
+                                    peers.insert(key, tx);
                                     let active = connector.clone();
                                     let target = config.remote;
-                                    let port = config.source.port();
                                     tasks.spawn(async move {
                                         let mut observe = |observation| {
                                             let flag = match observation {
@@ -337,7 +338,7 @@ async fn run(config: Config) -> io::Result<()> {
                                         };
                                         schedule.release_turn();
                                         if opened.is_some() {
-                                            schedule.established(remote);
+                                            schedule.established(key);
                                         }
                                         drop(schedule);
                                         drop(stats);
@@ -346,16 +347,16 @@ async fn run(config: Config) -> io::Result<()> {
                                         {
                                             event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));
                                         }
-                                        remote
+                                        key
                                     });
                                 }
                             }
                         },
                         socket=stack.accept()=>{
-                            let peer = socket.remote_addr();
-                            if peers.contains_key(&peer)||peers.len()>=64{continue;}
-                            let (tx,rx)=tokio::sync::mpsc::channel(8);peers.insert(peer,tx);let target=config.remote;
-                            tasks.spawn(async move{if let Err(error)=forward_server(socket,target,rx).await{event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));}peer});
+                            let key = (port, socket.remote_addr());
+                            if peers.contains_key(&key)||peers.len()>=64{continue;}
+                            let (tx,rx)=tokio::sync::mpsc::channel(8);peers.insert(key,tx);let target=config.remote;
+                            tasks.spawn(async move{if let Err(error)=forward_server(socket,target,rx).await{event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));}key});
                         }
                     }
                 }

@@ -702,6 +702,18 @@ pub enum HandshakeObservation {
 pub struct HandshakeOptions {
     pub max_syn_attempts: Option<u8>,
     pub suppress_timeout_rst: bool,
+    pub timeout_ms: Option<u64>,
+}
+
+impl HandshakeOptions {
+    /// The overall deadline for one candidate, including any retransmissions.
+    pub fn deadline(&self) -> Option<time::Duration> {
+        match self.timeout_ms {
+            None => Some(PROBE_DEADLINE),
+            Some(timeout @ 1..=10_000) => Some(time::Duration::from_millis(timeout)),
+            Some(_) => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -747,6 +759,7 @@ impl Connector {
         if options.max_syn_attempts == Some(0) {
             return None;
         }
+        let deadline = options.deadline()?;
         let mut socket = self.open(addr, port)?;
         let mut timed_out = false;
         let opened = tokio::select! {
@@ -756,7 +769,7 @@ impl Connector {
                 observe(HandshakeObservation::Cancelled);
                 return None;
             }
-            result = time::timeout(PROBE_DEADLINE, socket.connect(options.max_syn_attempts, |observation| {
+            result = time::timeout(deadline, socket.connect(options.max_syn_attempts, |observation| {
                 timed_out |= matches!(observation, HandshakeObservation::Timeout);
                 observe(observation);
             })) => result,

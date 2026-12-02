@@ -21,6 +21,8 @@ use tokio::{
 
 const LIMIT: usize = 128;
 const MIMIC_RECONNECT_IDLE: Duration = Duration::from_secs(15);
+type FlowKey = (u16, SocketAddr);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     SynSent,
@@ -30,6 +32,7 @@ enum Phase {
 }
 struct Flow {
     stats: crate::round_counts::Observations,
+    round_id: Option<String>,
     generation:u64,
     local: SocketAddr,
     remote: SocketAddr,
@@ -121,12 +124,32 @@ mod tests {
         engine.config.carrier=Carrier::TcpRaw;
         let failed="198.18.0.2:42200".parse().unwrap();
         let live="198.18.0.3:42201".parse().unwrap();
-        engine.flows.insert(failed,Flow::new(engine.config.source,failed,Phase::Kernel));
-        engine.flows.insert(live,Flow::new(engine.config.source,live,Phase::Established));
-        engine.message(Message::ConnectFailed(failed,engine.flows[&failed].generation,"probe timeout".into())).await.unwrap();
-        assert!(!engine.flows.contains_key(&failed));
-        assert!(engine.flows[&live].phase==Phase::Established);
+        let failed_key = engine.flow_key(failed);
+        let live_key = engine.flow_key(live);
+        engine.flows.insert(failed_key,Flow::new(engine.config.source,failed,Phase::Kernel));
+        engine.flows.insert(live_key,Flow::new(engine.config.source,live,Phase::Established));
+        engine.message(Message::ConnectFailed(failed,engine.flows[&failed_key].generation,"probe timeout".into())).await.unwrap();
+        assert!(!engine.flows.contains_key(&failed_key));
+        assert!(engine.flows[&live_key].phase==Phase::Established);
     }
+
+    #[tokio::test]
+    async fn tcpraw_observation_uses_the_configured_local_port() {
+        let (mut engine, _) = fixture(true, "127.0.0.1:12345".parse().unwrap());
+        engine.config.carrier = Carrier::TcpRaw;
+        let peer = "198.18.0.2:42200".parse().unwrap();
+        let local = engine.config.source;
+        let other_port = SocketAddr::new(local.ip(), local.port() + 1);
+        let wrong = build(peer, other_port, 40, 0, SYN, 65535, &[], &[]);
+        engine.incoming(parse(&wrong).unwrap()).await.unwrap();
+        assert!(engine.observations.is_empty());
+
+        let matching = build(peer, local, 41, 0, SYN, 65535, &[], &[]);
+        engine.incoming(parse(&matching).unwrap()).await.unwrap();
+        assert_eq!(engine.observations[&(local.port(), peer)].syn, Some(41));
+        assert!(!engine.observations.contains_key(&(other_port.port(), peer)));
+    }
+
     async fn tcp_pair() -> (TcpStream,TcpStream) {
         let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (a,b)=tokio::join!(TcpStream::connect(listener.local_addr().unwrap()),listener.accept());
@@ -182,13 +205,14 @@ mod tests {
         let (mut engine,_)=fixture(true,"127.0.0.1:12345".parse().unwrap());
         engine.config.carrier=Carrier::TcpRaw;
         let peer="198.18.0.2:42200".parse().unwrap();
+        let key = engine.flow_key(peer);
         let (stream,mut application)=tcp_pair().await;
         let (_read,write)=stream.into_split();
         let mut flow=Flow::new(engine.config.source,peer,Phase::Established);
-        let generation=flow.generation;flow.writer=Some(write);engine.flows.insert(peer,flow);
+        let generation=flow.generation;flow.writer=Some(write);engine.flows.insert(key,flow);
         let (duplicate,_unused)=tcp_pair().await;
         engine.message(Message::Connected(peer,None,duplicate)).await.unwrap();
-        let flow=engine.flows.get_mut(&peer).expect("duplicate completion removed the live peer");
+        let flow=engine.flows.get_mut(&key).expect("duplicate completion removed the live peer");
         assert_eq!(flow.generation,generation);
         flow.writer.as_mut().unwrap().write_all(b"retained").await.unwrap();
         let mut bytes=[0;8];
@@ -200,15 +224,16 @@ mod tests {
         let (mut engine,_)=fixture(true,"127.0.0.1:12345".parse().unwrap());
         engine.config.carrier=Carrier::TcpRaw;
         let peer="198.18.0.2:42200".parse().unwrap();
+        let key = engine.flow_key(peer);
         let old=Flow::new(engine.config.source,peer,Phase::Kernel).generation;
         let mut replacement=Flow::new(engine.config.source,peer,Phase::Kernel);
         replacement.generation=old.wrapping_add(1);let current=replacement.generation;
-        engine.flows.insert(peer,replacement);
+        engine.flows.insert(key,replacement);
         engine.message(Message::Closed(peer,old)).await.unwrap();
         engine.message(Message::ConnectFailed(peer,old,"old connect timed out".into())).await.unwrap();
         let (late,_unused)=tcp_pair().await;
         engine.message(Message::Connected(peer,Some(old),late)).await.unwrap();
-        let flow=&engine.flows[&peer];
+        let flow=&engine.flows[&key];
         assert_eq!(flow.generation,current);assert!(flow.writer.is_none());
     }
     #[tokio::test]
@@ -263,7 +288,8 @@ mod tests {
             receiver.config.carrier = carrier;
             let mut flow = Flow::new(remote, local, Phase::Established);
             flow.udp = Some(Arc::new(udp));
-            receiver.flows.insert(local, flow);
+            let key = receiver.flow_key(local);
+            receiver.flows.insert(key, flow);
             receiver.incoming(last).await.unwrap();
             assert_eq!(
                 application.try_recv(&mut [0; 2048]).unwrap_err().kind(),
@@ -334,6 +360,8 @@ mod tests {
         let unrelated = "198.18.0.3:41422".parse().unwrap();
         guest.config.peer_ip = Some("198.18.0.2".parse().unwrap());
         let local = guest.config.source;
+        let actual_key = guest.flow_key(actual);
+        let expected_key = guest.flow_key(expected);
 
         let wrong_syn = build(unrelated, local, 41, 0, SYN, 65535, &[], &[]);
         guest.incoming(parse(&wrong_syn).unwrap()).await.unwrap();
@@ -358,18 +386,18 @@ mod tests {
         let refused = build(actual, local, 0, syn_ack.seq.wrapping_add(1), RST | ACK, 0, &[], &[]);
         guest.incoming(parse(&refused).unwrap()).await.unwrap();
         // The offer can arrive after the ordinary listener's ten-second cutoff.
-        guest.flows.get_mut(&actual).unwrap().created -= Duration::from_secs(12);
+        guest.flows.get_mut(&actual_key).unwrap().created -= Duration::from_secs(12);
         guest.tick().unwrap();
-        assert_eq!(guest.flows[&actual].phase, Phase::SynReceived);
+        assert_eq!(guest.flows[&actual_key].phase, Phase::SynReceived);
         let ack = build(actual, local, 42, syn_ack.seq.wrapping_add(1), ACK, 65535, &[], &[]);
         guest.incoming(parse(&ack).unwrap()).await.unwrap();
-        assert!(guest.flows[&actual].phase == Phase::Established);
-        assert!(guest.flows[&actual].udp.is_some());
+        assert!(guest.flows[&actual_key].phase == Phase::Established);
+        assert!(guest.flows[&actual_key].udp.is_some());
         let payload = mimic_encode(&[31; 64]);
         let data = build(actual, local, 42, syn_ack.seq.wrapping_add(1), ACK | PSH, 65535, &[], &payload);
         guest.incoming(parse(&data).unwrap()).await.unwrap();
         assert_eq!(receive(&target).await, vec![31; 64]);
-        assert!(guest.flows[&expected].phase == Phase::SynSent);
+        assert!(guest.flows[&expected_key].phase == Phase::SynSent);
     }
 
     #[tokio::test]
@@ -378,26 +406,55 @@ mod tests {
         let (mut host, wire) = fixture(true, target.local_addr().unwrap());
         let stale = "198.18.0.2:45431".parse().unwrap();
         let healthy = "198.18.0.2:45432".parse().unwrap();
+        let stale_key = host.flow_key(stale);
+        let healthy_key = host.flow_key(healthy);
         host.message(Message::PairProbe(stale, "old".into(), "receipt-1".into())).await.unwrap();
         host.punch(healthy, vec![], Some("other".into())).unwrap();
         wire.packets();
         host.message(Message::DiscardPairProbe(stale, "other".into(), "1".into())).await.unwrap();
-        assert!(host.flows.contains_key(&stale));
-        host.flows.get_mut(&stale).unwrap().phase = Phase::Established;
+        assert!(host.flows.contains_key(&stale_key));
+        host.flows.get_mut(&stale_key).unwrap().phase = Phase::Established;
         host.message(Message::DiscardPairProbe(stale, "old".into(), "2".into())).await.unwrap();
-        assert!(!host.flows.contains_key(&stale));
-        assert!(!host.handshake_stages.contains_key(&stale));
-        host.flows.get_mut(&healthy).unwrap().retry_at -= Duration::from_secs(3);
+        assert!(!host.flows.contains_key(&stale_key));
+        assert!(!host.handshake_stages.contains_key(&stale_key));
+        host.flows.get_mut(&healthy_key).unwrap().retry_at -= Duration::from_secs(3);
         host.tick().unwrap();
         let packets = wire.packets();
         assert_eq!(packets.len(), 1);
         // Parsing the outgoing packet reports its destination as local.
         assert_eq!(parse(&packets[0]).unwrap().local, healthy);
-        let live = host.flows.get_mut(&healthy).unwrap();
+        let live = host.flows.get_mut(&healthy_key).unwrap();
         live.phase = Phase::Established;
         live.last_payload_received = live.created + Duration::from_millis(1);
         host.message(Message::DiscardPairProbe(healthy, "other".into(), "3".into())).await.unwrap();
-        assert!(host.flows.contains_key(&healthy));
+        assert!(host.flows.contains_key(&healthy_key));
+    }
+
+    #[tokio::test]
+    async fn reused_mimic_flow_keeps_observations_in_its_original_round() {
+        let (mut host, wire) = fixture(true, "127.0.0.1:12345".parse().unwrap());
+        let emitted = Arc::new(Mutex::new(Vec::new()));
+        let summaries = emitted.clone();
+        host.round_counts = crate::round_counts::RoundCounts::new(move |summary| {
+            summaries.lock().unwrap().push(summary);
+        });
+        let peer = "198.18.0.2:45431".parse().unwrap();
+        let initial = "1".repeat(32);
+        let later = "2".repeat(32);
+        host.message(Message::RoundPunch(peer, initial.clone(), None)).await.unwrap();
+        host.message(Message::RoundPunch(peer, later.clone(), None)).await.unwrap();
+        let key = (host.config.source.port(), peer);
+        assert_eq!(host.flows[&key].round_id.as_deref(), Some(initial.as_str()));
+        assert_eq!(wire.packets().len(), 1);
+
+        host.round_counts.flush(true);
+        let rows = emitted.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        let initial_summary = rows.iter().find(|row| row["round"] == initial).unwrap();
+        let later_summary = rows.iter().find(|row| row["round"] == later).unwrap();
+        assert_eq!(initial_summary["firstSyn"], 1);
+        assert_eq!(later_summary["firstSyn"], 0);
+        assert_eq!(later_summary["reused"], 1);
     }
 
     #[tokio::test]
@@ -408,7 +465,8 @@ mod tests {
         let ordinary = "198.18.0.2:49402".parse().unwrap();
         host.punch(peer, vec![], None).unwrap();
         host.punch(ordinary, vec![], None).unwrap();
-        let isn = host.flows[&peer].isn;
+        let key = host.flow_key(peer);
+        let isn = host.flows[&key].isn;
         wire.packets();
         host.punch(peer, vec![], Some("test".into())).unwrap();
         let retry = wire.packets();
@@ -422,8 +480,8 @@ mod tests {
             flow.retries = 9;
         }
         host.tick().unwrap();
-        assert_eq!(host.flows[&peer].phase, Phase::SynSent);
-        assert!(!host.flows.contains_key(&ordinary));
+        assert_eq!(host.flows[&key].phase, Phase::SynSent);
+        assert!(!host.flows.contains_key(&host.flow_key(ordinary)));
     }
 
     #[tokio::test]
@@ -471,7 +529,8 @@ mod tests {
         host.incoming(parse(&packets[1]).unwrap()).await.unwrap();
         assert_eq!(receive(&target).await, vec![12; 100]);
         assert_eq!(receive(&target).await, vec![11; 100]);
-        host.message(Message::Output(remote, host.flows[&remote].generation, vec![33; 79]))
+        let key = host.flow_key(remote);
+        host.message(Message::Output(remote, host.flows[&key].generation, vec![33; 79]))
             .await
             .unwrap();
         let reply = hostwire.packets().pop().unwrap();
@@ -506,7 +565,8 @@ mod tests {
         for packet in hostwire.packets() { guest.incoming(parse(&packet).unwrap()).await.unwrap(); }
         assert_eq!(receive(&target).await, vec![57; 91]);
         let peer = guest.config.source;
-        host.message(Message::Output(peer, host.flows[&peer].generation, vec![71; 83])).await.unwrap();
+        let key = host.flow_key(peer);
+        host.message(Message::Output(peer, host.flows[&key].generation, vec![71; 83])).await.unwrap();
         guest.incoming(parse(&hostwire.packets().pop().unwrap()).unwrap()).await.unwrap();
         assert_eq!(receive(&application).await, vec![71; 83]);
     }
@@ -520,9 +580,10 @@ mod tests {
         host.message(Message::Punch(peer, vec![])).await.unwrap();
         assert!(host.flows.is_empty() && wire.packets().is_empty());
         *host.config.control_peer.write().unwrap() = None;
-        host.flows.insert(peer, Flow::new(host.config.source, peer, Phase::Established));
+        let key = host.flow_key(peer);
+        host.flows.insert(key, Flow::new(host.config.source, peer, Phase::Established));
         host.message(Message::Punch(peer, vec![])).await.unwrap();
-        assert!(host.flows[&peer].phase == Phase::Established);
+        assert!(host.flows[&key].phase == Phase::Established);
         assert!(wire.packets().is_empty());
     }
     #[tokio::test]
@@ -534,14 +595,15 @@ mod tests {
             let (mut guest, guest_wire) = fixture(true, target_addr);
             guest.config.source = "198.18.0.2:41421".parse().unwrap();
             let peer = guest.config.source;
+            let key = host.flow_key(peer);
             let mut stale = Flow::new(host.config.source, peer, Phase::Established);
             stale.last_payload_received = Instant::now() - MIMIC_RECONNECT_IDLE;
             let old_generation = stale.generation;
-            host.flows.insert(peer, stale);
+            host.flows.insert(key, stale);
 
             if simultaneous {
                 host.message(Message::Punch(peer, Vec::new())).await.unwrap();
-                assert_eq!(host.flows[&peer].phase, Phase::SynSent);
+                assert_eq!(host.flows[&key].phase, Phase::SynSent);
             }
             let greeting = vec![57; 91];
             guest.message(Message::Punch(host.config.source, greeting.clone())).await.unwrap();
@@ -553,8 +615,8 @@ mod tests {
                     guest.incoming(parse(&packet).unwrap()).await.unwrap();
                 }
             }
-            assert_ne!(host.flows[&peer].generation, old_generation);
-            assert_eq!(host.flows[&peer].phase, Phase::Established);
+            assert_ne!(host.flows[&key].generation, old_generation);
+            assert_eq!(host.flows[&key].phase, Phase::Established);
             assert_eq!(receive(&target).await, greeting);
             host.message(Message::Output(peer, old_generation, vec![77; 91])).await.unwrap();
             assert!(host_wire.packets().is_empty());
@@ -580,9 +642,10 @@ mod tests {
         }
         assert_eq!(receive(&target_a).await,vec![47;84]);
         assert_eq!(receive(&target_b).await,vec![31;84]);
-        let before=a.flows[&b.config.source].isn;
+        let key = a.flow_key(b.config.source);
+        let before=a.flows[&key].isn;
         a.message(Message::Punch(b.config.source,vec![59;84])).await.unwrap();
-        assert_eq!(a.flows[&b.config.source].isn,before);
+        assert_eq!(a.flows[&key].isn,before);
         for packet in wire_a.packets(){b.incoming(parse(&packet).unwrap()).await.unwrap();}
         assert_eq!(receive(&target_b).await,vec![59;84]);
     }
@@ -597,8 +660,9 @@ mod tests {
         let expected_ack = parse(&syn).unwrap().seq.wrapping_add(1);
         let refused = build(guest.config.remote,guest.config.source,0,expected_ack,RST|ACK,0,&[],&[]);
         guest.incoming(parse(&refused).unwrap()).await.unwrap();
-        assert!(guest.flows.contains_key(&guest.config.remote));
+        assert!(guest.flows.contains_key(&guest.flow_key(guest.config.remote)));
         let alternate = SocketAddr::new(guest.config.remote.ip(), 49921);
+        let alternate_key = guest.flow_key(alternate);
         let invalid = build(alternate,guest.config.source,77,expected_ack.wrapping_add(1),SYN|ACK,65535,&[],&[]);
         guest.incoming(parse(&invalid).unwrap()).await.unwrap();
         assert_eq!(guest.flows.len(),1);
@@ -613,17 +677,18 @@ mod tests {
         let syn_ack = parse(&packets[1]).unwrap();
         assert_eq!((reverse.local, reverse.flags), (alternate, SYN));
         assert_eq!((syn_ack.local, syn_ack.flags, syn_ack.seq), (alternate, SYN|ACK, reverse.seq));
-        assert!(guest.flows[&alternate].phase == Phase::SynReceived);
+        assert!(guest.flows[&alternate_key].phase == Phase::SynReceived);
         assert_ne!(guest.config.remote,alternate,"a SYN alone cannot select the peer");
         let rejected = guest.config.remote;
-        guest.flows.get_mut(&rejected).unwrap().created -= Duration::from_secs(41);
+        let rejected_key = guest.flow_key(rejected);
+        guest.flows.get_mut(&rejected_key).unwrap().created -= Duration::from_secs(41);
         guest.tick().unwrap();
-        assert!(!guest.flows.contains_key(&rejected));
+        assert!(!guest.flows.contains_key(&rejected_key));
         let ack = build(alternate,guest.config.source,78,reverse.seq.wrapping_add(1),ACK,65535,&[],&[]);
         guest.incoming(parse(&ack).unwrap()).await.unwrap();
         assert_eq!(guest.config.remote,alternate);
         assert_eq!(guest.flows.len(),1,"obsolete candidates are removed");
-        assert!(guest.flows[&alternate].phase == Phase::Established);
+        assert!(guest.flows[&alternate_key].phase == Phase::Established);
         let other = SocketAddr::new(alternate.ip(),49922);
         let late = build(other,guest.config.source,91,0,SYN,65535,&[],&[]);
         guest.incoming(parse(&late).unwrap()).await.unwrap();
@@ -676,6 +741,7 @@ impl Flow {
         Self {
             generation:rand::random(),
             stats: Default::default(),
+            round_id: None,
             local,
             remote,
             phase,
@@ -703,6 +769,13 @@ impl Flow {
             opened: false,
             prediction: false,
             probe_owner: None,
+        }
+    }
+
+    fn track_round(&mut self, round_id: &str, stats: crate::round_counts::Observations) {
+        if self.round_id.is_none() && stats.tracked() {
+            self.stats = stats;
+            self.round_id = Some(round_id.to_owned());
         }
     }
 
@@ -764,8 +837,8 @@ struct Engine {
     round_counts: crate::round_counts::RoundCounts,
     config: Config,
     device: Arc<dyn TunDevice>,
-    flows: HashMap<SocketAddr, Flow>,
-    observations: HashMap<SocketAddr, Observation>,
+    flows: HashMap<FlowKey, Flow>,
+    observations: HashMap<FlowKey, Observation>,
     tx: mpsc::Sender<Message>,
     rx: mpsc::Receiver<Message>,
     udp: Option<Arc<UdpSocket>>,
@@ -773,7 +846,7 @@ struct Engine {
     tasks: Vec<JoinHandle<()>>,
     admission_at: Instant,
     admissions: u8,
-    handshake_stages: HashMap<SocketAddr, (Instant, u16)>,
+    handshake_stages: HashMap<FlowKey, (Instant, u16)>,
     dropped: u64,
     send_warning_at: Option<Instant>,
 }
@@ -962,13 +1035,18 @@ fn prepare_system(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)
 }
 impl Engine {
+    fn flow_key(&self, peer: SocketAddr) -> FlowKey {
+        (self.config.source.port(), peer)
+    }
+
     // Only the short-lived, peer-scoped pairing receiver reports these transitions.
     // Emit each observation once across candidates, never per received packet.
     fn report_handshake(&mut self, peer: SocketAddr, bit: u16, name: &'static str, injected: Option<usize>) {
+        let key = self.flow_key(peer);
         if self.config.peer_ip.is_some() && self.handshake_stages.len() < 32 {
-            self.handshake_stages.entry(peer).or_insert_with(|| (Instant::now(), 0));
+            self.handshake_stages.entry(key).or_insert_with(|| (Instant::now(), 0));
         }
-        let Some((since, mask)) = self.handshake_stages.get_mut(&peer) else { return };
+        let Some((since, mask)) = self.handshake_stages.get_mut(&key) else { return };
         if since.elapsed() < Duration::from_secs(45) && *mask & bit == 0 {
             *mask |= bit;
             let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -978,9 +1056,9 @@ impl Engine {
         }
     }
 
-    fn stale_mimic_flow(&self, peer: SocketAddr) -> bool {
+    fn stale_mimic_flow(&self, key: FlowKey) -> bool {
         self.config.carrier == Carrier::Mimic
-            && self.flows.get(&peer).is_some_and(|flow| {
+            && self.flows.get(&key).is_some_and(|flow| {
                 flow.phase == Phase::Established
                     && flow.last_payload_received.elapsed() >= MIMIC_RECONNECT_IDLE
             })
@@ -1174,24 +1252,25 @@ impl Engine {
         {
             return Ok(());
         }
-        let key = segment.remote;
+        let peer = segment.remote;
+        let key = self.flow_key(peer);
         if let Some(flow) = self.flows.get(&key).filter(|f| f.phase != Phase::Established) {
             let flags = if segment.flags & RST != 0 { crate::round_counts::RESPONSE | crate::round_counts::RESET }
                 else { crate::round_counts::RESPONSE };
             flow.stats.mark(flags);
         }
         if self.config.peer_ip.is_some() || self.handshake_stages.contains_key(&key) {
-            self.report_handshake(key, 128, "received-first", None);
-            if segment.flags & RST != 0 { self.report_handshake(key, 8, "received-rst", None); }
-            else if segment.flags & (SYN | ACK) == SYN { self.report_handshake(key, 16, "received-syn", None); }
-            else if segment.flags & (SYN | ACK) == SYN | ACK { self.report_handshake(key, 32, "received-syn-ack", None); }
+            self.report_handshake(peer, 128, "received-first", None);
+            if segment.flags & RST != 0 { self.report_handshake(peer, 8, "received-rst", None); }
+            else if segment.flags & (SYN | ACK) == SYN { self.report_handshake(peer, 16, "received-syn", None); }
+            else if segment.flags & (SYN | ACK) == SYN | ACK { self.report_handshake(peer, 32, "received-syn-ack", None); }
         }
         if !self.config.server && self.config.peer_reflexive && !self.flows.contains_key(&key) {
             if self.flows.len() >= 8 || segment.flags & (SYN | RST | FIN) != SYN { return Ok(()); }
-            let Some(original) = self.flows.get(&self.config.remote) else { return Ok(()); };
+            let Some(original) = self.flows.get(&self.flow_key(self.config.remote)) else { return Ok(()); };
             if original.phase != Phase::SynSent { return Ok(()); }
             if segment.flags & ACK != 0 && segment.ack != original.seq { return Ok(()); }
-            let mut candidate = Flow::new(self.config.source, key, Phase::SynSent);
+            let mut candidate = Flow::new(self.config.source, peer, Phase::SynSent);
             candidate.udp = original.udp.clone();
             candidate.application = original.application;
             candidate.pending = original.pending.clone();
@@ -1208,7 +1287,7 @@ impl Engine {
             self.flows.insert(key, candidate);
         }
         if self.config.carrier == Carrier::TcpRaw && !self.flows.contains_key(&key) {
-            if !self.config.server && key != self.config.remote {
+            if !self.config.server && peer != self.config.remote {
                 return Ok(());
             }
             if self.observations.len() >= LIMIT && !self.observations.contains_key(&key) {
@@ -1246,7 +1325,7 @@ impl Engine {
             {
                 return Ok(());
             }
-            let mut flow = Flow::new(segment.local, key, Phase::SynReceived);
+            let mut flow = Flow::new(segment.local, peer, Phase::SynReceived);
             flow.seq = flow.isn.wrapping_add(1);
             flow.ack = segment.seq.wrapping_add(1);
             flow.peer_scale = segment.scale;
@@ -1333,7 +1412,7 @@ impl Engine {
                     && segment.ack == flow.seq
                     && segment.seq == flow.ack =>
             {
-                self.report_handshake(key, 64, "received-final-ack", None);
+                self.report_handshake(peer, 64, "received-final-ack", None);
                 self.establish(&mut flow).await?;
             }
             Phase::Kernel if segment.flags & ACK != 0 => {
@@ -1438,20 +1517,21 @@ impl Engine {
             if let Some(id) = round { self.round_counts.command(id,peer,false,true); }
             return Ok(());
         }
+        let key = self.flow_key(peer);
         // Empty TCP ACKs can outlive the old encrypted path across a restart.
-        if self.stale_mimic_flow(peer) {
-            self.flows.remove(&peer);
+        if self.stale_mimic_flow(key) {
+            self.flows.remove(&key);
         }
         if probe.is_some() && self.config.carrier == Carrier::Mimic {
             self.handshake_stages.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(45));
-            if self.handshake_stages.len() < 32 || self.handshake_stages.contains_key(&peer) {
-                self.handshake_stages.insert(peer, (Instant::now(), 0));
+            if self.handshake_stages.len() < 32 || self.handshake_stages.contains_key(&key) {
+                self.handshake_stages.insert(key, (Instant::now(), 0));
             }
         }
-        if let Some(mut flow) = self.flows.remove(&peer) {
+        if let Some(mut flow) = self.flows.remove(&key) {
             if let Some(id) = round {
                 let stats = self.round_counts.command(id,peer,true,false);
-                if !flow.stats.tracked() { flow.stats = stats; }
+                flow.track_round(id, stats);
             }
             if self.config.carrier == Carrier::Mimic && flow.phase != Phase::Established
                 && let Some(id) = probe.as_ref() {
@@ -1468,7 +1548,7 @@ impl Engine {
             if !hello.is_empty() {
                 self.output(&mut flow, &hello)?;
             }
-            self.flows.insert(peer, flow);
+            self.flows.insert(key, flow);
             return Ok(());
         }
         if !self.admit() {
@@ -1479,7 +1559,9 @@ impl Engine {
         let mimic = self.config.carrier == Carrier::Mimic;
         let phase = if mimic { Phase::SynSent } else { Phase::Kernel };
         let mut flow = Flow::new(self.config.source, peer, phase);
-        if let Some(id) = round { flow.stats = self.round_counts.command(id,peer,false,false); }
+        if let Some(id) = round {
+            flow.track_round(id, self.round_counts.command(id, peer, false, false));
+        }
         flow.pending = (!hello.is_empty()).then_some(hello);
         if mimic {
             flow.prediction = probe.is_some();
@@ -1494,7 +1576,7 @@ impl Engine {
         } else {
             self.kernel_connect(peer, flow.generation, probe, flow.stats.clone());
         }
-        self.flows.insert(peer, flow);
+        self.flows.insert(key, flow);
         Ok(())
     }
 
@@ -1503,20 +1585,22 @@ impl Engine {
             Message::RoundPunch(peer, round, probe) => self.punch_for_round(peer, Vec::new(), probe, Some(&round))?,
             Message::PairProbe(peer, round, id) => {
                 self.punch_for_round(peer, Vec::new(), Some(id.clone()),Some(&round))?;
-                if let Some(flow) = self.flows.get_mut(&peer)
+                let key = self.flow_key(peer);
+                if let Some(flow) = self.flows.get_mut(&key)
                     && flow.probe_owner.as_deref() == Some(&id) {
                     flow.probe_owner = Some(round);
                 }
             }
             Message::DiscardPairProbe(peer, round, id) => {
+                let key = self.flow_key(peer);
                 // An ACK alone can create a bridge. Preserve a flow already delivering
                 // application payload, even if a delayed pairing retry arrives.
-                if self.config.carrier == Carrier::Mimic && self.flows.get(&peer).is_none_or(|flow|
+                if self.config.carrier == Carrier::Mimic && self.flows.get(&key).is_none_or(|flow|
                     flow.probe_owner.as_deref() == Some(&round) &&
                         (flow.phase != Phase::Established || flow.last_payload_received <= flow.created)) {
-                    self.flows.remove(&peer);
-                    self.observations.remove(&peer);
-                    self.handshake_stages.remove(&peer);
+                    self.flows.remove(&key);
+                    self.observations.remove(&key);
+                    self.handshake_stages.remove(&key);
                 }
                 event(json!({"event":"pair-probe-discarded","abi":1,"peer":peer,"id":id}));
             }
@@ -1532,7 +1616,8 @@ impl Engine {
                     return Ok(());
                 }
                 self.application = Some(source);
-                let key = self.config.remote;
+                let peer = self.config.remote;
+                let key = self.flow_key(peer);
                 if let Some(mut flow) = self.flows.remove(&key) {
                     self.output(&mut flow, &data)?;
                     self.flows.insert(key, flow);
@@ -1542,7 +1627,7 @@ impl Engine {
                     } else {
                         Phase::Kernel
                     };
-                    let mut flow = Flow::new(self.config.source, key, phase);
+                    let mut flow = Flow::new(self.config.source, peer, phase);
                     flow.udp = self.udp.clone();
                     flow.application = Some(source);
                     flow.pending = Some(data);
@@ -1551,12 +1636,13 @@ impl Engine {
                         let isn = flow.isn;
                         self.control(&mut flow, SYN, isn)?;
                     } else {
-                        self.kernel_connect(key,flow.generation,None,flow.stats.clone());
+                        self.kernel_connect(peer,flow.generation,None,flow.stats.clone());
                     }
                     self.flows.insert(key, flow);
                 }
             }
-            Message::Output(key, generation, data) => {
+            Message::Output(peer, generation, data) => {
+                let key = self.flow_key(peer);
                 if let Some(mut flow) = self.flows.remove(&key) {
                     if flow.generation == generation {
                         self.output(&mut flow, &data)?;
@@ -1564,22 +1650,25 @@ impl Engine {
                     self.flows.insert(key, flow);
                 }
             }
-            Message::ConnectFailed(key,generation,reason) => {
-                event(json!({"event":"kernel-connect-failed","peer":key.to_string(),"reason":reason}));
+            Message::ConnectFailed(peer,generation,reason) => {
+                let key = self.flow_key(peer);
+                event(json!({"event":"kernel-connect-failed","peer":peer.to_string(),"reason":reason}));
                 if self.flows.get(&key).is_some_and(|f|f.generation==generation&&f.writer.is_none()) {
                     self.flows.remove(&key);self.observations.remove(&key);
                     if !self.config.server{return Err(io::Error::other(reason));}
                 }
             },
-            Message::Closed(key,generation) => {
+            Message::Closed(peer,generation) => {
+                let key = self.flow_key(peer);
                 if !self.flows.get(&key).is_some_and(|flow|flow.generation==generation){return Ok(());}
-                event(json!({"event":"kernel-stream-closed","peer":key.to_string()}));
+                event(json!({"event":"kernel-stream-closed","peer":peer.to_string()}));
                 self.flows.remove(&key);
                 if !self.config.server {
                     return Err(io::Error::other("kernel TCP association closed"));
                 }
             }
-            Message::Connected(key, generation, stream) => {
+            Message::Connected(peer, generation, stream) => {
+                let key = self.flow_key(peer);
                 if generation.is_some_and(|expected|!self.flows.get(&key).is_some_and(|flow|flow.generation==expected)) {return Ok(());}
 
                 // No kernel application data is sent. Abortive close avoids a
@@ -1594,13 +1683,13 @@ impl Engine {
                 let mut flow = self
                     .flows
                     .remove(&key)
-                    .unwrap_or_else(|| Flow::new(local, key, Phase::Kernel));
+                    .unwrap_or_else(|| Flow::new(local, peer, Phase::Kernel));
                 if flow.writer.is_some() {
                     self.flows.insert(key,flow);
                     return Ok(());
                 }
                 flow.local = local;
-                event(json!({"event":"kernel-connected","peer":key.to_string(),"phase":format!("{:?}",flow.phase),"seq":flow.seq,"ack":flow.ack,"active":generation.is_some()}));
+                event(json!({"event":"kernel-connected","peer":peer.to_string(),"phase":format!("{:?}",flow.phase),"seq":flow.seq,"ack":flow.ack,"active":generation.is_some()}));
                 let generation=flow.generation;
                 let (read, write) = stream.into_split();
                 flow.writer = Some(write);
@@ -1613,7 +1702,7 @@ impl Engine {
                             break;
                         }
                     }
-                    let _ = tx.send(Message::Closed(key,generation)).await;
+                    let _ = tx.send(Message::Closed(peer,generation)).await;
                 }));
                 if let Some(observation) = self.observations.remove(&key) {
                     if let Some(seq) = observation.seq {
