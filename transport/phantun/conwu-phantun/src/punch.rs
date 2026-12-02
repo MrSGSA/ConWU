@@ -195,7 +195,11 @@ impl Schedule {
             let last_syn = receiver.wait_for(|state| state.next_turn == ticket)
                 .await.expect("round sender held").last_syn;
             if let Some(last_syn) = last_syn {
-                tokio::time::sleep(interval.saturating_sub(last_syn.elapsed())).await;
+                let due = last_syn + interval;
+                let now = Instant::now();
+                if due > now {
+                    tokio::time::sleep_until(due.into()).await;
+                }
             }
         }
     }
@@ -209,7 +213,21 @@ impl Schedule {
     }
 
     pub fn submitted(&self) {
-        self.advance(Some(Instant::now()));
+        let now = Instant::now();
+        let stamp = match (&self.progress, self.turn) {
+            (Some(progress), Some((_, interval))) if !interval.is_zero() => {
+                let prev = progress.borrow().last_syn;
+                match prev {
+                    Some(prev) if now.saturating_duration_since(prev) <= Duration::from_millis(250) => {
+                        let floor = now.checked_sub(interval.saturating_mul(6)).unwrap_or(now);
+                        (prev + interval).max(floor)
+                    }
+                    _ => now,
+                }
+            }
+            _ => now,
+        };
+        self.advance(Some(stamp));
     }
 
     pub fn release_turn(&self) {

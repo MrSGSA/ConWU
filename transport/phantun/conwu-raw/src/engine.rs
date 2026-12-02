@@ -1279,11 +1279,18 @@ impl Engine {
     }
 
     fn pump_paced_punch(&mut self) -> io::Result<()> {
-        while let Some(req) = self.pending_punches.pop_front() {
+        const MAX_BURST_PER_WAKE: usize = 6;
+        let mut sent = 0usize;
+        while sent < MAX_BURST_PER_WAKE {
+            let Some(deadline) = self.next_pace_deadline() else { break; };
+            if deadline > Instant::now() {
+                break;
+            }
+            let Some(req) = self.pending_punches.pop_front() else { break; };
             let before = self.last_paced_syn;
             self.start_controlled_punch(req)?;
             if self.last_paced_syn != before {
-                break;
+                sent += 1;
             }
         }
         Ok(())
@@ -1371,7 +1378,19 @@ impl Engine {
         flow.seq = isn.wrapping_add(1);
         self.remember_isn(key, isn);
         if self.control(&mut flow, SYN, isn)? {
-            self.last_paced_syn = Some(Instant::now());
+            let now = Instant::now();
+            let interval = Duration::from_millis(options.pacing_interval_ms);
+            self.last_paced_syn = Some(if !interval.is_zero() {
+                match self.last_paced_syn {
+                    Some(prev) if now.saturating_duration_since(prev) <= Duration::from_millis(250) => {
+                        let floor = now.checked_sub(interval.saturating_mul(6)).unwrap_or(now);
+                        (prev + interval).max(floor)
+                    }
+                    _ => now,
+                }
+            } else {
+                now
+            });
             if let Some(id) = probe { report_syn(peer, id); }
         } else {
             reject_probe(peer, probe, "submission_failed", None);
