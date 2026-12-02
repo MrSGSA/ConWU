@@ -210,6 +210,40 @@ impl Pair {
 }
 
 #[test]
+fn raw_pair_polling_can_omit_the_mapping_but_cannot_change_the_declaration() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind;
+
+    for mode in ["phantun", "mimic"] {
+        let pair = Pair::open(mode, [Some(1); 2])?;
+        let update = |can_burst, mapping_kind| PredictionUpdate {
+            round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
+            can_burst, mapping_kind, ..Default::default()
+        };
+        let host = update(true, Some(NatMappingKind::Eim));
+        let guest = update(false, Some(NatMappingKind::EdmSameIp));
+        pair.update(0, &json!(host))?;
+        let reply = pair.update(1, &json!(guest))?;
+        assert_eq!(RoomPredictionReply::read(&pair.guest, &reply, pair.round, 1)?.peer_mapping, host.mapping_kind);
+
+        let mut offer = update(true, None);
+        offer.offer = Some(PredictionOffer { attempt: 0, ports: vec![42072] });
+        assert_eq!(pair.update(0, &json!(offer))?["Prediction"]["PeerMapping"], json!(guest.mapping_kind));
+        let reply = pair.update(1, &json!(update(false, None)))?;
+        let read = |reply| RoomPredictionReply::read(&pair.guest, reply, pair.round, 1);
+        let prediction = read(&reply)?;
+        assert_eq!(prediction.peer_mapping, host.mapping_kind);
+        assert_eq!(prediction.offers[0].as_ref().unwrap().ports, [42072]);
+
+        for changed in [update(false, Some(NatMappingKind::Eim)), update(true, None)] {
+            let error = pair.update(1, &json!(changed)).unwrap_err();
+            assert_eq!(error.to_string(), "端口预测配置或角色已改变");
+        }
+        assert_eq!(read(&pair.update(1, &json!(guest))?)?.peer_mapping, host.mapping_kind);
+    }
+    Ok(())
+}
+
+#[test]
 fn mixed_peers_keep_the_160n_room_and_legacy_offer() -> Result<()> {
     for versions in [[None, None], [None, Some(1)], [Some(1), None], [Some(1), Some(2)]] {
         let pair = Pair::open("faketcp", versions)?;

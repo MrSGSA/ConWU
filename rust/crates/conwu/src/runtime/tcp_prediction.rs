@@ -439,11 +439,20 @@ impl CachedEgress {
         Ok(anchors)
     }
 
-    async fn triage_mapping(&self, path: ObservedPath, observer: Option<SocketAddrV4>, stop: &CancellationToken, trace: Option<&Trace>) -> NatMappingKind {
+    async fn triage_mapping(
+        &self,
+        path: ObservedPath,
+        advertised: Option<SocketAddrV4>,
+        configured: Option<SocketAddrV4>,
+        stop: &CancellationToken,
+        trace: &Trace,
+    ) -> NatMappingKind {
         if path.local == path.mapped {
+            trace.stage("dual_ip_direct_public");
             return NatMappingKind::Eim;
         }
-        let Some(observer) = observer else {
+        let Some(observer) = advertised.or(configured) else {
+            trace.stage("dual_ip_observer_unavailable");
             return NatMappingKind::Unknown;
         };
         let deadline = time::Instant::now() + WARMUP_WAIT / 2;
@@ -473,11 +482,11 @@ impl CachedEgress {
                 } else {
                     NatMappingKind::Unknown
                 };
-                if let Some(trace) = trace { trace.dual_ip(result); }
+                trace.dual_ip(result);
                 mapping
             }
             Err(_) => {
-                if let Some(trace) = trace { trace.stage("dual_ip_check_timeout"); }
+                trace.stage("dual_ip_check_timeout");
                 NatMappingKind::Unknown
             }
         }
@@ -994,6 +1003,7 @@ struct Session<'a> {
     signal: Signal<'a>,
     round: Uuid,
     plan_hash: Option<String>,
+    mapping_kind: Option<NatMappingKind>,
     path: ObservedPath,
     observation: &'a tokio::sync::Mutex<Option<TcpObservation>>,
     target: SocketAddrV4,
@@ -1017,25 +1027,17 @@ impl Session<'_> {
         offer: Option<PredictionOffer>,
         peer_attempt: Option<usize>,
     ) -> Result<Feedback> {
-        self.signal_update_with_mapping(can_burst, role_hint, offer, peer_attempt, None, None, None).await
+        self.signal_update(can_burst, role_hint, offer, peer_attempt, None, None).await
     }
 
     async fn signal_update(
         &self, can_burst: bool, role_hint: Option<PredictionRole>, offer: Option<PredictionOffer>,
         peer_attempt: Option<usize>, forecast: Option<DualForecast>, forecast_attempt: Option<usize>,
     ) -> Result<Feedback> {
-        self.signal_update_with_mapping(can_burst, role_hint, offer, peer_attempt, forecast, forecast_attempt, None).await
-    }
-
-    async fn signal_update_with_mapping(
-        &self, can_burst: bool, role_hint: Option<PredictionRole>, offer: Option<PredictionOffer>,
-        peer_attempt: Option<usize>, forecast: Option<DualForecast>, forecast_attempt: Option<usize>,
-        mapping_kind: Option<NatMappingKind>,
-    ) -> Result<Feedback> {
         let supports_dual = can_burst && matches!(self.signal,
             Signal::Room { supports_dual: true, .. } | Signal::Member { supports_dual: true, .. });
         let update = PredictionUpdate { round: self.round, can_burst, offer, role_hint, plan_hash: self.plan_hash.clone(),
-            dual: supports_dual.then_some(DualPrediction { forecast }), mapping_kind };
+            dual: supports_dual.then_some(DualPrediction { forecast }), mapping_kind: self.mapping_kind };
         match &self.signal {
             Signal::Member { profile, peer, boot, .. } => {
                 let reply = self.client.prediction(profile, *boot, self.path.mapped.into(), update).await?;
@@ -1104,11 +1106,11 @@ impl Session<'_> {
     }
 
     async fn plan(&self, estimate: Option<&Estimate>, wait: Duration) -> Result<Option<SenderPlan>> {
-        Ok(self.plan_with_mapping(estimate, wait, None).await?.map(|(plan, _)| plan))
+        Ok(self.plan_with_mapping(estimate, wait).await?.map(|(plan, _)| plan))
     }
 
     async fn plan_with_mapping(
-        &self, estimate: Option<&Estimate>, wait: Duration, local_mapping: Option<NatMappingKind>,
+        &self, estimate: Option<&Estimate>, wait: Duration,
     ) -> Result<Option<(SenderPlan, Option<NatMappingKind>)>> {
         let raw_pair = matches!(self.signal, Signal::Room { state, .. } if raw_pair_roles(state));
         let estimate = estimate.filter(|e| !raw_pair || e.raw_pair_sender(self.path));
@@ -1121,7 +1123,7 @@ impl Session<'_> {
         };
         let responses = async {
             loop {
-                let reply = self.signal_update_with_mapping(can_burst, role_hint, None, None, None, None, local_mapping).await?;
+                let reply = self.signal(can_burst, role_hint, None, None).await?;
                 if let Some(senders) = reply.senders {
                     return Ok::<_, anyhow::Error>(Some((senders, reply.dual, reply.peer_mapping)));
                 }
@@ -2185,6 +2187,7 @@ impl Engine {
             signal: Signal::Room { state, slot: if owner { 0 } else { 1 }, supports_dual: false },
             round,
             plan_hash: state["ProbeHash"].as_str().map(str::to_owned),
+            mapping_kind: None,
             path,
             observation,
             target,
@@ -2266,6 +2269,7 @@ impl Engine {
             signal: Signal::Member { profile, peer: &peer, boot: running.boot, supports_dual },
             round,
             plan_hash: (network.settings.tcp_stun.len() == 1).then(|| ProbePlan::new(&profile.pair.mode, path.observer.into()).hash()).transpose()?,
+            mapping_kind: None,
             path,
             observation: fake.as_ref().map_or(&running.tcp_observation, |mapping| mapping.observation()),
             target,

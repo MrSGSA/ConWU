@@ -276,9 +276,12 @@ impl RoomPrediction {
                 forecasts: Default::default(), barriers: Default::default() });
         }
         let state = state.as_mut().unwrap();
-        let declaration = update.declaration();
-        ensure!(state.ready[slot].as_ref().is_none_or(|previous| previous == &declaration),
-            "端口预测配置或角色已改变");
+        let mut declaration = update.declaration();
+        if let Some(previous) = &state.ready[slot] {
+            // Older clients omit MappingKind on polls and offers after declaring it.
+            declaration.mapping = declaration.mapping.or(previous.mapping);
+            ensure!(previous == &declaration, "端口预测配置或角色已改变");
+        }
         // A rejected offer must not pin the role before this participant declares it.
         let mut ready = state.ready.each_ref().map(Option::as_ref);
         ready[slot] = Some(&declaration);

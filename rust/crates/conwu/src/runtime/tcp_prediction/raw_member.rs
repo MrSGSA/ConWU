@@ -159,6 +159,7 @@ impl Engine {
                 round: trace.round(),
                 plan_hash: (network.settings.tcp_stun.len() == 1)
                     .then(|| ProbePlan::new(mode, path.observer.into()).hash()).transpose()?,
+                mapping_kind: None,
                 path,
                 observation,
                 target,

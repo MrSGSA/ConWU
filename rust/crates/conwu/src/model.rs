@@ -184,11 +184,14 @@ impl Settings {
     pub fn existing_only(&self) -> bool {
         self.connection_source == "existing" || !self.manual_endpoint.is_empty()
     }
-    pub(crate) fn tcp_nat_alternate(&self, primary: std::net::SocketAddrV4, peer: std::net::Ipv4Addr) -> Option<std::net::SocketAddrV4> {
+    pub(crate) fn tcp_nat_observer(&self, primary: std::net::SocketAddrV4) -> Option<std::net::SocketAddrV4> {
         let text = self.extra.get("tcpNatAlternateObserver")?.as_str()?;
         let alternate = crate::discovery::tcp_nat::validate_alternate(text).ok()?;
+        (primary.ip() != alternate.ip() && primary.port() == alternate.port()).then_some(alternate)
+    }
+    pub(crate) fn tcp_nat_alternate(&self, primary: std::net::SocketAddrV4, peer: std::net::Ipv4Addr) -> Option<std::net::SocketAddrV4> {
         // Only stop prediction if the controlled observation covers the actual destination IP.
-        (*alternate.ip() == peer && primary.ip() != alternate.ip() && primary.port() == alternate.port()).then_some(alternate)
+        self.tcp_nat_observer(primary).filter(|alternate| *alternate.ip() == peer)
     }
     pub fn approved(&self, profile: &Profile, name: &str, entries: &[Entry]) -> Value {
         json!({"PathSelection":self.path_selection,"ConnectionSource":self.connection_source,"Entries":entries.iter().map(|e|json!({"PeerSlot":profile.member.slot,"Source":e.source})).collect::<Vec<_>>(),"EntryRefreshSeconds":self.entry_refresh_seconds,

@@ -19,6 +19,60 @@ use tokio::{net::TcpListener, sync::oneshot};
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn first_pair_uses_the_configured_stun_observer_when_the_room_has_no_pair() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn reflect(listener: TcpListener, mapped: SocketAddrV4, replies: usize) -> Result<SocketAddr> {
+        let (mut stream, source) = listener.accept().await?;
+        for _ in 0..replies {
+            let mut request = [0; 20];
+            stream.read_exact(&mut request).await?;
+            let mut response = request.to_vec();
+            response[..4].copy_from_slice(&[1, 1, 0, 12]);
+            response.extend_from_slice(&[0, 1, 0, 8, 0, 1]);
+            response.extend_from_slice(&mapped.port().to_be_bytes());
+            response.extend_from_slice(&mapped.ip().octets());
+            stream.write_all(&response).await?;
+        }
+        Ok(source)
+    }
+
+    let primary = TcpListener::bind((LOCAL, 0)).await?;
+    let alternate_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), primary.local_addr()?.port());
+    let alternate = TcpListener::bind(alternate_address).await?;
+    let first_mapping: SocketAddrV4 = "198.51.100.10:43000".parse()?;
+    let second_mapping: SocketAddrV4 = "198.51.100.10:43001".parse()?;
+    let path = ObservedPath::new((LOCAL, 44000).into(), first_mapping.into(), primary.local_addr()?).unwrap();
+    let entry = Cache::default().entry(Egress::read(path).await?);
+    let stop = CancellationToken::new();
+    let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
+    assert_eq!(entry.triage_mapping(path, None, None, &stop, &trace).await, NatMappingKind::Unknown);
+    assert!(trace.snapshot()["stages_ms"]["dual_ip_observer_unavailable"].is_number());
+
+    let mut settings = crate::model::Settings::default();
+    settings.extra.insert("tcpNatAlternateObserver".into(), serde_json::json!(alternate_address));
+    let configured = settings.tcp_nat_observer(path.observer);
+    // A separate observer is valid for triage but cannot provide peer-specific pool evidence.
+    assert_eq!(settings.tcp_nat_alternate(path.observer, "203.0.113.6".parse()?), None);
+    let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
+    let (first_source, second_source, mapping) = time::timeout(TEST_WAIT, async {
+        tokio::try_join!(
+            reflect(primary, first_mapping, 2),
+            reflect(alternate, second_mapping, 1),
+            async { Ok(entry.triage_mapping(path, None, configured, &stop, &trace).await) },
+        )
+    }).await??;
+    assert_eq!(first_source, second_source);
+    assert_eq!(mapping, NatMappingKind::EdmSameIp);
+    let summary = trace.snapshot();
+    let observation = &summary["dual_ip_observation"];
+    assert_eq!(observation["mapping"], "different_port");
+    assert_eq!(observation["alternate"]["observer"], alternate_address.to_string());
+    assert_eq!(observation["primaryCheck"]["mapped"], first_mapping.to_string());
+    Ok(())
+}
+
 #[test]
 fn native_room_keeps_the_socket_after_a_slow_role_reply() {
     let state = serde_json::json!({});
@@ -78,7 +132,7 @@ async fn native_first_pair_retries_the_same_role_declaration() -> Result<()> {
     let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
     let session = Session {
         trace: Trace::new(round, "first_pair", "host", "tcp"), components: std::path::Path::new("."),
-        client: &client, signal, round, plan_hash: None, stop: &stop,
+        client: &client, signal, round, plan_hash: None, mapping_kind: None, stop: &stop,
         path: ObservedPath { local, mapped: local, observer: SocketAddrV4::new(LOCAL, 3478) },
         observation: &observation, target,
     };
@@ -742,6 +796,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
+        mapping_kind: None,
         path: a_path,
         observation: &sender_observation,
         target: b_mapped,
@@ -758,6 +813,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
+        mapping_kind: None,
         path: b_path,
         observation: &receiver_observation,
         target: a_mapped,

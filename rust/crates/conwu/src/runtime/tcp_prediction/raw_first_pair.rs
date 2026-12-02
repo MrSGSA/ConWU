@@ -71,8 +71,8 @@ impl Engine {
         let SocketAddr::V4(target) = peer else { anyhow::bail!("首配角色协商需要 IPv4 对端"); };
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
         let id = match side { Participant::Host(id) | Participant::Guest(id, ..) => id };
-        let alternate = self.current(id).and_then(|network|
-            network.config.read().unwrap().settings.tcp_nat_alternate(path.observer, *target.ip()));
+        let configured_observer = self.current(id).and_then(|network|
+            network.config.read().unwrap().settings.tcp_nat_observer(path.observer));
         let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode).for_network(id);
         trace.paths(state.get("LocalPathSummary"));
         let mut log = RoundLog::new(trace.clone(), &self.events);
@@ -80,7 +80,7 @@ impl Engine {
         let session = Session {
             trace: trace.clone(), components: &self.components, client,
             signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
-            plan_hash: Some(plan.hash()?), path, observation, target, stop,
+            plan_hash: Some(plan.hash()?), mapping_kind: None, path, observation, target, stop,
         };
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let mut receiver = None;
@@ -110,7 +110,7 @@ impl Engine {
                 let collision_capable = matches!(mode, "phantun" | "mimic");
                 let observer = client.room_tcp_observers(state, path.observer);
                 let local_mapping = if collision_capable {
-                    entry.triage_mapping(path, observer, stop, Some(&trace)).await
+                    entry.triage_mapping(path, observer, configured_observer, stop, &trace).await
                 } else {
                     NatMappingKind::Unknown
                 };
@@ -119,7 +119,8 @@ impl Engine {
                     anyhow::bail!("双 IP STUN 检测到跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
                 }
                 let skip_warmup = collision_capable && matches!(local_mapping, NatMappingKind::Eim | NatMappingKind::EdmSameIp);
-                let peer_observer = peer_pool_observer(alternate, observer, target);
+                let peer_observer = peer_pool_observer(
+                    configured_observer.filter(|alternate| alternate.ip() == target.ip()), observer, target);
                 let estimate = if skip_warmup {
                     None
                 } else {
@@ -146,10 +147,12 @@ impl Engine {
                         .is_some_and(|c| c.source == SocketAddr::V4(path.local) && c.confirms_syn),
                 };
                 let prediction = estimate.as_ref().filter(|_| sender_ready);
-                let session = session.enable_dual(prediction);
+                let session = Session {
+                    mapping_kind: collision_capable.then_some(local_mapping),
+                    ..session.enable_dual(prediction)
+                };
                 let remaining = round_deadline.saturating_duration_since(time::Instant::now());
-                let advertised_mapping = collision_capable.then_some(local_mapping);
-                let selection = session.plan_with_mapping(prediction, role_wait(remaining), advertised_mapping).await?;
+                let selection = session.plan_with_mapping(prediction, role_wait(remaining)).await?;
                 let peer_mapping = selection.as_ref().and_then(|(_, pm)| *pm);
                 if collision_capable && let Some(pm) = peer_mapping {
                     match collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
@@ -590,7 +593,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         let session = Session {
             trace: Trace::new(round, "first_pair", "guest", "faketcp"), components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state: &state, slot: 1, supports_dual: false },
-            round, plan_hash: Some(hash), path: ObservedPath::new(guest, guest, endpoint).unwrap(),
+            round, plan_hash: Some(hash), mapping_kind: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
             observation: &observation, target: "127.0.0.1:43000".parse()?, stop: &stop,
         };
         let plan = SenderPlan { senders: vec![0], local_slot: 1, can_burst: false, role_hint: None, dual: false };
@@ -609,7 +612,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
 
 #[cfg(test)]
 #[tokio::test]
-async fn late_forecast_decline_releases_both_clients_into_ordinary_candidates() -> Result<()> {
+async fn late_forecast_decline_keeps_the_mapping_declaration_through_candidate_polling() -> Result<()> {
     use axum::{Json, Router, extract::Path, response::IntoResponse, routing::post};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -647,6 +650,7 @@ async fn late_forecast_decline_releases_both_clients_into_ordinary_candidates() 
         move |Path(room): Path<String>, Json(input): Json<Value>| {
             let coordinator = coordinator.clone();
             async move {
+                assert_eq!(input["RawPairRoleUpdate"]["MappingKind"], serde_json::json!(NatMappingKind::Unknown));
                 if input["RawPairRoleUpdate"]["Dual"]["Forecast"].is_object() {
                     time::sleep(Duration::from_millis(450)).await;
                 }
@@ -666,25 +670,32 @@ async fn late_forecast_decline_releases_both_clients_into_ordinary_candidates() 
             trace: Trace::new(round, "first_pair", "test", "phantun"),
             components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state, slot, supports_dual: true },
-            round, plan_hash: Some(hash.clone()),
+            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown),
             path: ObservedPath::new(local, local, observation_endpoint).unwrap(),
             observation: &observation, target: peer, stop: &stop,
         };
         let localhost = |endpoint| match endpoint { SocketAddr::V4(endpoint) => endpoint, _ => unreachable!() };
         let left = session(&host_state, 0, host, localhost(guest));
         let right = session(&guest_state, 1, guest, localhost(host));
-        let hint = Some(PredictionRole::Sequential);
-        left.signal(true, hint, None, None).await?;
-        let ready = right.signal(true, hint, None, None).await?;
-        assert!(ready.dual);
-        let senders = ready.senders.context("双方角色未确认")?;
-        let first = SenderPlan { senders: senders.clone(), local_slot: 0, can_burst: true, role_hint: hint, dual: true };
-        let second = SenderPlan { senders, local_slot: 1, can_burst: true, role_hint: hint, dual: true };
+        let estimate = Estimate {
+            stale: Default::default(), samples: 6, preserves_ports: false, domain: PortDomain::default(),
+            alternate_domain: None, pools: None, rechecked_random: false,
+            regime: NatRegime::Sequential { beta: conwu_core::nat_tcp_punch::estimator::PortCoupling::Independent },
+        };
+        let wait = Duration::from_secs(5);
+        let (first, second) = tokio::try_join!(
+            left.plan_with_mapping(Some(&estimate), wait),
+            right.plan_with_mapping(Some(&estimate), wait),
+        )?;
+        let (first, right_mapping) = first.context("主机角色未确认")?;
+        let (second, left_mapping) = second.context("从机角色未确认")?;
+        assert_eq!([left_mapping, right_mapping], [Some(NatMappingKind::Unknown); 2]);
+        assert!(first.dual && second.dual);
         let start = time::Instant::now();
         let sender = async {
             assert!(matches!(left.prepare_dual(&first, true, 0).await?, DualAttempt::Normal));
             let released = time::Instant::now();
-            left.signal(true, hint, Some(PredictionOffer { attempt: 0, ports: vec![43101] }), None).await?;
+            left.signal(first.can_burst, first.role_hint, Some(PredictionOffer { attempt: 0, ports: vec![43101] }), None).await?;
             Ok::<_, anyhow::Error>(released)
         };
         let dialer = async {
