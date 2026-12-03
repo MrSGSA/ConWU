@@ -150,6 +150,8 @@ pub(crate) struct Summary {
     stun_lease: Option<StunLeaseStatus>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", serialize_with = "collision_timings")]
     collision_sync: BTreeMap<usize, raw_collision::Timing>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    collision_workers: Vec<serde_json::Value>,
 }
 
 fn collision_timings<S: serde::Serializer>(
@@ -196,6 +198,7 @@ impl Trace {
                 attempts: Default::default(),
                 stun_lease: None,
                 collision_sync: Default::default(),
+                collision_workers: Vec::new(),
             })),
         }
     }
@@ -258,6 +261,16 @@ impl Trace {
     }
     pub(super) fn collision_timing(&self, timing: raw_collision::Timing) {
         self.inner.lock().unwrap().collision_sync.insert(timing.index, timing);
+    }
+    pub(super) fn collision_worker(&self, index: usize, collision: Uuid, sprayer: bool, commands: usize) {
+        self.inner.lock().unwrap().collision_workers.push(serde_json::json!({
+            "index":index + 1, "collision":collision, "role":if sprayer { "sprayer" } else { "opener" },
+            "commands_queued":commands,
+        }));
+    }
+    pub(in crate::runtime) fn tried_collision(&self) -> bool {
+        let data = self.inner.lock().unwrap();
+        data.stages_ms.contains_key("collision_wait_peer")
     }
     pub(super) fn abort_collision(&self, reason: raw_collision::Reason) -> Option<raw_collision::Timing> {
         let mut data = self.inner.lock().unwrap();

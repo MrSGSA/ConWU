@@ -13,6 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time;
 use uuid::Uuid;
 
+mod member;
+pub(super) use member::{MemberMessage, MemberSignal, MemberState};
+pub(crate) use member::{AUTH_GRACE, MEMBER_CAPABILITY, MemberChannel, member_deadline, member_enabled};
+
 pub(crate) const CAPABILITY: &str = "RawCollisionSync";
 pub(crate) const EXTENDED_CAPABILITY: &str = "RawCollisionExtended";
 pub(crate) const RECOVERY_CAPABILITY: &str = "RawCollisionRecovery";
@@ -65,12 +69,16 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn first_pair(slot: u8, local: NatMappingKind, peer: NatMappingKind) -> Option<Self> {
+        Self::for_slots(slot, local, 1 - slot, peer)
+    }
+
+    fn for_slots(slot: u8, local: NatMappingKind, peer_slot: u8, peer: NatMappingKind) -> Option<Self> {
         use NatMappingKind::{EdmSameIp, Eim, Unknown};
         let directed = matches!((local, peer), (Eim, EdmSameIp) | (EdmSameIp, Eim));
         let dual_edm = (local, peer) == (EdmSameIp, EdmSameIp);
         // A single STUN pair cannot establish that the peer-facing mappings both vary.
         let (local, peer) = if dual_edm { (Unknown, Unknown) } else { (local, peer) };
-        let CollisionAction::Run(rounds) = negotiate_collision(slot, local, 1 - slot, peer) else {
+        let CollisionAction::Run(rounds) = negotiate_collision(slot, local, peer_slot, peer) else {
             return None;
         };
         Some(Self { rounds, directed, dual_edm })
@@ -86,7 +94,7 @@ impl Plan {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Update {
     pub round: Uuid,
@@ -96,14 +104,14 @@ pub(super) struct Update {
     pub timing: Option<Timing>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub(super) struct Report {
     pub round: Uuid,
     pub timing: Timing,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum Completion {
     Finished,
     MissedStart,
@@ -509,10 +517,69 @@ impl Schedule {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Channel<'a> {
+    Room(&'a Value),
+    Member(MemberChannel<'a>),
+}
+
+impl Channel<'_> {
+    fn recovery(self) -> bool {
+        match self {
+            Self::Room(state) => recovery_enabled(state),
+            Self::Member(_) => true,
+        }
+    }
+
+    fn check(self, response: &Value, round: Uuid) -> Result<()> {
+        match self {
+            Self::Room(state) => {
+                check_room_prediction(state, response, round).map_err(|error| error.context(Reason::RoundChanged))?;
+                ensure!(enabled(response) && recovery_enabled(response) == self.recovery(),
+                    Reason::ContextMismatch.expired());
+            }
+            Self::Member(member) => member.check(response, round)?,
+        }
+        Ok(())
+    }
+
+    fn post(self, message: MemberMessage) -> Result<CollisionPost> {
+        if let Self::Member(member) = self {
+            return member.post(message);
+        }
+        let Self::Room(state) = self else { unreachable!() };
+        let room = state["Room"].as_str().context("配对房间编号缺失")?.to_owned();
+        let mut input = json!({"Token":state["Token"], "ProbeHash":state["ProbeHash"]});
+        match message {
+            MemberMessage::Update { update, completion } => {
+                input[UPDATE] = json!(update);
+                if let Some(completion) = completion { input[COMPLETE] = json!(completion); }
+            }
+            MemberMessage::Report(report) => input[REPORT] = json!(report),
+            _ => unreachable!("首配角色通过现有房间消息声明"),
+        }
+        Ok(CollisionPost::Room(room, input))
+    }
+}
+
+enum CollisionPost {
+    Room(String, Value),
+    Member { path: String, auth: String, input: Value },
+}
+
+impl CollisionPost {
+    async fn send(self, client: &Client) -> Result<Value> {
+        match self {
+            Self::Room(room, input) => client.room(&room, &input).await,
+            Self::Member { path, auth, input } => client.post(&path, &input, Some(&auth)).await,
+        }
+    }
+}
+
 impl Client {
     pub(crate) async fn wait_raw_collision(
         &self,
-        state: &Value,
+        channel: Channel<'_>,
         round: Uuid,
         index: usize,
         mut record: impl FnMut(Timing),
@@ -520,19 +587,19 @@ impl Client {
         loop {
             let mut timing = Timing::new(index);
             record(timing);
-            let result = self.await_collision_start(state, round, &mut timing, &mut record).await;
+            let result = self.await_collision_start(channel, round, &mut timing, &mut record).await;
             if let Err(error) = &result
                 && let Some(reason) = error.downcast_ref::<Reason>()
             {
                 timing.reason = *reason;
             }
             record(timing);
-            self.report_raw_collision(state, round, timing);
-            if recovery_enabled(state)
+            self.report_raw_collision(channel, round, timing);
+            if channel.recovery()
                 && matches!(timing.reason, Reason::StartElapsed | Reason::WakeupLate)
                 && let Some(id) = timing.collision
             {
-                match self.finish_raw_collision(state, round, index, id, Completion::MissedStart).await? {
+                match self.finish_raw_collision(channel, round, index, id, Completion::MissedStart).await? {
                     Settlement::Retry => continue,
                     Settlement::HostOpener => return Err(Reason::EndpointChanging.expired()),
                     _ => {}
@@ -543,21 +610,19 @@ impl Client {
     }
 
     async fn await_collision_start(
-        &self, state: &Value, round: Uuid, timing: &mut Timing, mut record: impl FnMut(Timing),
+        &self, channel: Channel<'_>, round: Uuid, timing: &mut Timing, mut record: impl FnMut(Timing),
     ) -> Result<(Uuid, time::Instant)> {
-        let room = state["Room"].as_str().context("配对房间编号缺失")?;
-        let recovery = recovery_enabled(state);
+        let recovery = channel.recovery();
         let grace = if recovery { MAX_WAKE_LATENESS } else { LEGACY_WAKE_LATENESS };
         let index = timing.index;
         let mut schedule: Option<(Uuid, time::Instant)> = None;
         loop {
             let ack = schedule.map(|(id, _)| id);
             let update = Update { round, index, ack, timing: timing.rtt_ms.map(|_| *timing) };
-            let message =
-                json!({"Token":state["Token"], "ProbeHash":state["ProbeHash"], (UPDATE):update});
+            let post = channel.post(MemberMessage::Update { update, completion: None })?;
             let sent = time::Instant::now();
             let sent_wall = unix_ms();
-            let response = match self.room(room, &message).await {
+            let response = match post.send(self).await {
                 Ok(response) => response,
                 Err(error) if transient_signal(&error) || recovery
                     && error.downcast_ref::<Reason>() == Some(&Reason::PreviousSubroundActive) => {
@@ -574,13 +639,7 @@ impl Client {
                 }
             };
             let received = time::Instant::now();
-            if let Err(error) = check_room_prediction(state, &response, round) {
-                timing.reason = Reason::RoundChanged;
-                return Err(error);
-            }
-            if !enabled(&response) || recovery_enabled(&response) != recovery {
-                return Err(Reason::ContextMismatch.expired());
-            }
+            channel.check(&response, round)?;
             if !response["RawCollision"].is_null() {
                 timing.reason = Reason::InvalidReply;
                 let reply: Start = serde_json::from_value(response["RawCollision"].clone())?;
@@ -648,16 +707,14 @@ impl Client {
     }
 
     pub(crate) async fn finish_raw_collision(
-        &self, state: &Value, round: Uuid, index: usize, id: Uuid, completion: Completion,
+        &self, channel: Channel<'_>, round: Uuid, index: usize, id: Uuid, completion: Completion,
     ) -> Result<Settlement> {
-        let room = state["Room"].as_str().context("配对房间编号缺失")?;
-        let request = Update { round, index, ack: Some(id), timing: None };
-        let message = json!({"Token":state["Token"], "ProbeHash":state["ProbeHash"], (UPDATE):request, (COMPLETE):completion});
         loop {
-            match self.room(room, &message).await {
+            let update = Update { round, index, ack: Some(id), timing: None };
+            let post = channel.post(MemberMessage::Update { update, completion: Some(completion) })?;
+            match post.send(self).await {
                 Ok(response) => {
-                    check_room_prediction(state, &response, round)?;
-                    ensure!(recovery_enabled(&response), Reason::ContextMismatch.expired());
+                    channel.check(&response, round)?;
                     let result = serde_json::from_value::<Settlement>(response["RawCollisionSettlement"].clone())?;
                     if result != Settlement::Waiting { return Ok(result); }
                 }
@@ -668,17 +725,14 @@ impl Client {
         }
     }
 
-    pub(crate) fn report_raw_collision(&self, state: &Value, round: Uuid, timing: Timing) {
-        let Some(room) = state["Room"].as_str() else {
+    pub(crate) fn report_raw_collision(&self, channel: Channel<'_>, round: Uuid, timing: Timing) {
+        let Ok(post) = channel.post(MemberMessage::Report(Report { round, timing })) else {
             return;
         };
-        let room = room.to_owned();
-        let message = json!({"Token":state["Token"], "ProbeHash":state["ProbeHash"],
-            (REPORT):Report { round, timing }});
         let client = self.clone();
         // Reporting must never delay the first collision packet, including with a slow coordinator.
         tokio::spawn(async move {
-            let _ = client.room(&room, &message).await;
+            let _ = post.send(&client).await;
         });
     }
 }

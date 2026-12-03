@@ -1,5 +1,8 @@
 use super::*;
-use crate::raw::{ClientObservation, Control, MemberReceiver};
+use crate::{
+    assistance::raw_collision::{self, Channel, Completion, MemberChannel, Plan, Reason, Settlement},
+    raw::{ClientObservation, Control, MemberReceiver, PhantunPunchOptions},
+};
 use std::collections::VecDeque;
 
 const REPORT_MAX_AGE: Duration = Duration::from_secs(40);
@@ -85,18 +88,215 @@ pub(super) fn mimic_handshake_progress(control: &Control, peer: IpAddr, since: i
 }
 
 fn verified_route(running: &Running, receiver: &MemberReceiver) -> Option<CancellationToken> {
+    verified_bridge(running, &receiver.control, None).map(|(_, token)| token)
+}
+
+fn verified_bridge(running: &Running, control: &Control, peer_ip: Option<Ipv4Addr>) -> Option<(SocketAddr, CancellationToken)> {
     let peer = running.peer.lock().unwrap();
     let peer = peer.as_ref().filter(|peer| peer.link.connected())?;
     peer.chosen.as_ref().and_then(|id| peer.routes.get(id)).into_iter().chain(peer.routes.values()).find_map(|route| {
-        (route.verified && !route.cancel.is_cancelled() && receiver.owns_peer(route.endpoint))
-            .then(|| route.cancel.clone())
+        (route.verified && !route.cancel.is_cancelled()
+            && peer_ip.is_none_or(|ip| route.endpoint.ip() == IpAddr::V4(ip))
+            && route.raw_bridge.and_then(|bridge| control.bridge_peer(bridge)) == Some(route.endpoint))
+            .then(|| (route.endpoint, route.cancel.clone()))
     })
+}
+
+impl Session<'_> {
+    pub(super) async fn reconnect_raw(
+        &self, engine: &Arc<Engine>, running: &Arc<Running>, network: &crate::model::Network,
+        entry: &CachedEgress, isolated: Option<&MemberReceiver>, collision_deadline: Option<time::Instant>,
+    ) -> Result<bool> {
+        let regular_prediction = async {
+            self.trace.stage("warmup");
+            let estimate = entry.estimate(self.path, self.stop, Some(&self.trace), &network.settings.tcp_stun, Some(self.target)).await?;
+            self.clone().enable_dual(estimate.as_ref()).run_raw(engine, running, network, entry, estimate.as_ref(), isolated).await
+        };
+        let Some(deadline) = collision_deadline else { return regular_prediction.await; };
+        let Signal::Member { profile, boot, .. } = self.signal else { unreachable!() };
+        let channel = MemberChannel { profile, boot, endpoint: self.path.mapped.into() };
+        let prediction_deadline = deadline - raw_collision::RESERVE;
+        let declaration_deadline = deadline - raw_collision::RECOVERY_BUDGET - raw_collision::AUTH_GRACE;
+        let plan = async {
+            let local = entry.triage_mapping(self.path, &network.settings.tcp_stun, self.stop, &self.trace).await;
+            self.trace.stage("collision_declare_mapping");
+            self.member_collision_plan(channel, local).await
+        };
+        let plan = tokio::select! {
+            _ = self.stop.cancelled() => return Ok(false),
+            result = time::timeout_at(declaration_deadline, plan) => result
+                .map_err(|_| Reason::RoundDeadline.expired())??,
+        };
+
+        if !plan.as_ref().is_some_and(|plan| plan.directed) {
+            let result = time::timeout_at(prediction_deadline, regular_prediction).await.unwrap_or(Ok(false));
+            match result {
+                Ok(true) => return Ok(true),
+                Err(error) if plan.is_none() || error.is::<ExitChanged>() => return Err(error),
+                Err(error) => self.trace.error(&error),
+                Ok(false) => {}
+            }
+            if self.stop.is_cancelled() { return Ok(false); }
+        }
+        let Some(plan) = plan else { return Ok(false); };
+        if !plan.directed {
+            self.trace.stage("collision_fallback_after_prediction");
+        }
+        let outcome = self.run_member_collision(engine, running, network, isolated, channel, &plan, deadline).await;
+        let reason = if self.stop.is_cancelled() {
+            Some(Reason::Cancelled)
+        } else {
+            outcome.as_ref().err().map(|error| error.downcast_ref::<Reason>().copied().unwrap_or_else(|| {
+                if error.is::<StunLeaseLost>() { Reason::ObserverLost } else { Reason::RequestFailed }
+            }))
+        };
+        if let Some(timing) = reason.and_then(|reason| self.trace.abort_collision(reason)) {
+            self.client.report_raw_collision(Channel::Member(channel), self.round, timing);
+        }
+        outcome
+    }
+
+    async fn member_collision_plan(&self, channel: MemberChannel<'_>, local: NatMappingKind) -> Result<Option<Plan>> {
+        let Signal::Member { peer: member, .. } = self.signal else { unreachable!() };
+        let peer = channel.declare(self.client, self.round, local).await?;
+        let plan = Plan::member(channel.profile.member.slot, local, member.slot, peer);
+        if plan.as_ref().is_some_and(|plan| plan.directed) {
+            self.trace.stage("collision_direct_eim_edm");
+        } else if plan.is_none() {
+            self.trace.stage("collision_stopped_different_ip");
+        }
+        Ok(plan)
+    }
+
+    async fn run_member_collision(
+        &self, engine: &Arc<Engine>, running: &Arc<Running>, network: &crate::model::Network,
+        isolated: Option<&MemberReceiver>, channel: MemberChannel<'_>, plan: &Plan, deadline: time::Instant,
+    ) -> Result<bool> {
+        let mode = network.settings.mode()?;
+        let signal = Channel::Member(channel);
+        let mut index = 0;
+        while let Some(roles) = plan.round(index, false) {
+            if self.stop.is_cancelled() { return Ok(false); }
+            if member_link_verified(running, None) { return Ok(true); }
+            let sprayer = roles.sprayer == channel.profile.member.slot;
+            let mut opener = None;
+            let control = if sprayer {
+                let control = isolated.map(|receiver| receiver.control.clone()).or_else(|| {
+                    engine.raw_controls.lock().unwrap().get(&(mode.into(), self.path.local.port())).cloned()
+                }).context("成员重连缺少同源喷射接收器")?;
+                ensure!(control.source == SocketAddr::V4(self.path.local) && control.supports_punch_options(),
+                    "成员重连接收器不支持同源一维碰撞");
+                control
+            } else {
+                let prepare = crate::raw::open_collision_opener(engine, mode, self.path.local.into(), self.target, self.path.observer.into());
+                let receiver = tokio::select! {
+                    _ = self.stop.cancelled() => return Ok(false),
+                    result = time::timeout_at(deadline, prepare) => result.map_err(|_| Reason::RoundDeadline.expired())??,
+                };
+                ensure!(receiver.control.supports_multi_source_port(), "成员重连接收器不支持临时源口");
+                opener.insert(receiver.serve_scoped_member(engine, mode, &running.cancel,
+                    &running.raw_reconnect_workers, &network.id)).control.clone()
+            };
+            let start = async {
+                self.trace.stage("collision_wait_peer");
+                let (id, start) = self.client.wait_raw_collision(signal, self.round, index, |timing| self.trace.collision_timing(timing)).await?;
+                self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
+                self.trace.stage(if sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
+                if sprayer { time::sleep_until(start + collision::EIM_SPRAY_DELAY).await; }
+                self.queue_member_collision(&control, index, id, sprayer).await?;
+                self.await_member_collision_bridge(running, channel.profile, &control,
+                    (start + raw_collision::ACTIVE_WINDOW + raw_collision::AUTH_GRACE).min(deadline)).await?;
+                Ok(id)
+            };
+            let execute = async {
+                if sprayer {
+                    StunLease::during(self.observation, self.path.addresses(), deadline.min(time::Instant::now() + Duration::from_secs(3)),
+                        |status| self.trace.stun_lease(status), async { Ok(()) }, |_| start).await
+                } else {
+                    start.await
+                }
+            };
+            let result = tokio::select! {
+                result = time::timeout_at(deadline, execute) => result.unwrap_or_else(|_| Err(Reason::RoundDeadline.expired())),
+                _ = self.stop.cancelled() => Err(Reason::Cancelled.expired()),
+            };
+            if self.finish_member_collision_bridge(running, &control, opener).await {
+                return Ok(true);
+            }
+            if self.stop.is_cancelled() { return Ok(false); }
+            let id = result?;
+            let settlement = tokio::select! {
+                _ = self.stop.cancelled() => return Ok(false),
+                result = time::timeout_at(deadline, self.client.finish_raw_collision(signal, self.round, index, id, Completion::Finished)) =>
+                    result.map_err(|_| Reason::RoundDeadline.expired())??,
+            };
+            if settlement == Settlement::Retry {
+                self.trace.stage("collision_subround_rescheduled");
+                continue;
+            }
+            index += 1;
+        }
+        self.trace.stage("collision_exhausted");
+        Ok(false)
+    }
+
+    async fn queue_member_collision(&self, control: &Control, index: usize, id: Uuid, sprayer: bool) -> Result<()> {
+        control.track_collision(self.round, index, id, sprayer);
+        let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
+        let ports = if sprayer { collision::stratified_grid_ports(seed) } else { collision::opener_local_ports(seed, self.path.local.port()) };
+        let options = PhantunPunchOptions::collision(sprayer, 1);
+        let mut queued = 0;
+        let result = async {
+            for port in ports {
+                let (target, options) = if sprayer {
+                    (SocketAddrV4::new(*self.target.ip(), port), options)
+                } else {
+                    (self.target, PhantunPunchOptions { local_port: Some(port), ..options })
+                };
+                control.round_punch_with_options(target.into(), id, options).await?;
+                queued += 1;
+            }
+            Ok(())
+        }.await;
+        self.trace.collision_worker(index, id, sprayer, queued);
+        result
+    }
+
+    async fn await_member_collision_bridge(
+        &self, running: &Running, profile: &Profile, control: &Control, deadline: time::Instant,
+    ) -> Result<()> {
+        let peer_ip = *self.target.ip();
+        while time::Instant::now() < deadline {
+            if verified_bridge(running, control, Some(peer_ip)).is_some() || member_link_verified(running, None) {
+                break;
+            }
+            control.greet_bridges(peer_ip.into(), &running.member_greeting(profile)?)?;
+            time::sleep_until(deadline.min(time::Instant::now() + Duration::from_millis(250))).await;
+        }
+        Ok(())
+    }
+
+    async fn finish_member_collision_bridge(
+        &self, running: &Running, control: &Control, receiver: Option<MemberReceiver>,
+    ) -> bool {
+        if let Some((peer, route)) = verified_bridge(running, control, Some(*self.target.ip())) {
+            if let Some(receiver) = receiver {
+                receiver.retain(&running.raw_reconnect_workers, route);
+            }
+            self.trace.outer_path(OuterPath::read(peer));
+            self.trace.stage("collision_member_handoff");
+            return true;
+        }
+        if let Some(receiver) = receiver { receiver.finish().await; }
+        member_link_verified(running, None)
+    }
 }
 
 impl Engine {
     pub(in crate::runtime) async fn predict_private_raw_member(
         self: &Arc<Self>, running: &Arc<Running>, client: &Client, prepared: RawMemberObservation,
-        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, state: &Value, request: &CancellationToken,
+        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, state: &Value,
+        collision_deadline: Option<time::Instant>, request: &CancellationToken,
     ) -> Result<bool> {
         let mut log = RoundLog::new(trace.clone(), &self.events);
         let network = running.config.read().unwrap().clone();
@@ -119,16 +319,36 @@ impl Engine {
         let path = prepared.path;
         let supports_dual = state["TcpDual"].as_u64() == Some(1);
         trace.stage("rotate_stun_path");
-        let stop = running.cancel.child_token();
+        let stop = request.child_token();
         let _stop_guard = stop.clone().drop_guard();
         let mut helper = None;
         let operation = async {
             ensure!(discovery::local_route(target.into())? == IpAddr::V4(*path.local.ip()),
                 "重连对端与新 TCP STUN 观察使用不同的本机出口");
-            let receiver = prepared.observation.recovery_receiver(self, mode, target.into()).await?;
+            let create_receiver = async {
+                if collision_deadline.is_some() {
+                    prepared.observation.member_collision_receiver(self, mode, target).await
+                } else {
+                    prepared.observation.recovery_receiver(self, mode, target.into()).await
+                }
+            };
+            let receiver = tokio::select! {
+                _ = stop.cancelled() => return Ok(false),
+                result = async {
+                    if let Some(deadline) = collision_deadline {
+                        time::timeout_at(deadline, create_receiver).await.map_err(|_| Reason::RoundDeadline.expired())?
+                    } else {
+                        create_receiver.await
+                    }
+                } => result?,
+            };
             // Cancellation of a round never owns the parent of a subsequently
             // authenticated route. On failure we explicitly join the receiver.
-            let receiver = helper.insert(receiver.serve_member(self, mode, &running.cancel, &running.raw_reconnect_workers));
+            let receiver = helper.insert(if collision_deadline.is_some() {
+                receiver.serve_scoped_member(self, mode, &running.cancel, &running.raw_reconnect_workers, &network.id)
+            } else {
+                receiver.serve_member(self, mode, &running.cancel, &running.raw_reconnect_workers)
+            });
             ensure!(receiver.control.confirms_syn, "重连 helper 未确认支持同源 SYN");
             if mode == "mimic" {
                 log.watch_mimic(&self.components, path.local.into(), target.into());
@@ -166,11 +386,7 @@ impl Engine {
             };
             let result = tokio::select! {
                 _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(false); },
-                result = async {
-                    trace.stage("warmup");
-                    let estimate = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)).await?;
-                    session.enable_dual(estimate.as_ref()).run_raw(self, running, &network, &entry, estimate.as_ref(), Some(receiver)).await
-                } => result,
+                result = session.reconnect_raw(self, running, &network, &entry, Some(receiver), collision_deadline) => result,
             };
             if result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
                 self.tcp_prediction.retire(&entry);
@@ -178,8 +394,8 @@ impl Engine {
             result
         };
         let result = tokio::select! {
-            _ = stop.cancelled() => Ok(false),
-            _ = request.cancelled() => Ok(false),
+            _ = running.cancel.cancelled() => Ok(false),
+            _ = request.cancelled(), if collision_deadline.is_none() => Ok(false),
             result = operation => result,
         };
         let mut authenticated = matches!(result, Ok(true));
@@ -191,7 +407,7 @@ impl Engine {
                 receiver.retain(&self.tracker, route);
             } else {
                 receiver.finish().await;
-                trace.stage("reconnect_helper_stopped");
+                trace.stage(if authenticated { "reconnect_unused_helper_released" } else { "reconnect_helper_stopped" });
             }
         }
         drop(prepared);
@@ -205,13 +421,26 @@ impl Engine {
             trace.close("round_cancelled");
         } else if let Err(error) = &result {
             trace.error(error);
-            trace.close(if error.is::<StunLeaseLost>() { "stun_lease_lost" } else { "prediction_failed" });
+            trace.close(reconnect_failure(error));
         } else {
-                if trace.used_candidates() { trace.stream_fallback_guidance(); }
-            trace.close(if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
+            if trace.used_candidates() { trace.stream_fallback_guidance(); }
+            trace.close(if trace.tried_collision() { "collision_exhausted" }
+                else if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
                 else if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
         }
         result
+    }
+}
+
+pub(super) fn reconnect_failure(error: &anyhow::Error) -> &'static str {
+    if error.is::<StunLeaseLost>() {
+        "stun_lease_lost"
+    } else if error.downcast_ref::<Reason>() == Some(&Reason::RoundDeadline) {
+        "round_deadline"
+    } else if error.is::<Reason>() {
+        "collision_sync_failed"
+    } else {
+        "prediction_failed"
     }
 }
 
@@ -225,6 +454,159 @@ mod tests {
     async fn fresh_base(observer: SocketAddr) -> Result<ObservedPath> {
         let source = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?;
         Ok(ObservedPath::new(source, source, observer).unwrap())
+    }
+
+    #[tokio::test]
+    async fn managed_raw_collision_arms_and_hands_off_an_authenticated_route_for_both_carriers() -> Result<()> {
+        for mode in ["phantun", "mimic"] {
+            verify_managed_collision(mode).await.with_context(|| format!("验证 {mode} 受管碰撞"))?;
+        }
+        Ok(())
+    }
+
+    async fn verify_managed_collision(mode: &str) -> Result<()> {
+        let a_app = crate::tests::app().await?;
+        let b_app = crate::tests::app().await?;
+        let mut owner = Profile::create(mode)?;
+        let guest = Profile::import(&owner.issue(None)?.export()?)?;
+        let a = super::super::tests::install_peer_with_listener(&a_app, owner.clone(), true, "tcp").await?;
+        let b = super::super::tests::install_peer_with_listener(&b_app, guest.clone(), false, "tcp").await?;
+        for running in [&a, &b] {
+            Arc::make_mut(&mut running.config.write().unwrap()).settings.path_selection = format!("{mode}-only");
+        }
+        let (coordinator, observer, stop, server, _) = crate::coordinator::prediction_fixture(
+            a_app.clone(), &owner, |source| async move { Some(source) },
+        ).await?;
+        let _stop = stop.clone().drop_guard();
+        let client = Client::open(&format!("http://{coordinator}/"), "", false).await?;
+        let a_path = fresh_base(observer).await?;
+        let mut b_path = fresh_base(observer).await?;
+        while a_path.local == b_path.local { b_path = fresh_base(observer).await?; }
+        let a_channel = MemberChannel { profile: &owner, boot: a.boot, endpoint: a_path.mapped.into() };
+        let b_channel = MemberChannel { profile: &guest, boot: b.boot, endpoint: b_path.mapped.into() };
+        let ((a_state, a_rtt), (b_state, b_rtt)) = tokio::try_join!(
+            client.member(&owner, a.boot, a_channel.endpoint, true, true, None),
+            client.member(&guest, b.boot, b_channel.endpoint, true, true, None),
+        )?;
+        let round: Uuid = a_state["Round"].as_str().unwrap().parse()?;
+        assert_eq!(b_state["Round"], round.to_string());
+        assert!(!round.is_nil());
+        assert!(raw_collision::member_deadline(&a_state, a_rtt).unwrap() > time::Instant::now() + Duration::from_secs(80));
+        assert!(raw_collision::member_deadline(&b_state, b_rtt).is_some());
+        let (a_round, b_round) = (CancellationToken::new(), CancellationToken::new());
+        let no_lease = tokio::sync::Mutex::new(None);
+        let a_session = Session {
+            trace: Trace::new(round, "reconnect", "member", mode),
+            components: &a_app.engine.components, client: &client,
+            signal: Signal::Member { profile: &owner, peer: &guest.member, boot: a.boot, supports_dual: false },
+            round, plan_hash: None, mapping_kind: None, path: a_path, observation: &no_lease,
+            target: b_path.mapped, stop: &a_round,
+        };
+        let b_session = Session {
+            trace: Trace::new(round, "reconnect", "member", mode),
+            components: &b_app.engine.components, client: &client,
+            signal: Signal::Member { profile: &guest, peer: &owner.member, boot: b.boot, supports_dual: false },
+            round, plan_hash: None, mapping_kind: None, path: b_path, observation: &no_lease,
+            target: a_path.mapped, stop: &b_round,
+        };
+        let (a_plan, b_plan) = time::timeout(Duration::from_secs(6), async {
+            tokio::try_join!(
+                a_session.member_collision_plan(a_channel, NatMappingKind::Eim),
+                b_session.member_collision_plan(b_channel, NatMappingKind::EdmSameIp),
+            )
+        }).await??;
+        let a_plan = a_plan.unwrap();
+        let b_plan = b_plan.unwrap();
+        assert!(a_plan.directed && b_plan.directed);
+        assert_eq!(a_plan.rounds, b_plan.rounds);
+        assert!(a_plan.rounds.iter().all(|roles| (roles.sprayer, roles.opener) == (owner.member.slot, guest.member.slot)));
+
+        // Simulate a worker hit at a temporary EDM endpoint, distinct from
+        // the endpoint that the client signed for rendezvous.
+        let edm_endpoint = SocketAddr::new(b_channel.endpoint.ip(), if b_channel.endpoint.port() == 65432 { 65431 } else { 65432 });
+        let (mut a_raw, a_io) = CandidateReceiver::test_member_bridge(a_path.local.into(), edm_endpoint).await?;
+        let (mut b_raw, b_io) = CandidateReceiver::test_member_bridge(b_path.local.into(), a_channel.endpoint).await?;
+        let (mut spray, mut open) = (a_raw.test_collision_commands(), b_raw.test_collision_commands());
+        let (a_udp, b_udp) = (a_raw.socket.local_addr()?, b_raw.socket.local_addr()?);
+        let (a_id, b_id) = (a.config.read().unwrap().id.clone(), b.config.read().unwrap().id.clone());
+        let a_rx = a_raw.serve_scoped_member(&a_app.engine, mode, &a.cancel, &a.raw_reconnect_workers, &a_id);
+        let b_rx = b_raw.serve_scoped_member(&b_app.engine, mode, &b.cancel, &b.raw_reconnect_workers, &b_id);
+        let ((subround, a_start), (remote_subround, b_start)) = time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(
+                client.wait_raw_collision(Channel::Member(a_channel), round, 0, |timing| a_session.trace.collision_timing(timing)),
+                client.wait_raw_collision(Channel::Member(b_channel), round, 0, |timing| b_session.trace.collision_timing(timing)),
+            )
+        }).await??;
+        assert_eq!(subround, remote_subround);
+        assert!(a_start.max(b_start) - a_start.min(b_start) < Duration::from_millis(300));
+        tokio::try_join!(
+            a_session.queue_member_collision(&a_rx.control, 0, subround, true),
+            b_session.queue_member_collision(&b_rx.control, 0, subround, false),
+        )?;
+        for (commands, count, opener) in [
+            (&mut spray, collision::STRATA_COUNT, false),
+            (&mut open, collision::EDM_OPEN_PORTS, true),
+        ] {
+            let mut ports = std::collections::HashSet::new();
+            for _ in 0..count {
+                let request = commands.try_recv()?;
+                assert_eq!(request["command"], "round-punch");
+                assert_eq!(request["round"], subround.simple().to_string());
+                assert_eq!(request["max_syn_attempts"], 1);
+                assert_eq!(request["suppress_timeout_rst"], true);
+                assert_eq!(request["cancel_pending_on_established"], true);
+                assert_eq!(request["pacing_interval_ms"], collision::PACING_INTERVAL.as_millis() as u64);
+                let peer: SocketAddr = request["peer"].as_str().unwrap().parse()?;
+                if opener {
+                    assert_eq!(peer, a_channel.endpoint);
+                    let port = request["local_port"].as_u64().unwrap();
+                    assert_ne!(port, u64::from(b_path.local.port()));
+                    assert!(ports.insert(port));
+                } else {
+                    assert!(request["local_port"].is_null());
+                    assert!(ports.insert(u64::from(peer.port())));
+                }
+            }
+            assert!(commands.try_recv().is_err());
+        }
+
+        let relay = relay_bridges(a_io, b_io, a_udp, b_udp);
+        let deadline = time::Instant::now() + Duration::from_secs(6);
+        tokio::try_join!(
+            a_session.await_member_collision_bridge(&a, &owner, &a_rx.control, deadline),
+            b_session.await_member_collision_bridge(&b, &guest, &b_rx.control, deadline),
+        )?;
+        assert!(member_link_verified(&a, Some(edm_endpoint)) && member_link_verified(&b, Some(a_channel.endpoint)));
+        let (a_control, b_control) = (a_rx.control.clone(), b_rx.control.clone());
+        // Round cancellation racing with verification must leave the authenticated worker alive.
+        a_round.cancel();
+        b_round.cancel();
+        assert!(a_session.finish_member_collision_bridge(&a, &a_control, Some(a_rx)).await);
+        assert!(b_session.finish_member_collision_bridge(&b, &b_control, Some(b_rx)).await);
+        for session in [&a_session, &b_session] {
+            let summary = session.trace.snapshot();
+            assert!(summary["stages_ms"]["collision_direct_eim_edm"].is_number());
+            assert_eq!(summary["last_stage"], "collision_member_handoff");
+            assert_eq!(summary["collision_sync"][0]["reason"], "started");
+            assert_eq!(summary["collision_workers"][0]["collision"], subround.to_string());
+            assert!(summary["attempts"].as_object().unwrap().is_empty());
+        }
+        let packet = crate::tests::packet(owner.local_ip()?, guest.local_ip()?, 0x37);
+        a.memory.as_ref().unwrap().inject(packet.clone())?;
+        time::timeout(Duration::from_secs(5), async {
+            while b.metrics.read().unwrap().received == 0 { time::sleep(Duration::from_millis(20)).await; }
+        }).await?;
+        assert_eq!(b.memory.as_ref().unwrap().drain(), [packet]);
+        tokio::try_join!(a_app.engine.remove(&a_id), b_app.engine.remove(&b_id))?;
+        assert!(a.raw_reconnect_workers.is_empty() && b.raw_reconnect_workers.is_empty());
+        assert!(UdpSocket::bind(a_udp).await.is_ok() && UdpSocket::bind(b_udp).await.is_ok());
+        relay.abort();
+        let _ = relay.await;
+        stop.cancel();
+        server.await?;
+        a_app.engine.shutdown().await?;
+        b_app.engine.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -363,26 +745,7 @@ mod tests {
         assert_eq!(right_receiver.control.source, right_endpoint);
         let greeting = right.member_greeting(&guest)?;
         left_io.send_to(&greeting, left_udp).await?;
-        let relay = tokio::spawn(async move {
-            // Each synthetic helper receives on its own UDP socket and sends
-            // the other side's frame from that same socket.
-            let mut from_left = [0; 2048];
-            let mut from_right = [0; 2048];
-            loop {
-                tokio::select! {
-                    packet = left_io.recv_from(&mut from_left) => {
-                        let (size, _) = packet?;
-                        right_io.send_to(&from_left[..size], right_udp).await?;
-                    }
-                    packet = right_io.recv_from(&mut from_right) => {
-                        let (size, _) = packet?;
-                        left_io.send_to(&from_right[..size], left_udp).await?;
-                    }
-                }
-            }
-            #[allow(unreachable_code)]
-            Ok::<(), std::io::Error>(())
-        });
+        let relay = relay_bridges(left_io, right_io, left_udp, right_udp);
         let end = time::Instant::now() + Duration::from_secs(5);
         let (left_ok, right_ok) = tokio::join!(
             wait_for_member_link(&left, end, Some(right_endpoint)),
@@ -417,5 +780,26 @@ mod tests {
         left_app.engine.shutdown().await?;
         right_app.engine.shutdown().await?;
         Ok(())
+    }
+
+    fn relay_bridges(
+        left_io: UdpSocket, right_io: UdpSocket, left: SocketAddr, right: SocketAddr,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        tokio::spawn(async move {
+            let mut from_left = [0; 2048];
+            let mut from_right = [0; 2048];
+            loop {
+                tokio::select! {
+                    packet = left_io.recv_from(&mut from_left) => {
+                        let (size, _) = packet?;
+                        right_io.send_to(&from_left[..size], right).await?;
+                    }
+                    packet = right_io.recv_from(&mut from_right) => {
+                        let (size, _) = packet?;
+                        left_io.send_to(&from_right[..size], left).await?;
+                    }
+                }
+            }
+        })
     }
 }

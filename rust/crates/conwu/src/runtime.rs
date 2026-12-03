@@ -315,6 +315,7 @@ pub enum Event {
         snapshot: conwu_core::metadata::Snapshot,
     },
     PunchSummary(Value),
+    CollisionWorker { text: String, summary: Value },
     PairRpc(Value),
     Log {
         level: String,
@@ -350,6 +351,7 @@ struct Route {
     cancel: CancellationToken,
     endpoint: SocketAddr,
     outer_path: Option<OuterPath>,
+    raw_bridge: Option<SocketAddr>,
     challenge: i64,
     rtt_recorded: bool,
     verified: bool,
@@ -1049,7 +1051,8 @@ impl Engine {
             let network = running.config.read().unwrap();
             network.settings.mode().ok() == Some(mode)
                 && network.settings.listen_port == port
-                && (running.metrics.read().unwrap().connected || running.pair_delivery_pending())
+                && (running.metrics.read().unwrap().connected || running.pair_delivery_pending()
+                    || running.reconnect.lock().unwrap().collision_active())
         });
         if unchanged && !retry_observation && (!require_observation || self.faketcp_receiver(port).is_ok()) {
             return Ok(());
@@ -1375,12 +1378,17 @@ impl Engine {
         endpoint: SocketAddr,
         outbound: Option<String>,
     ) {
-        self.serve_inner(pipe, mode, endpoint, outbound, None, None, None).await;
+        self.serve_inner(pipe, mode, endpoint, outbound, None, None, None, None).await;
     }
     pub(crate) async fn serve_collision(
         self: Arc<Self>, pipe: Pipe, mode: String, endpoint: SocketAddr, listener: Arc<CollisionListener>,
     ) {
-        self.serve_inner(pipe, mode, endpoint, None, None, None, Some(listener)).await;
+        self.serve_inner(pipe, mode, endpoint, None, None, None, Some(listener), None).await;
+    }
+    pub(crate) async fn serve_raw_bridge(
+        self: Arc<Self>, pipe: Pipe, mode: String, endpoint: SocketAddr, bridge: SocketAddr, member: Option<String>,
+    ) {
+        self.serve_inner(pipe, mode, endpoint, None, None, None, None, Some((bridge, member))).await;
     }
     pub(crate) async fn serve_managed(
         self: Arc<Self>,
@@ -1399,6 +1407,7 @@ impl Engine {
             Some((context, revision, remaining)),
             None,
             None,
+            None,
         )
         .await;
     }
@@ -1411,6 +1420,7 @@ impl Engine {
         nomination: Option<(conwu_core::path::Context, i64, Duration)>,
         mut punch_log: Option<tcp_prediction::diagnostics::RoundLog>,
         collision: Option<Arc<CollisionListener>>,
+        raw_bridge: Option<(SocketAddr, Option<String>)>,
     ) {
         let route = conwu_core::id();
         let pair_log = RpcLog { events: &self.events, mode: &mode, carrier: &route, side: "host",
@@ -1420,6 +1430,7 @@ impl Engine {
         let mut last_valid = Instant::now();
         let mut last_route_check = Instant::now();
         let mut flow: Option<Arc<crate::flow::Group>> = None;
+        let member_scope = raw_bridge.as_ref().and_then(|(_, member)| member.as_deref());
         if let Some(id) = outbound {
             if let Some(running) = self.current(&id) {
                 let n = running.config.read().unwrap().clone();
@@ -1444,6 +1455,7 @@ impl Engine {
                     endpoint,
                     flow.clone(),
                     nomination.clone(),
+                    None,
                 ) {
                     accepted.insert(id);
                 }
@@ -1516,7 +1528,8 @@ impl Engine {
                 continue;
             }
             if frame.starts_with(b"SLP1") {
-                if self.pair_request(&frame, &pipe, &pair_log, endpoint, collision.as_deref(), &mut delivery).await {
+                if member_scope.is_none()
+                    && self.pair_request(&frame, &pipe, &pair_log, endpoint, collision.as_deref(), &mut delivery).await {
                     last_valid = Instant::now();
                 }
                 continue;
@@ -1543,11 +1556,14 @@ impl Engine {
                 }
                 n.id.clone()
             };
-            if collision.as_ref().is_some_and(|listener| listener.network != id) {
+            if collision.as_ref().is_some_and(|listener| listener.network != id)
+                || member_scope.is_some_and(|network| network != id) {
                 continue;
             }
             if !accepted.contains(&id) {
-                if !self.attach(&running, &route, &mode, &pipe, endpoint, flow.clone(), None) {
+                if !self.attach(&running, &route, &mode, &pipe, endpoint, flow.clone(), None,
+                    raw_bridge.as_ref().map(|(bridge, _)| *bridge))
+                {
                     continue;
                 }
                 accepted.insert(id);
@@ -1567,7 +1583,7 @@ impl Engine {
         for id in accepted {
             if let Some(running) = self.current(&id) {
                 if let Some(peer) = running.peer.lock().unwrap().as_mut() {
-                    peer.routes.remove(&route);
+                    if let Some(route) = peer.routes.remove(&route) { route.cancel.cancel(); }
                     if peer.chosen.as_ref() == Some(&route) {
                         peer.chosen = None;
                     }
@@ -1584,6 +1600,7 @@ impl Engine {
         endpoint: SocketAddr,
         flow: Option<Arc<crate::flow::Group>>,
         nomination: Option<(conwu_core::path::Context, i64, Duration)>,
+        raw_bridge: Option<SocketAddr>,
     ) -> bool {
         let outer_path = OuterPath::read(endpoint);
         let n = running.config.read().unwrap();
@@ -1616,6 +1633,7 @@ impl Engine {
             cancel: pipe.cancel.child_token(),
             endpoint,
             outer_path,
+            raw_bridge,
             challenge: i64::from_be_bytes(c::random()),
             rtt_recorded: false,
             verified: false,
@@ -2566,7 +2584,9 @@ impl Engine {
             if last_control.elapsed() >= Duration::from_secs(1) {
                 last_control = Instant::now();
                 peer.routes.retain(|_, r| {
-                    !r.cancel.is_cancelled() && r.seen.elapsed() < Duration::from_secs(15)
+                    let active = !r.cancel.is_cancelled() && r.seen.elapsed() < Duration::from_secs(15);
+                    if !active { r.cancel.cancel(); }
+                    active
                 });
                 for route in peer.routes.values_mut() {
                     let message = if !peer.link.connected() {
@@ -2898,7 +2918,14 @@ impl Engine {
             return true;
         };
         let peer_boot = state["PeerBoot"].as_str().and_then(|id| id.parse().ok());
-        if !running.reconnect.lock().unwrap().begin(round, peer_boot, &request) { return true; }
+        let collision_deadline = crate::assistance::raw_collision::member_deadline(&state, rtt);
+        {
+            let mut reconnect = running.reconnect.lock().unwrap();
+            if !reconnect.begin(round, peer_boot, &request) { return true; }
+            if collision_deadline.is_some() {
+                reconnect.preserve_collision_round(peer_boot);
+            }
+        }
         let predicts = state["TcpPrediction"] == true;
         let path = prediction.filter(|_| predicts);
         let private = (isolated_raw && prediction.is_some()).then(|| raw_reconnect.take()).flatten();
@@ -2929,7 +2956,7 @@ impl Engine {
                 if running.metrics.read().unwrap().connected { return RoundOutcome::Connected; }
                 if let Some(path) = path {
                     let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
-                    match engine.predict_member_path(&running, &client, path, peer, &trace, &state, &request).await {
+                    match engine.predict_member_path(&running, &client, path, peer, &trace, &state, collision_deadline, &request).await {
                         Ok(true) => return RoundOutcome::Connected,
                         Ok(false) => {},
                         Err(error) => tracing::debug!(%round, reason = %crate::logging::redact(&error.to_string()), "成员预测未完成"),
@@ -2938,6 +2965,7 @@ impl Engine {
                         || trace.random_rechecked() && trace.dialed_registered_endpoint()
                     { return RoundOutcome::Cooldown; }
                     if trace.native_sampling_failed() { return RoundOutcome::NativeResample; }
+                    if trace.tried_collision() { return RoundOutcome::RawTimedOut; }
                     let registered = trace.dialed_registered_endpoint();
                     if matches!(mode.as_str(), "phantun" | "tcpraw") && (trace.raw_reconnect_timed_out() || registered) {
                         return RoundOutcome::RawTimedOut;
@@ -2956,33 +2984,32 @@ impl Engine {
                     None => RoundOutcome::Resample,
                 }
             };
-            let result = if let Some(private) = private {
-                tokio::select! {
-                    _ = running.cancel.cancelled() => None,
-                    _ = request.cancelled() => None,
-                    _ = tokio::time::sleep(delay) => {
-                        let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
-                        Some(match engine.predict_private_raw_member(&running, &client, private, &mode, peer, &trace, predicts, &state, &request).await {
-                            Ok(true) => RoundOutcome::Connected,
-                            result => {
-                                if let Err(error) = result {
-                                    tracing::debug!(%round, reason = %crate::logging::redact(&error.to_string()), "独立接收器成员重连未完成");
-                                }
-                                if trace.dual_prediction_stopped() || trace.repeated_resets()
-                                    || trace.random_rechecked() && trace.dialed_registered_endpoint()
-                                { RoundOutcome::Cooldown }
-                                else if trace.used_candidates() || trace.dialed_registered_endpoint() { RoundOutcome::CandidatesTried }
-                                else { RoundOutcome::Resample }
-                            }
-                        })
-                    },
-                }
+            let started = tokio::select! {
+                _ = running.cancel.cancelled() => false,
+                _ = request.cancelled() => false,
+                _ = tokio::time::sleep(delay) => true,
+            };
+            let result = if !started {
+                None
+            } else if let Some(private) = private {
+                let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
+                Some(match engine.predict_private_raw_member(&running, &client, private, &mode, peer, &trace, predicts,
+                    &state, collision_deadline, &request).await {
+                    Ok(true) => RoundOutcome::Connected,
+                    result => {
+                        if let Err(error) = result {
+                            tracing::debug!(%round, reason = %crate::logging::redact(&error.to_string()), "独立接收器成员重连未完成");
+                        }
+                        if trace.dual_prediction_stopped() || trace.repeated_resets()
+                            || trace.random_rechecked() && trace.dialed_registered_endpoint()
+                        { RoundOutcome::Cooldown }
+                        else if trace.tried_collision() || trace.used_candidates() || trace.dialed_registered_endpoint() {
+                            RoundOutcome::CandidatesTried
+                        } else { RoundOutcome::Resample }
+                    }
+                })
             } else {
-                tokio::select! {
-                    _ = running.cancel.cancelled() => None,
-                    _ = request.cancelled() => None,
-                    _ = tokio::time::sleep(delay) => Some(attempt.await),
-                }
+                Some(attempt.await)
             };
             if let Some(outcome) = result {
                 let outcome = if tcp_prediction::member_link_verified(&running, None) { RoundOutcome::Connected } else { outcome };

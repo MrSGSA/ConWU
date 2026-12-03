@@ -1,4 +1,4 @@
-use super::{Assist, Client, MemberReport, MemberRequest, TCP_PREDICTION_TTL, raw_collision, signed};
+use super::{Assist, Client, MemberRequest, RoomEvent, TCP_PREDICTION_TTL, raw_collision, signed};
 use anyhow::{Context, Result, ensure};
 use conwu_core::{
     code::{raw_tcp_mode, stream_mode},
@@ -522,20 +522,22 @@ impl PredictionReply {
 
 pub(super) struct RoundPrediction {
     round: Uuid,
-    start: Instant,
+    deadline: Instant,
     ready: BTreeMap<u8, Declaration>,
     offers: [Option<MemberRequest>; ROUNDS],
     forecasts: [Option<MemberRequest>; ROUNDS],
+    collision: raw_collision::MemberState,
 }
 
 impl RoundPrediction {
-    fn new(round: Uuid, start: Instant) -> Self {
+    fn new(round: Uuid, deadline: Instant) -> Self {
         Self {
             round,
-            start,
+            deadline,
             ready: BTreeMap::new(),
             offers: Default::default(),
             forecasts: Default::default(),
+            collision: Default::default(),
         }
     }
 
@@ -551,58 +553,84 @@ impl RoundPrediction {
     }
 }
 
-fn current_report(report: &MemberReport, now: Instant) -> bool {
-    report.confirmed
-        && report.latest.prediction.is_some()
-        && now.duration_since(report.received) < TCP_PREDICTION_TTL
-}
-
 impl Assist {
-    /// Called under the coordinator's current membership authorization.
-    pub(crate) fn exchange_prediction(
+    fn with_member_round(
         &self,
         network: &str,
-        input: MemberRequest,
+        input: &MemberRequest,
         peer: &Member,
+        round: Uuid,
+        collision: bool,
+        apply: impl FnOnce(&mut RoundPrediction, Instant) -> Result<Value>,
     ) -> Result<Value> {
-        let update = input.prediction_update().context("端口预测内容缺失")?;
         let now = Instant::now();
         let members = self.members.lock().unwrap();
-        let caller = members
-            .get(&(network.into(), input.slot))
-            .context("本机尚无协调报告")?;
-        let remote = members
-            .get(&(network.into(), peer.slot))
-            .context("对端尚无协调报告")?;
-        ensure!(
-            current_report(caller, now)
-                && current_report(remote, now)
+        let reports = members.get(&(network.into(), input.slot)).zip(members.get(&(network.into(), peer.slot)));
+        let valid = reports.is_some_and(|(caller, remote)| {
+            [caller, remote].into_iter().all(|report| {
+                report.confirmed && report.latest.prediction.is_some() && (!collision || report.latest.supports_member_collision())
+                    && now.duration_since(report.received) < if collision {
+                        report.latest.member_ttl()
+                    } else {
+                        TCP_PREDICTION_TTL
+                    }
+            })
                 && caller.latest.boot == input.boot
                 && caller.latest.device == input.device
                 && caller.latest.endpoint == input.endpoint
                 && caller.latest.mode == input.mode
                 && remote.latest.device == peer.device
-                && remote.latest.mode == input.mode,
-            "端口预测的成员或出口已改变"
-        );
+                && remote.latest.mode == input.mode
+        });
+        if !valid {
+            if collision { return Err(raw_collision::Reason::ContextMismatch.expired()); }
+            anyhow::bail!("端口预测的成员或出口已改变");
+        }
         let rounds = self.rounds.lock().unwrap();
-        let schedule = rounds
+        let Some(schedule) = rounds
             .get(network)
             .filter(|row| {
-                row.prediction
-                    && row.round == update.round
-                    && now.duration_since(row.start) < TCP_PREDICTION_TTL
-            })
-            .context("端口预测轮次无效或过期")?;
+                row.prediction && row.round == round && (!collision || row.collision)
+                    && now.duration_since(row.start) < if collision { row.lifetime() } else { TCP_PREDICTION_TTL }
+            }) else {
+            if collision { return Err(raw_collision::Reason::RoundExpired.expired()); }
+            anyhow::bail!("端口预测轮次无效或过期");
+        };
+        let deadline = schedule.start + schedule.lifetime();
         let mut predictions = self.predictions.lock().unwrap();
-        predictions.retain(|_, row| now.duration_since(row.start) < TCP_PREDICTION_TTL);
+        predictions.retain(|_, row| now < row.deadline);
         let state = predictions
             .entry(network.into())
-            .or_insert_with(|| RoundPrediction::new(schedule.round, schedule.start));
-        if state.round != schedule.round {
-            *state = RoundPrediction::new(schedule.round, schedule.start);
+            .or_insert_with(|| RoundPrediction::new(round, deadline));
+        if state.round != round {
+            *state = RoundPrediction::new(round, deadline);
         }
+        apply(state, now)
+    }
 
+    pub(crate) fn exchange_member_collision(
+        &self, network: &str, input: MemberRequest, peer: &Member, events: &mut Vec<RoomEvent>,
+    ) -> Result<Value> {
+        ensure!(input.slot != peer.slot, raw_collision::Reason::ContextMismatch.expired());
+        let message = input.member_collision_message().context("成员碰撞消息缺失")?;
+        let round = message.round().context("成员碰撞轮次缺失")?;
+        self.with_member_round(network, &input, peer, round, true, |state, now| {
+            state.collision.exchange(&input, peer.slot, message, now, state.deadline, events)
+        })
+    }
+
+    /// Called under the coordinator's current membership authorization.
+    pub(crate) fn exchange_prediction(&self, network: &str, input: MemberRequest, peer: &Member) -> Result<Value> {
+        let update = input.prediction_update().context("端口预测内容缺失")?;
+        self.with_member_round(network, &input, peer, update.round, false, |state, _| {
+            state.update(&input, update, peer)
+        })
+    }
+}
+
+impl RoundPrediction {
+    fn update(&mut self, input: &MemberRequest, update: &PredictionUpdate, peer: &Member) -> Result<Value> {
+        let state = self;
         let declaration = update.declaration();
         let forecast = update.dual.as_ref().and_then(|dual| dual.forecast.as_ref());
         let senders = if let Some(forecast) = forecast {

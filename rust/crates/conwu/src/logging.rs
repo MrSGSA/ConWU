@@ -90,6 +90,12 @@ impl Journal {
             .unwrap_or_default().as_millis() as i64;
         self.append(json!({"id":conwu_core::id(), "timestamp":timestamp, "text":text, "pair_rpc":fields}));
     }
+    pub(crate) fn collision_worker(&self, message: &str, fields: Value) {
+        let text = format!("[INFO] {} parentRound={}", redact(message), fields["round"].as_str().unwrap_or_default());
+        tracing::info!("{text}");
+        self.append(json!({"id":conwu_core::id(), "timestamp":conwu_core::unix_seconds()*1000,
+            "text":text, "collision_worker":fields}));
+    }
     fn append(&self, row: Value) {
         let mut inner = self.inner.lock().unwrap();
         inner.0.push_back(row.clone());

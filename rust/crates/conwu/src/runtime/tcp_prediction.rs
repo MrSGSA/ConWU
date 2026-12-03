@@ -2224,6 +2224,7 @@ impl Engine {
         target: SocketAddr,
         trace: &Trace,
         state: &Value,
+        collision_deadline: Option<time::Instant>,
         request: &CancellationToken,
     ) -> Result<bool> {
         let network = running.config.read().unwrap().clone();
@@ -2252,7 +2253,7 @@ impl Engine {
         trace.stage("check_egress");
         let egress = Egress::read(path).await.inspect_err(|e| { trace.error(e); trace.close("egress_failed"); })?;
         let entry = self.tcp_prediction.entry(egress);
-        let stop = running.cancel.child_token();
+        let stop = request.child_token();
         let _guard = stop.clone().drop_guard();
         let session = Session {
             trace: trace.clone(),
@@ -2268,25 +2269,27 @@ impl Engine {
             stop: &stop,
         };
         let operation = async {
-            trace.stage("warmup");
-            let estimate = tokio::select! {
-                _ = stop.cancelled() => return Ok(false),
-                result = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)) => result?,
-            };
-            let session = session.enable_dual(estimate.as_ref());
             if conwu_core::code::raw_tcp_mode(mode) {
-                let connected = session.run_raw(self, running, &network, &entry, estimate.as_ref(), None).await?;
+                let connected = session.reconnect_raw(self, running, &network, &entry, None, collision_deadline).await?;
                 if connected {
                     trace.outer_path(authenticated_outer_path(running));
                     trace.stage("mesh_authenticated");
                     trace.close("success");
                 } else {
                     if trace.used_candidates() { trace.stream_fallback_guidance(); }
-                    trace.close(if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
+                    trace.close(if request.is_cancelled() { "round_cancelled" }
+                        else if trace.tried_collision() { "collision_exhausted" }
+                        else if trace.dialed_registered_endpoint() { "registered_endpoint_timeout" }
                         else if trace.used_candidates() { "raw_reconnect_timeout" } else { "no_valid_candidates" });
                 }
                 return Ok(connected);
             }
+            trace.stage("warmup");
+            let estimate = tokio::select! {
+                _ = stop.cancelled() => return Ok(false),
+                result = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)) => result?,
+            };
+            let session = session.enable_dual(estimate.as_ref());
             if let Some(stream) = session.run(estimate).await? {
                 trace.stage("tcp_established");
                 let endpoint = stream.peer_addr()?;
@@ -2307,7 +2310,7 @@ impl Engine {
         let cancelled = async {
             tokio::select! {
                 _ = running.cancel.cancelled() => "round_cancelled",
-                _ = request.cancelled() => "round_cancelled",
+                _ = request.cancelled(), if collision_deadline.is_none() => "round_cancelled",
                 _ = entry.retired.cancelled() => "egress_changed",
             }
         };
@@ -2329,7 +2332,7 @@ impl Engine {
         }
         result.inspect_err(|error| {
             trace.error(error);
-            trace.close(if error.is::<StunLeaseLost>() { "stun_lease_lost" } else { "prediction_failed" });
+            trace.close(raw_member::reconnect_failure(error));
         })
     }
 
@@ -2363,7 +2366,7 @@ impl Engine {
         let engine = self.clone();
         let id = current.id.clone();
         if let Some(l) = &log { l.trace.stage("mesh_handoff"); l.trace.close("closed_before_mesh_auth"); }
-        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(id), None, log, None).await });
+        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(id), None, log, None, None).await });
         Ok(())
     }
 }

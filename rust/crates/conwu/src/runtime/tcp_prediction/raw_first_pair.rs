@@ -275,7 +275,7 @@ impl Engine {
             });
         let report_abort = |reason| {
             if let Some(timing) = trace.abort_collision(reason) {
-                client.report_raw_collision(state, round, timing);
+                client.report_raw_collision(raw_collision::Channel::Room(state), round, timing);
             }
         };
         let result = tokio::select! {
@@ -337,6 +337,7 @@ impl Engine {
         let rounds = &plan.rounds;
         let synchronized = raw_collision::enabled(state);
         let recovering = raw_collision::recovery_enabled(state);
+        let channel = raw_collision::Channel::Room(state);
         let mut tried_bridges = std::collections::HashSet::<SocketAddr>::new();
         let mut idx = 0;
         let mut host_opens_second = false;
@@ -361,7 +362,7 @@ impl Engine {
             };
             let (sub_round, start) = if synchronized {
                 trace.stage("collision_wait_peer");
-                match session.client.wait_raw_collision(state, session.round, idx,
+                match session.client.wait_raw_collision(channel, session.round, idx,
                     |timing| trace.collision_timing(timing)).await
                 {
                     Err(error) if recovering && idx == 0 && rounds.len() > 1
@@ -392,15 +393,7 @@ impl Engine {
                     _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
                 }
                 let ports = collision::stratified_grid_ports(seed);
-                let options = PhantunPunchOptions {
-                    max_syn_attempts: Some(1),
-                    suppress_timeout_rst: Some(true),
-                    cancel_pending_on_established: Some(true),
-                    pacing_interval_ms: Some(collision::PACING_INTERVAL.as_millis() as u64),
-                    timeout_ms: Some(2500),
-                    retry_interval_ms: Some(2500),
-                    local_port: None,
-                };
+                let options = PhantunPunchOptions::collision(true, 2);
                 for port in ports {
                     if stop.is_cancelled() { return Ok(None); }
                     let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
@@ -423,15 +416,7 @@ impl Engine {
                 }
             } else if let Carrier::Opener(mut opener) = carrier {
                 let local_ports = collision::opener_local_ports(seed, path.local.port());
-                let base_options = PhantunPunchOptions {
-                    max_syn_attempts: Some(2),
-                    suppress_timeout_rst: Some(true),
-                    cancel_pending_on_established: Some(true),
-                    pacing_interval_ms: Some(collision::PACING_INTERVAL.as_millis() as u64),
-                    timeout_ms: Some(3600),
-                    retry_interval_ms: Some(collision::EDM_SECOND_PULSE_DELAY.as_millis() as u64),
-                    local_port: None,
-                };
+                let base_options = PhantunPunchOptions::collision(false, 2);
                 match side {
                     Participant::Host(id) => {
                         let running = self.current(id).context("网络已删除")?;
@@ -472,7 +457,7 @@ impl Engine {
                 }
             }
             if recovering {
-                match session.client.finish_raw_collision(state, session.round, idx, sub_round, Completion::Finished).await? {
+                match session.client.finish_raw_collision(channel, session.round, idx, sub_round, Completion::Finished).await? {
                     Settlement::Retry => {
                         trace.stage("collision_subround_rescheduled");
                         tried_bridges.clear();

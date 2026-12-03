@@ -80,6 +80,10 @@ async fn wait_for_helper(child: &mut Option<Helper>) {
 }
 
 pub(crate) fn round_summary(carrier: &str, data: &Value) -> Option<crate::runtime::Event> {
+    round_summary_log(carrier, data).map(|(_, text)| crate::runtime::Event::Log { level: "INFO".into(), text })
+}
+
+fn round_summary_log(carrier: &str, data: &Value) -> Option<(uuid::Uuid, String)> {
     let round = uuid::Uuid::parse_str(data["round"].as_str().filter(|s| conwu_core::valid_id(s))?).ok()?;
     let mut text = format!("首配工作器 carrier={carrier} round={round}");
     if carrier == "tcpraw" { text.push_str(" firstSynBasis=kernel_connect_submission"); }
@@ -95,7 +99,7 @@ pub(crate) fn round_summary(carrier: &str, data: &Value) -> Option<crate::runtim
     for key in ["firstSynMs", "lastEventMs"] {
         if let Some(ms) = data[key].as_u64() { text.push_str(&format!(" {key}={ms}")); }
     }
-    Some(crate::runtime::Event::Log { level: "INFO".into(), text })
+    Some((round, text))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -116,18 +120,42 @@ pub(crate) struct PhantunPunchOptions {
     pub local_port: Option<u16>,
 }
 
+impl PhantunPunchOptions {
+    pub(crate) fn collision(sprayer: bool, opener_attempts: u8) -> Self {
+        use conwu_core::nat_tcp_punch::collision::{EDM_SECOND_PULSE_DELAY, PACING_INTERVAL};
+        Self {
+            max_syn_attempts: Some(if sprayer { 1 } else { opener_attempts }),
+            suppress_timeout_rst: Some(true),
+            cancel_pending_on_established: Some(true),
+            pacing_interval_ms: Some(PACING_INTERVAL.as_millis() as u64),
+            timeout_ms: Some(if sprayer { 2500 } else { 3600 }),
+            retry_interval_ms: Some(if sprayer { 2500 } else { EDM_SECOND_PULSE_DELAY.as_millis() as u64 }),
+            local_port: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Control {
     commands: mpsc::Sender<Value>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<io::Result<Option<u64>>>>>>,
     peers: Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>,
     peer_opened: Arc<tokio::sync::Notify>,
+    bridge_socket: std::sync::Weak<UdpSocket>,
+    collision_batches: Arc<Mutex<HashMap<uuid::Uuid, CollisionBatch>>>,
     handshake_stages: Arc<Mutex<HashMap<(SocketAddr, &'static str), (i64, Option<u32>)>>>,
     pub source: SocketAddr,
     pub confirms_syn: bool,
     round_summary: bool,
     phantun_punch_options: bool,
     multi_source_port: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CollisionBatch {
+    round: uuid::Uuid,
+    index: usize,
+    sprayer: bool,
 }
 
 struct PendingReply<'a> {
@@ -156,6 +184,7 @@ impl Control {
             }
         });
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
+            bridge_socket: Default::default(), collision_batches: Default::default(),
             handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
             phantun_punch_options: false, multi_source_port: false }
     }
@@ -230,6 +259,29 @@ impl Control {
     }
     pub(crate) fn supports_multi_source_port(&self) -> bool {
         self.multi_source_port
+    }
+
+    pub(crate) fn track_collision(&self, round: uuid::Uuid, index: usize, subround: uuid::Uuid, sprayer: bool) {
+        let mut batches = self.collision_batches.lock().unwrap();
+        if batches.len() < 32 {
+            batches.insert(subround, CollisionBatch { round, index, sprayer });
+        }
+    }
+
+    pub(crate) fn bridge_peer(&self, bridge: SocketAddr) -> Option<SocketAddr> {
+        self.peers.lock().unwrap().get(&bridge).copied()
+    }
+
+    pub(crate) fn greet_bridges(&self, peer: IpAddr, greeting: &[u8]) -> Result<()> {
+        let socket = self.bridge_socket.upgrade().context("碰撞 UDP 桥已关闭")?;
+        for (&bridge, &endpoint) in &*self.peers.lock().unwrap() {
+            if endpoint.ip() == peer {
+                // Send on the winning worker's existing bridge. A new punch
+                // could allocate a different opener port or restart the handshake.
+                let _ = socket.try_send_to(greeting, bridge);
+            }
+        }
+        Ok(())
     }
     fn apply_phantun_options(&self, command: &mut Value, options: PhantunPunchOptions) {
         if self.phantun_punch_options && options != PhantunPunchOptions::default() {
@@ -599,6 +651,8 @@ async fn spawn(
     let peer_events = peers.clone();
     let peer_opened = Arc::new(tokio::sync::Notify::new());
     let notify_peer = peer_opened.clone();
+    let collision_batches = Arc::new(Mutex::new(HashMap::<uuid::Uuid, CollisionBatch>::new()));
+    let batches = collision_batches.clone();
     let handshake_stages = Arc::new(Mutex::new(HashMap::new()));
     let progress = handshake_stages.clone();
     tokio::spawn(async move {
@@ -623,7 +677,23 @@ async fn spawn(
             if let Some((_, body)) = line.split_once(' ') {
                 if let Ok(v) = serde_json::from_str::<Value>(body) {
                     if v["event"] == "round-summary" {
-                        if let Some(event) = round_summary(&carrier, &v) { let _ = diagnostic.send(event).await; }
+                        if let Some((subround, text)) = round_summary_log(&carrier, &v) {
+                            let batch = batches.lock().unwrap().remove(&subround);
+                            let event = if let Some(batch) = batch {
+                                let mut counts = v;
+                                counts.as_object_mut().unwrap().retain(|key, _| {
+                                    matches!(key.as_str(), "commands" | "reused" | "skipped" | "firstSyn" | "response"
+                                        | "rst" | "rstSent" | "cancelled" | "timeout" | "firstSynMs" | "lastEventMs" | "shutdown")
+                                });
+                                let summary = json!({
+                                    "flow":"reconnect", "transport":carrier, "round":batch.round,
+                                    "collision":subround, "index":batch.index + 1,
+                                    "role":if batch.sprayer { "sprayer" } else { "opener" }, "counts":counts
+                                });
+                                crate::runtime::Event::CollisionWorker { text, summary }
+                            } else { crate::runtime::Event::Log { level: "INFO".into(), text } };
+                            let _ = diagnostic.send(event).await;
+                        }
                         continue;
                     }
                     if v["event"] == "candidate-handshake" {
@@ -707,6 +777,8 @@ async fn spawn(
         pending,
         peers,
         peer_opened,
+        bridge_socket: Default::default(),
+        collision_batches,
         handshake_stages,
         source,
         confirms_syn: ready["synConfirmation"] == true,
@@ -893,7 +965,7 @@ impl Ipv6Listener {
             Ipv6Backend::Worker { child, control, firewall: _firewall, reservation: _reservation } => {
                 let mut child = Some(child);
                 serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
-                    &CancellationToken::new(), &engine.tracker, None).await;
+                    &CancellationToken::new(), &engine.tracker, None, None).await;
                 stop.cancel();
                 if let Some(child) = child {
                     child.finish().await;
@@ -901,7 +973,7 @@ impl Ipv6Listener {
             }
             Ipv6Backend::FakeTcp(mapping) => {
                 serve_listener(engine, mode, socket, &mut None, Some(&mapping.peers), stop,
-                    &mapping.cancel, &engine.tracker, None).await;
+                    &mapping.cancel, &engine.tracker, None, None).await;
                 stop.cancel();
                 mapping.finish().await;
             }
@@ -939,6 +1011,7 @@ impl MemberReceiver {
         self.finished.cancelled().await;
     }
 
+    #[cfg(test)]
     pub(crate) fn owns_peer(&self, peer: SocketAddr) -> bool {
         self.control.peers.lock().unwrap().values().any(|address| *address == peer)
     }
@@ -981,6 +1054,15 @@ impl CandidateReceiver {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_collision_commands(&mut self) -> mpsc::Receiver<Value> {
+        let (commands, queue) = mpsc::channel(512);
+        self.control.commands = commands;
+        self.control.round_summary = true;
+        self.control.phantun_punch_options = true;
+        queue
+    }
+
+    #[cfg(test)]
     pub(crate) fn scope_test_bridge(&mut self, peer: Ipv4Addr) {
         self.peer_scope = Some(peer);
     }
@@ -1017,19 +1099,25 @@ impl CandidateReceiver {
     pub(crate) fn serve_member(
         self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker,
     ) -> MemberReceiver {
-        self.serve_receiver(engine, mode, parent, lifetime, None)
+        self.serve_receiver(engine, mode, parent, lifetime, None, None)
+    }
+
+    pub(crate) fn serve_scoped_member(
+        self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker, network: &str,
+    ) -> MemberReceiver {
+        self.serve_receiver(engine, mode, parent, lifetime, None, Some(network.to_owned()))
     }
 
     pub(crate) fn serve_first_pair(
         self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker,
         collision: Arc<CollisionListener>,
     ) -> MemberReceiver {
-        self.serve_receiver(engine, mode, parent, lifetime, Some(collision))
+        self.serve_receiver(engine, mode, parent, lifetime, Some(collision), None)
     }
 
     fn serve_receiver(
         mut self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker,
-        collision: Option<Arc<CollisionListener>>,
+        collision: Option<Arc<CollisionListener>>, member: Option<String>,
     ) -> MemberReceiver {
         let stop = parent.child_token();
         let finished = CancellationToken::new();
@@ -1037,6 +1125,7 @@ impl CandidateReceiver {
         let worker_finished = finished.clone();
         let peers = self.control.peers.clone();
         let socket = self.socket.clone();
+        self.control.bridge_socket = Arc::downgrade(&socket);
         let mut child = self.child.take();
         let firewall = self.guard.take();
         let server = engine.clone();
@@ -1050,7 +1139,7 @@ impl CandidateReceiver {
             let bridges = TaskTracker::new();
             let mapping_failed = CancellationToken::new();
             let listen = serve_listener(&server, &mode, socket, &mut child, Some(&peers), &worker_stop,
-                &mapping_failed, &bridges, collision_listener.as_ref());
+                &mapping_failed, &bridges, collision_listener.as_ref(), member.as_deref());
             let winner_closed = async {
                 if let Some(collision) = &collision_listener {
                     collision.claimed().await.cancelled().await;
@@ -1126,6 +1215,10 @@ impl ClientObservation {
 
     pub(crate) async fn recovery_receiver(&self, engine: &Engine, mode: &str, peer: SocketAddr) -> Result<CandidateReceiver> {
         self.receiver_with_capture(engine, mode, peer, Capture::for_recovery(mode, peer)).await
+    }
+
+    pub(crate) async fn member_collision_receiver(&self, engine: &Engine, mode: &str, peer: SocketAddrV4) -> Result<CandidateReceiver> {
+        self.receiver_with_capture(engine, mode, peer.into(), Capture::Peer(*peer.ip())).await
     }
 
     pub(crate) async fn first_pair_receiver(
@@ -1482,7 +1575,8 @@ pub async fn listen(
         .lock()
         .unwrap()
         .insert(key.clone(), guard.name.clone());
-    if let Some(control) = control {
+    if let Some(mut control) = control {
+        control.bridge_socket = Arc::downgrade(&socket);
         engine
             .raw_controls
             .lock()
@@ -1502,7 +1596,7 @@ pub async fn listen(
         let _finished = finished.drop_guard();
         let guard = guard;
         serve_listener(&engine, &key.0, socket, &mut child, peer_addresses.as_ref(), &stop,
-            &mapping_failed, &engine.tracker, None).await;
+            &mapping_failed, &engine.tracker, None, None).await;
         stop.cancel();
         if let Some(child) = child {
             child.finish().await;
@@ -1532,6 +1626,7 @@ async fn serve_listener(
     mapping_failed: &CancellationToken,
     tracker: &TaskTracker,
     collision: Option<&Arc<CollisionListener>>,
+    member: Option<&str>,
 ) {
     let mut peers = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
     let mut buffer = [0; MAX_DATAGRAM + 1];
@@ -1586,6 +1681,7 @@ async fn serve_listener(
         let mode = mode.to_owned();
         let addresses = peer_addresses.cloned();
         let collision = collision.cloned();
+        let member = member.map(str::to_owned);
         tracker.spawn(async move {
             let mut endpoint = SocketAddr::from(([0, 0, 0, 0], 0));
             if let Some(addresses) = addresses {
@@ -1600,10 +1696,13 @@ async fn serve_listener(
                     }
                 }
             }
+            if member.is_some() && (endpoint.ip().is_unspecified() || !endpoint.is_ipv4()) {
+                return;
+            }
             if let Some(collision) = collision {
                 server.serve_collision(pipe, mode, endpoint, collision).await;
             } else {
-                server.serve(pipe, mode, endpoint, None).await;
+                server.serve_raw_bridge(pipe, mode, endpoint, from, member).await;
             }
         });
     }

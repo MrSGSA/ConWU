@@ -171,7 +171,13 @@ const ROOM_LIFETIME: Duration = Duration::from_secs(300);
 pub(crate) const TCP_PREDICTION_TTL: Duration = Duration::from_secs(45);
 
 pub(crate) fn prediction_window_limit(state: &Value) -> Duration {
-    if raw_collision::enabled(state) { TCP_PREDICTION_TTL + raw_collision::reserve(state) } else { TCP_PREDICTION_TTL }
+    if raw_collision::member_enabled(state) {
+        raw_collision::ROUND_LIFETIME
+    } else if raw_collision::enabled(state) {
+        TCP_PREDICTION_TTL + raw_collision::reserve(state)
+    } else {
+        TCP_PREDICTION_TTL
+    }
 }
 
 pub enum Schedule {
@@ -237,6 +243,8 @@ pub struct MemberRequest {
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prediction: Option<port_prediction::PredictionSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collision: Option<raw_collision::MemberSignal>,
 }
 fn signed(network: &str, r: &MemberRequest) -> Result<Vec<u8>> {
     c::signed_json(
@@ -257,6 +265,7 @@ impl MemberRequest {
             mode: p.pair.mode.clone(),
             ready: true,
             prediction: None,
+            collision: None,
         };
         r.signature = c::sign(&p.signing_private, &signed(&p.pair.network, &r)?)?;
         Ok(r)
@@ -285,6 +294,9 @@ impl MemberRequest {
         if let Some(prediction) = &self.prediction {
             prediction.verify(network, self, member)?;
         }
+        if let Some(collision) = &self.collision {
+            collision.verify(network, self, member)?;
+        }
         Ok(())
     }
 
@@ -294,6 +306,16 @@ impl MemberRequest {
 
     fn round_control(&self) -> Option<&port_prediction::RoundControl> {
         self.prediction.as_ref()?.round_control.as_ref()
+    }
+
+    fn member_ttl(&self) -> Duration {
+        if self.supports_member_collision() {
+            raw_collision::ROUND_LIFETIME + MEMBER_WAIT + MEMBER_POLL_GRACE
+        } else if self.round_control().is_some() {
+            TCP_PREDICTION_TTL
+        } else {
+            MEMBER_TTL
+        }
     }
 }
 struct Participant {
@@ -476,6 +498,12 @@ struct MemberRound {
     lead: Duration,
     prediction: bool,
     synchronized: bool,
+    collision: bool,
+}
+impl MemberRound {
+    fn lifetime(&self) -> Duration {
+        if self.collision { raw_collision::ROUND_LIFETIME } else { TCP_PREDICTION_TTL }
+    }
 }
 enum MemberReply {
     Waiting,
@@ -484,13 +512,13 @@ enum MemberReply {
 }
 impl MemberReply {
     fn json(self, mode: &str) -> Value {
-        let (round, endpoint, delay, refresh, prediction, boot, window) = match self {
-            Self::Waiting => (uuid::Uuid::nil(), String::new(), 0, false, false, None, None),
-            Self::Refresh => (uuid::Uuid::nil(), String::new(), 0, true, false, None, None),
+        let (round, endpoint, delay, refresh, prediction, boot, window, collision) = match self {
+            Self::Waiting => (uuid::Uuid::nil(), String::new(), 0, false, false, None, None, false),
+            Self::Refresh => (uuid::Uuid::nil(), String::new(), 0, true, false, None, None, false),
             Self::Scheduled(row, endpoint, boot) => {
                 let delay = row.lead.as_millis() as i64 - row.start.elapsed().as_millis() as i64;
-                let window = row.synchronized.then(|| TCP_PREDICTION_TTL.saturating_sub(row.start.elapsed()).as_millis() as u64);
-                (row.round, endpoint, delay.max(-30000), false, row.prediction, Some(boot), window)
+                let window = row.synchronized.then(|| row.lifetime().saturating_sub(row.start.elapsed()).as_millis() as u64);
+                (row.round, endpoint, delay.max(-30000), false, row.prediction, Some(boot), window, row.collision)
             }
         };
         let mut response = json!({
@@ -505,6 +533,7 @@ impl MemberReply {
             "PredictionWindowMilliseconds": window,
         });
         if prediction && window.is_some() { response["TcpDual"] = json!(1); }
+        if collision { response[raw_collision::MEMBER_CAPABILITY] = json!(1); }
         response
     }
 }
@@ -514,6 +543,7 @@ struct MemberReport {
     confirmed: bool,
     waiter: Option<oneshot::Sender<MemberReply>>,
     poll_timed_out: Option<Instant>,
+    collision_finished: Option<uuid::Uuid>,
     // Keep replay history across endpoint changes and the 30s readiness TTL.
     requests: HashMap<uuid::Uuid, i64>,
 }
@@ -1182,7 +1212,7 @@ impl Assist {
         let key = (network.to_owned(), request.slot);
         let peer_key = (network.to_owned(), peer.slot);
         let mut members = self.members.lock().unwrap();
-        members.retain(|_, r| now.duration_since(r.received) <= ttl * 2);
+        members.retain(|_, r| now.duration_since(r.received) <= r.latest.member_ttl().max(ttl * 2));
         ensure!(
             members.len() < 8192 || members.contains_key(&key),
             "协同成员表已满"
@@ -1196,7 +1226,8 @@ impl Assist {
                 || old.mode != request.mode
                 || old.prediction.is_some() != request.prediction.is_some()
                 || old.round_control().is_some() != request.round_control().is_some()
-                || now.duration_since(r.received) >= if old.round_control().is_some() { TCP_PREDICTION_TTL } else { ttl }
+                || old.supports_member_collision() != request.supports_member_collision()
+                || now.duration_since(r.received) >= old.member_ttl()
         });
         let current = members.entry(key.clone()).or_insert_with(|| MemberReport {
             latest: request.clone(),
@@ -1204,6 +1235,7 @@ impl Assist {
             confirmed: false,
             waiter: None,
             poll_timed_out: None,
+            collision_finished: None,
             requests: HashMap::new(),
         });
         current.requests.retain(|_, expires| *expires >= issued_now);
@@ -1219,22 +1251,37 @@ impl Assist {
         current
             .requests
             .insert(request.request_id, request.issued.saturating_add(30));
+        let mut rounds = self.rounds.lock().unwrap();
+        if let Some(row) = rounds.get(network).filter(|row| row.collision && now < row.start + row.lifetime())
+            && request.round_control().and_then(|control| control.finished) == Some(row.round)
+            && request.supports_member_collision() && current.latest.device == request.device
+            && current.latest.boot == request.boot && current.latest.mode == request.mode && request.ready
+        {
+            let round = row.round;
+            current.collision_finished = Some(round);
+            // Keep the old signed endpoint available to the peer still authenticating.
+            if members.get(&peer_key).is_none_or(|peer| peer.collision_finished != Some(round)) {
+                return Ok(MemberReply::Waiting);
+            }
+            rounds.remove(network);
+        }
+        let current = members.get_mut(&key).unwrap();
         current.confirmed = request.ready;
         current.received = now;
         current.latest = request;
         current.waiter = waiter;
         current.poll_timed_out = None;
-        let mut rounds = self.rounds.lock().unwrap();
+        current.collision_finished = None;
         let prior = rounds
             .get(network)
             .copied();
         let expired = prior.is_some_and(|r| now.duration_since(r.start) > if r.synchronized {
-            TCP_PREDICTION_TTL
+            r.lifetime()
         } else {
             r.lead + LATE_TOLERANCE
         });
         rounds.retain(|_, r| {
-            let lifetime = if r.prediction { TCP_PREDICTION_TTL } else { ttl };
+            let lifetime = if r.prediction { r.lifetime() } else { ttl };
             now.duration_since(r.start) < lifetime
         });
         let caller_ready = current.confirmed;
@@ -1243,6 +1290,7 @@ impl Assist {
         let caller_boot = current.latest.boot;
         let caller_prediction = current.latest.prediction.is_some();
         let caller_synchronized = current.latest.round_control().is_some();
+        let caller_collision = current.latest.supports_member_collision();
         let caller_finished = current.latest.round_control().and_then(|control| control.finished);
         let mode = current.latest.mode.clone();
         let remote = members.get_mut(&peer_key);
@@ -1265,7 +1313,7 @@ impl Assist {
                 && r.confirmed
                 && r.latest.mode == mode
                 && r.latest.device == peer.device
-                && now.duration_since(r.received) < if r.latest.round_control().is_some() { TCP_PREDICTION_TTL } else { ttl }
+                && now.duration_since(r.received) < r.latest.member_ttl()
         }) else {
             return Ok(MemberReply::Waiting);
         };
@@ -1300,6 +1348,7 @@ impl Assist {
             lead: if synchronized { Duration::ZERO } else { MEMBER_LEAD },
             prediction: caller_prediction && remote.latest.prediction.is_some(),
             synchronized,
+            collision: synchronized && caller_collision && remote.latest.supports_member_collision(),
         });
         if let Some(waiter) = remote.waiter.take() {
             let mut offered = row;
@@ -2459,7 +2508,8 @@ impl Client {
         }
         if status == reqwest::StatusCode::BAD_REQUEST
             && (input.get("RawPredictionRound").is_some() || input.get("RawPairRoleUpdate").is_some()
-                || input.get(raw_collision::UPDATE).is_some() || input.get(raw_collision::REPORT).is_some())
+                || input.get(raw_collision::UPDATE).is_some() || input.get(raw_collision::REPORT).is_some()
+                || input.get("Collision").is_some())
             && result["Error"] == RAW_ROUND_EXPIRED
         {
             let error = anyhow::Error::new(RawRoundExpired);
@@ -2671,6 +2721,9 @@ impl Client {
             let mut request = MemberRequest::create(p, boot, endpoint)?;
             if prediction {
                 request.synchronize_prediction(p, finished)?;
+                if raw_collision::supported(&p.pair.mode) {
+                    request.sign_member_collision(p, raw_collision::MemberMessage::Capability)?;
+                }
             }
             let request = serde_json::to_value(request)?;
             let sent = Instant::now();

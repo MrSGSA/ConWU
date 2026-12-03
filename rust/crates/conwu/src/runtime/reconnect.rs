@@ -131,6 +131,7 @@ pub(super) struct Reconnect {
     presence_only: bool,
     round: Option<Uuid>,
     finished: Option<Uuid>,
+    collision_peer_boot: Option<Uuid>,
     native_resamples: usize,
     fast_native_poll: bool,
     direct_paths_exhausted: bool,
@@ -145,7 +146,7 @@ impl Default for Reconnect {
         Self { peer: None, fallback_endpoints: Vec::new(), fallback_boot: None,
             epoch: CancellationToken::new(), failures: 0,
             due: now, peer_ready: now, failure_started: None, presence_only: false,
-            round: None, finished: None, native_resamples: 0,
+            round: None, finished: None, collision_peer_boot: None, native_resamples: 0,
             fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false,
             phantun_entry_sources: None }
     }
@@ -161,6 +162,7 @@ impl Reconnect {
         self.presence_only = false;
         self.round = None;
         self.finished = None;
+        self.collision_peer_boot = None;
         self.native_resamples = 0;
         self.fast_native_poll = false;
         self.direct_paths_exhausted = false;
@@ -177,8 +179,13 @@ impl Reconnect {
             && peer.boot.is_some() && next.boot.is_some() && peer.boot != next.boot);
         let changed = self.peer.as_ref().is_none_or(|peer| peer.device != next.device || peer.boot != next.boot
             || peer.endpoints != next.endpoints || peer.paused != next.paused || peer.direct_paths != next.direct_paths);
+        // Announcements refresh the primary STUN port independently of
+        // an active collision's signed endpoints and temporary opener ports.
+        let preserve = self.collision_peer_boot.is_some() && self.collision_peer_boot == next.boot
+            && !next.paused && self.peer.as_ref().is_none_or(|peer| peer.device == next.device && !peer.paused)
+            && !restarted;
         self.peer = Some(next);
-        if changed { self.reset(); }
+        if changed && !preserve { self.reset(); }
         (changed, restarted)
     }
 
@@ -296,13 +303,23 @@ impl Reconnect {
             return false;
         }
         self.round = Some(round);
+        self.collision_peer_boot = None;
         self.peer_ready = Instant::now();
         true
+    }
+
+    pub(super) fn preserve_collision_round(&mut self, peer_boot: Option<Uuid>) {
+        self.collision_peer_boot = peer_boot;
+    }
+
+    pub(super) fn collision_active(&self) -> bool {
+        self.collision_peer_boot.is_some()
     }
 
     pub(super) fn complete(&mut self, round: Uuid, request: &CancellationToken, outcome: RoundOutcome) {
         if request.is_cancelled() || self.round != Some(round) { return; }
         self.finished = Some(round);
+        self.collision_peer_boot = None;
         self.fast_native_poll = false;
         if !matches!(outcome, RoundOutcome::NativeResample) {
             self.native_resamples = 0;
@@ -368,6 +385,20 @@ mod tests {
         PeerPresence { revision, device: "peer".into(), boot: Some(boot),
             endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false,
             direct_paths: None, expires: conwu_core::unix_seconds() + 120 }
+    }
+
+    #[test]
+    fn active_collision_ignores_endpoint_refresh_but_stops_for_a_new_peer_boot() {
+        let mut state = Reconnect::default();
+        let boot = Uuid::new_v4();
+        state.update_peer(presence(1, boot, 44000));
+        let (request, _) = state.report();
+        assert!(state.begin(Uuid::new_v4(), Some(boot), &request));
+        state.preserve_collision_round(Some(boot));
+        assert_eq!(state.update_peer(presence(2, boot, 45000)), (true, false));
+        assert!(!request.is_cancelled());
+        assert_eq!(state.update_peer(presence(3, Uuid::new_v4(), 45000)), (true, true));
+        assert!(request.is_cancelled());
     }
 
     #[test]

@@ -1002,6 +1002,15 @@ async fn member_assist(
                     .iter()
                     .find(|m| m.slot != input.slot)
                     .context("尚无对机成员")?;
+                if input.has_member_collision_update() {
+                    ensure!(!registration.directory.closed && registration.directory.members.len() == 2,
+                        "成员碰撞需要有效的双机成员授权");
+                    let mut events = Vec::new();
+                    let result = r.assist.exchange_member_collision(&network, input, peer, &mut events);
+                    drop(registrations);
+                    for event in events { r.app.log_room_event(event); }
+                    return result;
+                }
                 if input.prediction_update().is_some() {
                     ensure!(
                         !registration.directory.closed && registration.directory.members.len() == 2,

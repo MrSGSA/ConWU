@@ -611,6 +611,11 @@ impl App {
                         self.logs.punch_summary(summary);
                     }
                 }
+                Event::CollisionWorker { text, summary } => {
+                    if Self::log_enabled("INFO", &self.db.read().unwrap().log_level) {
+                        self.logs.collision_worker(&text, summary);
+                    }
+                }
                 Event::PairRpc(fields) => {
                     if Self::log_enabled("INFO", &self.db.read().unwrap().log_level) {
                         self.logs.pair_rpc(fields);
