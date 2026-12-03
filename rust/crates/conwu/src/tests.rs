@@ -567,8 +567,10 @@ async fn create_with_entry(
     flows: bool,
     entry: Option<SocketAddr>,
 ) -> Result<String> {
-    let listen = port();
+    let listen_reservation = std::net::TcpListener::bind("0.0.0.0:0")?;
+    let listen = listen_reservation.local_addr()?.port();
     let source = port();
+    drop(listen_reservation);
     let mut settings = model::Settings::default();
     settings.path_selection = format!("{mode}-only");
     settings.stream_flow_lanes = flows;

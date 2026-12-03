@@ -318,10 +318,17 @@ pub fn public(ip: IpAddr) -> bool {
     }
 }
 pub async fn endpoint(text: &str) -> Result<Vec<SocketAddr>> {
-    resolve_endpoint(text, false).await
+    resolve_endpoint(text, EndpointLookup::General).await
 }
 
-async fn resolve_endpoint(text: &str, stun: bool) -> Result<Vec<SocketAddr>> {
+#[derive(PartialEq, Eq)]
+enum EndpointLookup {
+    General,
+    Stun,
+    StunFirstIpv4,
+}
+
+async fn resolve_endpoint(text: &str, lookup: EndpointLookup) -> Result<Vec<SocketAddr>> {
     let text = text
         .strip_prefix("tcp://")
         .or_else(|| text.strip_prefix("udp://"))
@@ -339,8 +346,14 @@ async fn resolve_endpoint(text: &str, stun: bool) -> Result<Vec<SocketAddr>> {
         .ok_or_else(|| anyhow::anyhow!("endpoint port missing"))?;
     let port = port.parse::<u16>()?;
     ensure!(port > 0 && !host.is_empty(), "endpoint host/port invalid");
-    let fresh = crate::dns::addresses(host);
-    let addresses = if stun {
+    let fresh = async {
+        if lookup == EndpointLookup::StunFirstIpv4 {
+            crate::dns::stun_ipv4_addresses(host).await
+        } else {
+            crate::dns::addresses(host).await
+        }
+    };
+    let addresses = if lookup != EndpointLookup::General {
         crate::dns::with_recent_ip(crate::dns::EndpointKind::TcpStun, host, port, async {
             Ok(fresh.await?.into_iter().filter(IpAddr::is_ipv4).collect())
         }).await?
@@ -947,7 +960,7 @@ async fn observe_tcp_impl(
             let addresses = match cached {
                 Some(addresses) => addresses,
                 None => {
-                    let addresses = resolve_endpoint(server, true).await.unwrap_or_default();
+                    let addresses = resolve_endpoint(server, EndpointLookup::Stun).await.unwrap_or_default();
                     if !addresses.is_empty() {
                         resolved.lock().unwrap().insert(index, addresses.clone());
                     }

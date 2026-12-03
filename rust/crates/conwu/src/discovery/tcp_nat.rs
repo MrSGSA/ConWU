@@ -1,14 +1,15 @@
 use super::{
-    TCP_OBSERVER_ATTEMPT, TcpObservation, ipv4_route::TcpIpv4Route, observe_tcp_before,
-    public, resolve_endpoint, stun_tcp, tcp_ipv4_route,
+    EndpointLookup, ObserverStage, ObserverTimeout, TCP_OBSERVER_ATTEMPT, TcpObservation, ipv4_route::TcpIpv4Route,
+    observe_tcp_before, public, resolve_endpoint, stun_tcp, tcp_ipv4_route,
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use tokio::time::{Instant, error::Elapsed, timeout, timeout_at};
+use tokio::time::{Instant, error::Elapsed, timeout_at};
 
 pub(crate) mod filter;
 mod pools;
@@ -74,8 +75,13 @@ fn valid(address: SocketAddrV4) -> bool {
 enum State {
     Observed,
     PrimaryUnavailable,
+    BudgetExhausted,
     RouteUnavailable,
+    RouteTimeout,
     RouteChanged,
+    ConnectTimeout,
+    ConnectRefused,
+    BindingTimeout,
     ObserverUnavailable,
     InvalidMapping,
     InvalidObserverPair,
@@ -218,13 +224,16 @@ impl Report {
         }
     }
 
-    async fn open_primary(&mut self) -> Option<(TcpIpv4Route, SocketAddrV4, TcpObservation)> {
+    async fn open_primary(&mut self, deadline: Instant) -> Option<(TcpIpv4Route, SocketAddrV4, TcpObservation)> {
         let target = self.primary.observer;
-        let Ok(route) = tcp_ipv4_route(target).await else {
-            self.primary.state = State::RouteUnavailable;
-            return None;
+        let route = match route_before(target, deadline).await {
+            Ok(route) => route,
+            Err(state) => {
+                self.primary.state = state;
+                return None;
+            }
         };
-        let primary = match open(SocketAddrV4::new(route.source, 0), target).await {
+        let primary = match open(SocketAddrV4::new(route.source, 0), target, deadline).await {
             Ok(primary) => primary,
             Err(state) => {
                 self.primary.state = state;
@@ -295,22 +304,37 @@ fn compare(
     }
 }
 
+async fn route_before(observer: SocketAddrV4, deadline: Instant) -> Result<TcpIpv4Route, State> {
+    timeout_at(deadline, tcp_ipv4_route(observer))
+        .await.map_err(|_| State::RouteTimeout)?
+        .map_err(|_| State::RouteUnavailable)
+}
+
 async fn check_route(observer: SocketAddrV4, route: TcpIpv4Route) -> Result<(), State> {
-    let current = tcp_ipv4_route(observer)
-        .await
-        .map_err(|_| State::RouteUnavailable)?;
-    if current == route {
+    if tcp_ipv4_route(observer).await.map_err(|_| State::RouteUnavailable)? == route {
         Ok(())
     } else {
         Err(State::RouteChanged)
     }
 }
 
-async fn open(local: SocketAddrV4, observer: SocketAddrV4) -> Result<TcpObservation, State> {
-    let deadline = Instant::now() + TCP_OBSERVER_ATTEMPT;
+async fn check_route_before(observer: SocketAddrV4, route: TcpIpv4Route, deadline: Instant) -> Result<(), State> {
+    timeout_at(deadline, check_route(observer, route)).await.map_err(|_| State::RouteTimeout)?
+}
+
+fn observer_failure(error: anyhow::Error) -> State {
+    match error.downcast_ref::<ObserverTimeout>().map(|timeout| timeout.stage) {
+        Some(ObserverStage::Connect) => State::ConnectTimeout,
+        Some(ObserverStage::Binding) => State::BindingTimeout,
+        _ if error.downcast_ref::<io::Error>().is_some_and(|io| io.kind() == io::ErrorKind::ConnectionRefused) => State::ConnectRefused,
+        _ => State::ObserverUnavailable,
+    }
+}
+
+async fn open(local: SocketAddrV4, observer: SocketAddrV4, deadline: Instant) -> Result<TcpObservation, State> {
     let observation = observe_tcp_before(local.into(), observer.into(), Some(deadline))
         .await
-        .map_err(|_| State::ObserverUnavailable)?;
+        .map_err(observer_failure)?;
     if observation.local.ip() != IpAddr::V4(*local.ip())
         || local.port() != 0 && observation.local.port() != local.port()
     {
@@ -319,11 +343,14 @@ async fn open(local: SocketAddrV4, observer: SocketAddrV4) -> Result<TcpObservat
     Ok(observation)
 }
 
-async fn measure_other(local: SocketAddrV4, observer: SocketAddrV4, route: TcpIpv4Route) -> Sample {
+async fn measure_other(local: SocketAddrV4, observer: SocketAddrV4, route: TcpIpv4Route, deadline: Instant) -> Sample {
     let measured = async {
-        check_route(observer, route).await?;
-        let observation = open(local, observer).await?;
-        check_route(observer, route).await?;
+        if Instant::now() >= deadline {
+            return Err(State::BudgetExhausted);
+        }
+        check_route_before(observer, route, deadline).await?;
+        let observation = open(local, observer, deadline).await?;
+        check_route_before(observer, route, deadline).await?;
         Ok(observation.mapped)
     }
     .await;
@@ -334,18 +361,28 @@ async fn measure_other(local: SocketAddrV4, observer: SocketAddrV4, route: TcpIp
 }
 
 async fn recheck_primary(
-    primary: &mut TcpObservation,
+    mut primary: TcpObservation,
+    local: SocketAddrV4,
     observer: SocketAddrV4,
     route: TcpIpv4Route,
+    deadline: Instant,
 ) -> Sample {
     let checked = async {
-        check_route(observer, route).await?;
-        let mapped = timeout(TCP_OBSERVER_ATTEMPT, stun_tcp(&mut primary.stream))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(State::ObserverUnavailable)?;
-        check_route(observer, route).await?;
+        check_route_before(observer, route, deadline).await?;
+        let mapped = match timeout_at(deadline, stun_tcp(&mut primary.stream)).await {
+            Ok(Ok(mapped)) => mapped,
+            Ok(Err(error)) if error.downcast_ref::<io::Error>().is_some_and(|io| matches!(
+                io.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected
+            )) => {
+                // Some public observers answer one Binding per TCP connection.
+                drop(primary);
+                open(local, observer, deadline).await?.mapped
+            }
+            Ok(Err(error)) => return Err(observer_failure(error)),
+            Err(_) => return Err(State::BindingTimeout),
+        };
+        check_route_before(observer, route, deadline).await?;
         Ok(mapped)
     }
     .await;
@@ -367,14 +404,14 @@ async fn measure(targets: Observers) -> Report {
         report.different_ip = Some(Sample::unavailable(other, State::InvalidObserverPair));
         return report;
     }
-    let Some((route, local, mut primary)) = report.open_primary().await else {
+    let Some((route, local, primary)) = report.open_primary(Instant::now() + TCP_OBSERVER_ATTEMPT).await else {
         return report;
     };
     for sample in [&mut report.same_ip, &mut report.different_ip]
         .into_iter()
         .flatten()
     {
-        *sample = measure_other(local, sample.observer, route).await;
+        *sample = measure_other(local, sample.observer, route, Instant::now() + TCP_OBSERVER_ATTEMPT).await;
     }
     if [report.same_ip, report.different_ip]
         .into_iter()
@@ -382,7 +419,7 @@ async fn measure(targets: Observers) -> Report {
         .any(|sample| sample.mapped.is_some())
     {
         // Keep the primary TCP lease live across the comparisons and verify it again.
-        report.primary_check = Some(recheck_primary(&mut primary, targets.primary, route).await);
+        report.primary_check = Some(recheck_primary(primary, local, targets.primary, route, Instant::now() + TCP_OBSERVER_ATTEMPT).await);
     }
     report
 }
@@ -428,27 +465,39 @@ pub(crate) async fn dual_ip_from_stun_list(
     }
     let mut tried = HashSet::new();
     let mut candidates = stream::iter(servers)
-        .map(|server| async move { alternate_addresses(primary, resolve_endpoint(server, true).await.unwrap_or_default()) })
-        .buffered(8)
+        .map(|server| async move {
+            let addresses = resolve_endpoint(server, EndpointLookup::StunFirstIpv4).await.unwrap_or_default();
+            alternate_addresses(primary, addresses)
+        })
+        .buffer_unordered(8)
         .flat_map(stream::iter)
         .filter(move |candidate| std::future::ready(tried.insert(*candidate)))
         .take(8)
         .boxed();
-    let Some(first) = timeout_at(deadline, candidates.next()).await? else {
+    let mut report = Report::new(Observers { primary, same_ip: None, different_ip: None });
+    let (first, lease) = tokio::join!(
+        timeout_at(deadline, candidates.next()),
+        report.open_primary(deadline.min(Instant::now() + TCP_OBSERVER_ATTEMPT)),
+    );
+    let Some(first) = first? else {
         return Ok(None);
     };
-    let mut report = Report::new(Observers { primary, same_ip: None, different_ip: Some(first) });
-    if let Some((route, local, mut lease)) = timeout_at(deadline, report.open_primary()).await? {
+    report.different_ip = Some(Sample::unavailable(first, State::PrimaryUnavailable));
+    if let Some((route, local, lease)) = lease {
         // A dead list entry must not consume all of the observation window.
         // Save enough time to recheck A on the same TCP connection after B replies.
-        let alternate_deadline = deadline - TCP_OBSERVER_ATTEMPT;
+        let recheck_budget = TCP_OBSERVER_ATTEMPT.min(deadline.saturating_duration_since(Instant::now()) / 2);
+        let alternate_deadline = deadline - recheck_budget;
         let mut candidate = first;
-        while let Ok(sample) = timeout_at(alternate_deadline, measure_other(local, candidate, route)).await {
+        loop {
+            let attempt_end = alternate_deadline.min(Instant::now() + TCP_OBSERVER_ATTEMPT);
+            let sample = measure_other(local, candidate, route, attempt_end).await;
             report.different_ip = Some(sample);
             if sample.mapped.is_some() {
-                report.primary_check = Some(timeout_at(deadline, recheck_primary(&mut lease, primary, route)).await?);
+                report.primary_check = Some(recheck_primary(lease, local, primary, route, deadline).await);
                 break;
             }
+            if Instant::now() >= alternate_deadline { break; }
             let Ok(Some(next)) = timeout_at(alternate_deadline, candidates.next()).await else {
                 break;
             };

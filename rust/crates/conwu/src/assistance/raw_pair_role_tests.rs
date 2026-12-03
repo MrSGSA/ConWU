@@ -195,6 +195,7 @@ impl Pair {
         if collision[0] {
             create[raw_collision::CAPABILITY] = json!(1);
             create[raw_collision::EXTENDED_CAPABILITY] = json!(1);
+            create[raw_collision::RECOVERY_CAPABILITY] = json!(1);
         }
         let host = service.request("create", &create, addresses[0])?;
         let room = host["Room"].as_str().unwrap().to_owned();
@@ -204,6 +205,7 @@ impl Pair {
         if collision[1] {
             join[raw_collision::CAPABILITY] = json!(1);
             join[raw_collision::EXTENDED_CAPABILITY] = json!(1);
+            join[raw_collision::RECOVERY_CAPABILITY] = json!(1);
         }
         let guest = service.request("join", &join, addresses[1])?;
         let guest = service.request(&room, &json!({"Token":guest["Token"],"ProbeHash":hash,
@@ -341,6 +343,50 @@ fn second_collision_opener_can_ack_after_the_old_host_port_changes() -> Result<(
         let withdrawn = pair.service.request(&pair.room, &json!({"Token":pair.guest["Token"],"Withdraw":true}), pair.addresses[1])?;
         assert_eq!(withdrawn["HostEndpoint"], "192.0.2.1:48100");
     }
+    Ok(())
+}
+
+#[test]
+fn first_collision_skips_to_host_opening_after_a_pending_endpoint_change() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind::{EdmSameIp, Eim};
+    use raw_collision::{Plan, Reason, Start, Update};
+
+    let pair = Pair::open_with_collision("phantun", [Some(1); 2], [true; 2])?;
+    assert!(raw_collision::recovery_enabled(&pair.host) && raw_collision::recovery_enabled(&pair.guest));
+    for (slot, mapping) in [Eim, EdmSameIp].into_iter().enumerate() {
+        pair.update(slot, &json!(PredictionUpdate {
+            round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
+            mapping_kind: Some(mapping), ..Default::default()
+        }))?;
+    }
+    {
+        let mut rooms = pair.service.rooms.lock().unwrap();
+        let room = rooms.get_mut(&pair.room).unwrap();
+        room.start = Some(Instant::now() - Duration::from_secs(45));
+        room.next_host_endpoint = Some("192.0.2.1:48100".into());
+        assert!(room.round_deadline().unwrap() - Instant::now() >= raw_collision::RECOVERY_BUDGET);
+    }
+    let invoke = |slot: usize, index, ack| {
+        let participant = [&pair.host, &pair.guest][slot];
+        pair.service.request(&pair.room, &json!({"Token":participant["Token"],"ProbeHash":participant["ProbeHash"],
+            (raw_collision::UPDATE):Update { round:pair.round, index, ack, timing:None }}), pair.addresses[slot])
+    };
+    for slot in 0..2 {
+        let first = invoke(slot, 0, None).unwrap_err();
+        assert_eq!(first.downcast_ref::<Reason>(), Some(&Reason::EndpointChanging));
+        let (local, peer) = if slot == 0 { (Eim, EdmSameIp) } else { (EdmSameIp, Eim) };
+        let plan = Plan::first_pair(slot as u8, local, peer).unwrap();
+        assert_eq!(plan.round(1, false).unwrap().opener, 1);
+        assert_eq!(plan.round(1, true).unwrap().opener, 0);
+    }
+    assert!(invoke(0, 1, None)?["RawCollision"].is_null());
+    let offer: Start = serde_json::from_value(invoke(1, 1, None)?["RawCollision"].clone())?;
+    assert!(!offer.armed);
+    assert_eq!(invoke(0, 1, Some(offer.id))?["RawCollision"]["Armed"], false);
+    let armed = invoke(1, 1, Some(offer.id))?;
+    assert_eq!(armed["RawCollision"]["Armed"], true);
+    assert_eq!(armed["Round"], json!(pair.round));
+    assert_eq!(armed["HostEndpoint"], pair.host["HostEndpoint"]);
     Ok(())
 }
 

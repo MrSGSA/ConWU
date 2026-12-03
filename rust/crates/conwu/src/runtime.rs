@@ -2087,6 +2087,7 @@ impl Engine {
             if crate::assistance::raw_collision::supported(mode) {
                 create[crate::assistance::raw_collision::CAPABILITY] = json!(1);
                 create[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
+                create[crate::assistance::raw_collision::RECOVERY_CAPABILITY] = json!(1);
             }
         }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
@@ -3653,6 +3654,7 @@ impl Engine {
                 if crate::assistance::raw_collision::supported(&code.mode) {
                     input[crate::assistance::raw_collision::CAPABILITY] = json!(1);
                     input[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
+                    input[crate::assistance::raw_collision::RECOVERY_CAPABILITY] = json!(1);
                 }
             }
             input[crate::assistance::FORECAST_CAPABILITY] = json!(1);
@@ -4237,6 +4239,7 @@ impl Engine {
                                     "RawPairRoles",
                                     crate::assistance::raw_collision::CAPABILITY,
                                     crate::assistance::raw_collision::EXTENDED_CAPABILITY,
+                                    crate::assistance::raw_collision::RECOVERY_CAPABILITY,
                                     "ProbePlan",
                                     "ProbeHash"
                                 ]

@@ -310,6 +310,7 @@ struct Participant {
     forecast_barrier_v1: bool,
     raw_collision_sync: bool,
     raw_collision_extended: bool,
+    raw_collision_recovery: bool,
     direct_paths: Option<DirectPaths>,
 }
 
@@ -444,6 +445,11 @@ impl Room {
     fn raw_collision_extended(&self) -> bool {
         self.raw_collision_sync() && self.owner.raw_collision_extended
             && self.guest.as_ref().is_some_and(|guest| guest.raw_collision_extended)
+    }
+
+    fn raw_collision_recovery(&self) -> bool {
+        self.raw_collision_extended() && self.owner.raw_collision_recovery
+            && self.guest.as_ref().is_some_and(|guest| guest.raw_collision_recovery)
     }
 
     fn prediction_window(&self) -> Option<Duration> {
@@ -681,6 +687,7 @@ impl Assist {
                     forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
                     raw_collision_sync: input[raw_collision::CAPABILITY] == 1,
                     raw_collision_extended: input[raw_collision::EXTENDED_CAPABILITY] == 1,
+                    raw_collision_recovery: input[raw_collision::RECOVERY_CAPABILITY] == 1,
                     direct_paths: paths,
                 },
                 guest: None,
@@ -769,6 +776,7 @@ impl Assist {
                     forecast_barrier_v1: input[FORECAST_CAPABILITY].as_u64() == Some(1),
                     raw_collision_sync: input[raw_collision::CAPABILITY] == 1,
                     raw_collision_extended: input[raw_collision::EXTENDED_CAPABILITY] == 1,
+                    raw_collision_recovery: input[raw_collision::RECOVERY_CAPABILITY] == 1,
                     direct_paths: paths,
                 });
                 r.generation = conwu_core::id();
@@ -887,6 +895,10 @@ impl Assist {
             timing.ack_lead_ms = request.ack.and_then(|ack| r.collision.ack_arrival(request.index, ack, now));
             timing.wakeup_late_ms = None;
             let previously_acked = r.collision.acknowledgement(request.index, slot).is_some();
+            let index = request.index;
+            let completion = input.get(raw_collision::COMPLETE).map(|value| {
+                serde_json::from_value::<raw_collision::Completion>(value.clone())
+            }).transpose()?;
             let outcome = (|| {
                 ensure!(r.raw_collision_sync() && input.get("RawPairRoleUpdate").is_none()
                     && input.get("PredictionUpdate").is_none()
@@ -897,13 +909,26 @@ impl Assist {
                     .ok_or_else(|| Reason::RoundDeadline.expired())?;
                 let plan = r.prediction.as_ref().and_then(port_prediction::RoomPrediction::collision_plan)
                     .ok_or_else(|| Reason::RolesPending.expired())?;
-                let subround = plan.rounds.get(request.index).ok_or_else(|| Reason::InvalidIndex.expired())?;
+                let subround = plan.round(index, r.collision.first_skipped()).ok_or_else(|| Reason::InvalidIndex.expired())?;
+                let recovery = r.raw_collision_recovery();
+                if recovery && index == 0 && subround.opener != 0 && r.next_host_endpoint.is_some()
+                    && end.saturating_duration_since(now) >= raw_collision::RECOVERY_BUDGET
+                {
+                    r.collision.skip_first();
+                }
+                if let Some(completion) = completion {
+                    ensure!(recovery, Reason::ContextMismatch.expired());
+                    let id = request.ack.ok_or_else(|| Reason::ScheduleMissing.expired())?;
+                    let settlement = r.collision.complete(slot, index, id, completion, now, end)?;
+                    return Ok((None, false, Some(settlement)));
+                }
                 // The host's opener uses temporary ports and only needs its peer's registered endpoint.
                 ensure!(r.next_host_endpoint.is_none() || subround.opener == 0, Reason::EndpointChanging.expired());
                 let extended = r.raw_collision_extended();
-                r.collision.update_with_timing(slot, request, now, end, extended)
+                let (start, scheduled) = r.collision.update_with_timing(slot, request, now, end, extended, recovery)?;
+                Ok((start, scheduled, None))
             })();
-            let (start, scheduled) = match outcome {
+            let (start, scheduled, settlement) = match outcome {
                 Ok(value) => value,
                 Err(error) => {
                     if let Some(reason) = error.downcast_ref::<Reason>() {
@@ -918,8 +943,9 @@ impl Assist {
                 timing.ack_lead_ms = start.ack_lead_ms;
                 if scheduled {
                     timing.reason = Reason::Scheduled;
+                    let retry = if r.collision.is_retry(index) { " retry=true" } else { "" };
                     events.push(r.collision_event(
-                        &format!("collision_scheduled index={} collision={}", start.index + 1, start.id), owner, &timing));
+                        &format!("collision_scheduled index={} collision={}{retry}", start.index + 1, start.id), owner, &timing));
                 } else if start.ack_lead_ms.is_some() && !previously_acked {
                     let stage = if start.armed { "collision_armed" } else { "collision_ack_received" };
                     timing.reason = if start.armed { Reason::Armed } else { Reason::AckReceived };
@@ -929,6 +955,9 @@ impl Assist {
             let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
             let mut response = room_state(&key, r, participant);
             response["RawCollision"] = json!(start);
+            if let Some(settlement) = settlement {
+                response["RawCollisionSettlement"] = json!(settlement);
+            }
             return Ok(response);
         }
         let raw_update = input.get("RawPairRoleUpdate");
@@ -1328,6 +1357,9 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
     }
     if r.raw_collision_extended() {
         state[raw_collision::EXTENDED_CAPABILITY] = json!(1);
+    }
+    if r.raw_collision_recovery() {
+        state[raw_collision::RECOVERY_CAPABILITY] = json!(1);
     }
     if r.requires_host_ack() {
         state["HostAckV1"] = json!(1);

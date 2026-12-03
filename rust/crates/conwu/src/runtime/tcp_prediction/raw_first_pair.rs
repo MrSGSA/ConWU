@@ -184,7 +184,7 @@ impl Engine {
                     };
                     if plan.directed {
                         trace.stage("collision_direct_eim_edm");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan, &collision_lease).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan, &collision_lease, round_deadline).await;
                     }
                     if plan.dual_edm {
                         trace.stage("collision_dual_edm_fallback");
@@ -213,7 +213,7 @@ impl Engine {
                     let fallback = registered.is_err() || collision_sync && matches!(&registered, Ok(None));
                     if fallback && let Some(plan) = &collision_plan && !stop.is_cancelled() {
                         trace.stage("collision_fallback_after_registered");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease, round_deadline).await;
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
@@ -265,7 +265,7 @@ impl Engine {
                 }
                 if let Some(plan) = &collision_plan && !stop.is_cancelled() {
                     trace.stage("collision_fallback_after_prediction");
-                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease).await;
+                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease, round_deadline).await;
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
                     trace.stop_dual_prediction();
@@ -301,6 +301,8 @@ impl Engine {
             trace.error(error);
             trace.close(if error.is::<DualEdmCollisionExhausted>() {
                 "collision_exhausted"
+            } else if error.downcast_ref::<raw_collision::Reason>().is_some_and(|reason| reason.subround_failure()) {
+                "collision_sync_failed"
             } else if error.is::<RawRoundExpired>() {
                 "round_expired"
             } else {
@@ -320,7 +322,10 @@ impl Engine {
         mut receiver: Option<&mut CandidateReceiver>,
         plan: &raw_collision::Plan,
         lease: &CollisionLease,
+        round_deadline: time::Instant,
     ) -> Result<Option<Selected>> {
+        use raw_collision::{Completion, Reason, Settlement};
+
         enum Carrier {
             Sprayer(crate::raw::Control),
             Opener(CandidateReceiver),
@@ -331,8 +336,11 @@ impl Engine {
         let (path, target, trace, stop) = (session.path, session.target, &session.trace, session.stop);
         let rounds = &plan.rounds;
         let synchronized = raw_collision::enabled(state);
+        let recovering = raw_collision::recovery_enabled(state);
         let mut tried_bridges = std::collections::HashSet::<SocketAddr>::new();
-        for (idx, round_plan) in rounds.iter().enumerate() {
+        let mut idx = 0;
+        let mut host_opens_second = false;
+        while let Some(round_plan) = plan.round(idx, host_opens_second) {
             if stop.is_cancelled() { return Ok(None); }
             let is_sprayer = round_plan.sprayer == slot;
             lease.host_opener.store(!is_sprayer && matches!(side, Participant::Host(_)), Ordering::Relaxed);
@@ -353,8 +361,19 @@ impl Engine {
             };
             let (sub_round, start) = if synchronized {
                 trace.stage("collision_wait_peer");
-                session.client.wait_raw_collision(state, session.round, idx,
-                    |timing| trace.collision_timing(timing)).await?
+                match session.client.wait_raw_collision(state, session.round, idx,
+                    |timing| trace.collision_timing(timing)).await
+                {
+                    Err(error) if recovering && idx == 0 && rounds.len() > 1
+                        && error.downcast_ref::<Reason>() == Some(&Reason::EndpointChanging)
+                        && round_deadline.saturating_duration_since(time::Instant::now()) >= raw_collision::RECOVERY_BUDGET => {
+                        trace.stage("collision_first_subround_skipped");
+                        host_opens_second = true;
+                        idx += 1;
+                        continue;
+                    }
+                    result => result?,
+                }
             } else { (Uuid::new_v4(), time::Instant::now()) };
             let collision = CollisionPath { round: session.round, subround: sub_round, index: idx };
             let subround_end = || if synchronized { start + raw_collision::ACTIVE_WINDOW }
@@ -452,7 +471,22 @@ impl Engine {
                     }
                 }
             }
-            if idx + 1 < rounds.len() {
+            if recovering {
+                match session.client.finish_raw_collision(state, session.round, idx, sub_round, Completion::Finished).await? {
+                    Settlement::Retry => {
+                        trace.stage("collision_subround_rescheduled");
+                        tried_bridges.clear();
+                        continue;
+                    }
+                    Settlement::HostOpener => {
+                        trace.stage("collision_first_subround_skipped");
+                        host_opens_second = true;
+                    }
+                    _ => {}
+                }
+            }
+            idx += 1;
+            if idx < rounds.len() {
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(None),
                     _ = time::sleep(collision::COLLISION_ROUND_COOLDOWN) => {}

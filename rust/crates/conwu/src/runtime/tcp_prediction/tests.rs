@@ -8,25 +8,25 @@ use tokio::{net::TcpListener, sync::oneshot};
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
-#[tokio::test]
-async fn first_pair_selects_a_live_alternate_from_the_configured_stun_list() -> Result<()> {
+async fn reflect(listener: &TcpListener, mapped: SocketAddrV4, replies: usize) -> Result<SocketAddr> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn reflect(listener: TcpListener, mapped: SocketAddrV4, replies: usize) -> Result<SocketAddr> {
-        let (mut stream, source) = listener.accept().await?;
-        for _ in 0..replies {
-            let mut request = [0; 20];
-            stream.read_exact(&mut request).await?;
-            let mut response = request.to_vec();
-            response[..4].copy_from_slice(&[1, 1, 0, 12]);
-            response.extend_from_slice(&[0, 1, 0, 8, 0, 1]);
-            response.extend_from_slice(&mapped.port().to_be_bytes());
-            response.extend_from_slice(&mapped.ip().octets());
-            stream.write_all(&response).await?;
-        }
-        Ok(source)
+    let (mut stream, source) = listener.accept().await?;
+    for _ in 0..replies {
+        let mut request = [0; 20];
+        stream.read_exact(&mut request).await?;
+        let mut response = request.to_vec();
+        response[..4].copy_from_slice(&[1, 1, 0, 12]);
+        response.extend_from_slice(&[0, 1, 0, 8, 0, 1]);
+        response.extend_from_slice(&mapped.port().to_be_bytes());
+        response.extend_from_slice(&mapped.ip().octets());
+        stream.write_all(&response).await?;
     }
+    Ok(source)
+}
 
+#[tokio::test]
+async fn first_pair_selects_a_live_alternate_from_the_configured_stun_list() -> Result<()> {
     let primary = TcpListener::bind((LOCAL, 0)).await?;
     let alternate_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 2), primary.local_addr()?.port());
     let alternate = TcpListener::bind(alternate_address).await?;
@@ -46,8 +46,8 @@ async fn first_pair_selects_a_live_alternate_from_the_configured_stun_list() -> 
     let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
     let (first_source, second_source, (), mapping) = time::timeout(TEST_WAIT, async {
         tokio::try_join!(
-            reflect(primary, first_mapping, 2),
-            reflect(alternate, second_mapping, 1),
+            reflect(&primary, first_mapping, 2),
+            reflect(&alternate, second_mapping, 1),
             async {
                 drop(broken.accept().await?);
                 Ok(())
@@ -60,9 +60,70 @@ async fn first_pair_selects_a_live_alternate_from_the_configured_stun_list() -> 
     let summary = trace.snapshot();
     let observation = &summary["dual_ip_observation"];
     assert_eq!(observation["mapping"], "different_port");
+    for sample in ["primary", "alternate", "primaryCheck"] {
+        assert_eq!(observation[sample]["state"], "observed");
+    }
     assert_eq!(observation["alternate"]["observer"], alternate_address.to_string());
     assert_eq!(observation["primaryCheck"]["mapped"], first_mapping.to_string());
     assert_eq!(entry.triage_mapping(path, &primary_only, &stop, &trace).await, NatMappingKind::Unknown);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stun_list_rechecks_the_primary_on_the_same_local_port_after_eof() -> Result<()> {
+    let primary = TcpListener::bind((LOCAL, 0)).await?;
+    let SocketAddr::V4(primary_address) = primary.local_addr()? else { unreachable!() };
+    let alternate = TcpListener::bind((Ipv4Addr::new(127, 0, 1, 2), primary_address.port())).await?;
+    let servers = [primary_address.to_string(), alternate.local_addr()?.to_string()];
+    let mapped = "198.51.100.10:43000".parse()?;
+    let ((first, checked), second, observation) = time::timeout(TEST_WAIT, async {
+        tokio::try_join!(
+            async {
+                let first = reflect(&primary, mapped, 1).await?;
+                let checked = reflect(&primary, mapped, 1).await?;
+                Ok((first, checked))
+            },
+            reflect(&alternate, mapped, 1),
+            async { Ok(discovery::tcp_nat::dual_ip_from_stun_list(
+                primary_address, &servers, time::Instant::now() + WARMUP_WAIT / 2,
+            ).await?) },
+        )
+    }).await??;
+    assert_eq!(first, second);
+    assert_eq!(first, checked);
+    assert_eq!(observation.context("缺少双 IP 观测")?.mapping, DualIpMapping::Same);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stun_list_keeps_the_alternate_binding_timeout_at_the_shared_deadline() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let primary = TcpListener::bind((LOCAL, 0)).await?;
+    let SocketAddr::V4(primary_address) = primary.local_addr()? else { unreachable!() };
+    let alternate = TcpListener::bind((Ipv4Addr::new(127, 0, 1, 2), primary_address.port())).await?;
+    let servers = [primary_address.to_string(), alternate.local_addr()?.to_string()];
+    let mapped: SocketAddrV4 = "198.51.100.10:43000".parse()?;
+    let (source, alternate_source, observation) = time::timeout(TEST_WAIT, async {
+        tokio::try_join!(
+            reflect(&primary, mapped, 1),
+            async {
+                let (mut socket, source) = alternate.accept().await?;
+                let mut request = [0; 20];
+                socket.read_exact(&mut request).await?;
+                let mut drained = Vec::new();
+                let _ = socket.read_to_end(&mut drained).await;
+                Ok(source)
+            },
+            async { Ok(discovery::tcp_nat::dual_ip_from_stun_list(primary_address, &servers,
+                time::Instant::now() + discovery::TCP_OBSERVER_ATTEMPT + Duration::from_millis(800)).await?) },
+        )
+    }).await??;
+    assert_eq!(source, alternate_source);
+    let evidence = serde_json::to_value(observation.context("缺少双 IP 观测")?)?;
+    assert_eq!(evidence["primary"]["state"], "observed");
+    assert_eq!(evidence["alternate"]["state"], "binding_timeout");
+    assert!(evidence["primaryCheck"].is_null());
     Ok(())
 }
 

@@ -94,7 +94,7 @@ pub fn valid_host(name: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
 }
-async fn query(name: &str, kind: u16) -> Result<Vec<String>> {
+async fn query(name: &str, kind: u16, first_answer: bool) -> Result<Vec<String>> {
     ensure!(valid_host(name), "DNS 主机名无效");
     let mut queries: FuturesUnordered<BoxFuture<'_, Result<Vec<String>>>> = FuturesUnordered::new();
     if let Ok((config, _)) = read_system_conf() {
@@ -168,9 +168,13 @@ async fn query(name: &str, kind: u16) -> Result<Vec<String>> {
     tokio::pin!(deadline);
     loop {
         let result = tokio::select! { _ = &mut deadline => break, r = queries.next() => match r { Some(r) => r, None => break } };
-        if let Ok(records) = result {
+        if let Ok(mut records) = result {
             if records.len() > 32 || records.iter().map(String::len).sum::<usize>() > 8192 {
                 continue;
+            }
+            if first_answer {
+                records.retain(|address| address.parse::<std::net::Ipv4Addr>().is_ok());
+                if !records.is_empty() { return Ok(records); }
             }
             let mut seen = std::collections::HashSet::new();
             for value in records {
@@ -190,13 +194,13 @@ async fn query(name: &str, kind: u16) -> Result<Vec<String>> {
     Ok(records.into_iter().take(32).map(|(s, _)| s).collect())
 }
 pub async fn txt(name: &str) -> Result<Vec<String>> {
-    query(name, 16).await
+    query(name, 16, false).await
 }
 pub async fn addresses(name: &str) -> Result<Vec<IpAddr>> {
     if let Ok(ip) = name.parse() {
         return Ok(vec![ip]);
     }
-    let (v4, v6) = tokio::join!(query(name, 1), query(name, 28));
+    let (v4, v6) = tokio::join!(query(name, 1, false), query(name, 28, false));
     let result: Vec<_> = v4
         .unwrap_or_default()
         .into_iter()
@@ -205,6 +209,12 @@ pub async fn addresses(name: &str) -> Result<Vec<IpAddr>> {
         .collect();
     ensure!(!result.is_empty(), "DNS 未取得地址");
     Ok(result)
+}
+
+pub(crate) async fn stun_ipv4_addresses(name: &str) -> Result<Vec<IpAddr>> {
+    Ok(query(name, 1, true).await?.into_iter().filter_map(|address| {
+        address.parse::<std::net::Ipv4Addr>().ok().map(IpAddr::V4)
+    }).collect())
 }
 fn unquote(s: &str) -> String {
     let (mut text, mut quote) = (String::new(), false);

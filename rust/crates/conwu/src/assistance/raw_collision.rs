@@ -15,8 +15,10 @@ use uuid::Uuid;
 
 pub(crate) const CAPABILITY: &str = "RawCollisionSync";
 pub(crate) const EXTENDED_CAPABILITY: &str = "RawCollisionExtended";
+pub(crate) const RECOVERY_CAPABILITY: &str = "RawCollisionRecovery";
 pub(super) const UPDATE: &str = "RawCollisionUpdate";
 pub(super) const REPORT: &str = "RawCollisionReport";
+pub(super) const COMPLETE: &str = "RawCollisionComplete";
 pub(crate) const WINDOW: Duration = Duration::from_secs(7);
 pub(crate) const FINISH_GRACE: Duration = Duration::from_secs(1);
 // Reserve the two waits, coordination lead, cooldown, and helper startup/shutdown.
@@ -29,8 +31,10 @@ const START_LEAD: Duration = Duration::from_millis(2500);
 const ARM_LEAD: Duration = Duration::from_millis(100);
 const POLL: Duration = Duration::from_millis(300);
 const ACK_POLL: Duration = Duration::from_millis(100);
-const MAX_RTT: Duration = Duration::from_millis(800);
-const MAX_WAKE_LATENESS: Duration = Duration::from_millis(250);
+const MAX_RTT: Duration = Duration::from_millis(1800);
+const LEGACY_WAKE_LATENESS: Duration = Duration::from_millis(250);
+const MAX_WAKE_LATENESS: Duration = Duration::from_millis(1500);
+pub(crate) const RECOVERY_BUDGET: Duration = Duration::from_secs(15);
 pub(crate) const ACTIVE_WINDOW: Duration = EIM_SPRAY_DELAY.saturating_add(WINDOW);
 
 pub(crate) fn supported(mode: &str) -> bool {
@@ -39,6 +43,10 @@ pub(crate) fn supported(mode: &str) -> bool {
 
 pub(crate) fn enabled(state: &Value) -> bool {
     state[CAPABILITY] == 1 && raw_pair_roles(state) && state["Mode"].as_str().is_some_and(supported)
+}
+
+pub(crate) fn recovery_enabled(state: &Value) -> bool {
+    enabled(state) && state[RECOVERY_CAPABILITY] == 1
 }
 
 pub(crate) fn reserve(state: &Value) -> Duration {
@@ -67,6 +75,15 @@ impl Plan {
         };
         Some(Self { rounds, directed, dual_edm })
     }
+
+    pub(crate) fn round(&self, index: usize, host_opens_second: bool) -> Option<CollisionRound> {
+        let round = *self.rounds.get(index)?;
+        if index == 1 && host_opens_second {
+            Some(CollisionRound { sprayer: 1, opener: 0 })
+        } else {
+            Some(round)
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -84,6 +101,20 @@ pub(super) struct Update {
 pub(super) struct Report {
     pub round: Uuid,
     pub timing: Timing,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Completion {
+    Finished,
+    MissedStart,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    Waiting,
+    Advance,
+    Retry,
+    HostOpener,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,6 +178,10 @@ impl Reason {
                 | Self::InvalidStart
         )
     }
+
+    pub(crate) fn subround_failure(self) -> bool {
+        matches!(self, Self::EndpointChanging | Self::PeerAckTimeout | Self::StartElapsed | Self::WakeupLate)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -197,6 +232,8 @@ pub(super) struct Start {
     pub server_unix_ms: Option<i64>,
     #[serde(default)]
     pub ack_lead_ms: Option<i64>,
+    #[serde(default)]
+    pub late_milliseconds: u64,
 }
 
 impl Start {
@@ -216,6 +253,15 @@ impl Start {
         // Wall-clock offsets are diagnostic only. Asymmetric transit can still skew the estimate.
         Ok(received + lead)
     }
+
+    fn confirmed_start(&self, estimated: time::Instant, received: time::Instant) -> time::Instant {
+        if self.late_milliseconds == 0 {
+            estimated
+        } else {
+            let late = Duration::from_millis(self.late_milliseconds);
+            estimated.min(received.checked_sub(late).unwrap_or(received))
+        }
+    }
 }
 
 fn unix_ms() -> i64 {
@@ -225,11 +271,11 @@ fn unix_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn wakeup_lateness(start: time::Instant, now: time::Instant) -> (u64, Reason) {
+fn wakeup_lateness(start: time::Instant, now: time::Instant, grace: Duration) -> (u64, Reason) {
     let late = now.saturating_duration_since(start);
     (
         late.as_millis() as u64,
-        if late <= MAX_WAKE_LATENESS {
+        if late <= grace {
             Reason::Started
         } else {
             Reason::WakeupLate
@@ -257,6 +303,20 @@ struct Subround {
     start: Option<(Uuid, Instant)>,
     ack_leads: [Option<i64>; 2],
     reported: [bool; 2],
+    completed: [Option<Completion>; 2],
+    retried: Vec<Uuid>,
+    host_endpoint_changed: bool,
+}
+
+impl Subround {
+    fn reset_for_retry(&mut self, id: Uuid, ready: [bool; 2]) {
+        self.retried.push(id);
+        self.ready = ready;
+        self.start = None;
+        self.ack_leads = [None; 2];
+        self.reported = [false; 2];
+        self.completed = [None; 2];
+    }
 }
 
 #[derive(Default)]
@@ -273,7 +333,7 @@ impl Schedule {
         now: Instant,
         end: Instant,
     ) -> Result<(Option<Start>, bool)> {
-        self.update_with_timing(slot, request, now, end, true)
+        self.update_with_timing(slot, request, now, end, true, false)
     }
 
     pub(super) fn update_with_timing(
@@ -283,9 +343,12 @@ impl Schedule {
         now: Instant,
         end: Instant,
         extended: bool,
+        recovery: bool,
     ) -> Result<(Option<Start>, bool)> {
-        let (start_lead, arm_lead, response_grace) = if extended {
+        let (start_lead, arm_lead, response_grace) = if recovery {
             (START_LEAD, ARM_LEAD, MAX_WAKE_LATENESS)
+        } else if extended {
+            (START_LEAD, ARM_LEAD, LEGACY_WAKE_LATENESS)
         } else {
             (
                 Duration::from_secs(2),
@@ -298,7 +361,8 @@ impl Schedule {
         if index > 0 {
             let previous = &self.subrounds[index - 1];
             ensure!(
-                previous.armed()
+                previous.host_endpoint_changed && !previous.armed()
+                || previous.armed()
                     && previous
                         .start
                         .is_some_and(|(_, start)| now >= start + ACTIVE_WINDOW),
@@ -306,13 +370,28 @@ impl Schedule {
             );
         }
 
-        let repeats = (COLLISION_ROUNDS - index - 1) as u32;
+        let repeats = if recovery { 0 } else { (COLLISION_ROUNDS - index - 1) as u32 };
         let remaining = ACTIVE_WINDOW
             + FINISH_GRACE
             + (COLLISION_ROUND_COOLDOWN + start_lead + ACTIVE_WINDOW) * repeats;
         let row = &mut self.subrounds[index];
+        ensure!(!row.host_endpoint_changed, Reason::EndpointChanging.expired());
+        let stale_ack = request.ack.is_some_and(|ack| row.retried.contains(&ack));
+        if let Some(ack) = request.ack.filter(|_| !stale_ack) {
+            let (id, _) = row.start.ok_or_else(|| Reason::ScheduleMissing.expired())?;
+            ensure!(ack == id, Reason::ScheduleChanged.expired());
+        }
+        if recovery && !row.armed()
+            && let Some((id, start)) = row.start
+            && now + arm_lead > start
+            && end.saturating_duration_since(now) >= RECOVERY_BUDGET
+        {
+            // Both helpers already reached this barrier. A stale ACK can discover
+            // the replacement schedule, but cannot arm it.
+            row.reset_for_retry(id, [true; 2]);
+        }
         let mut scheduled = false;
-        if request.ack.is_none() && row.start.is_none() {
+        if row.start.is_none() && (request.ack.is_none() || row.ready == [true; 2]) {
             ensure!(
                 now + start_lead + remaining <= end,
                 Reason::RoundBudgetInsufficient.expired()
@@ -324,15 +403,14 @@ impl Schedule {
             }
         }
         let Some((id, start)) = row.start else {
-            ensure!(request.ack.is_none(), Reason::ScheduleMissing.expired());
+            ensure!(request.ack.is_none() || stale_ack, Reason::ScheduleMissing.expired());
             return Ok((None, false));
         };
         ensure!(
             start + remaining <= end,
             Reason::RoundBudgetInsufficient.expired()
         );
-        if let Some(ack) = request.ack {
-            ensure!(ack == id, Reason::ScheduleChanged.expired());
+        if request.ack == Some(id) {
             if row.ack_leads[slot].is_none() {
                 ensure!(now + arm_lead <= start, Reason::AckDeadline.expired());
                 row.ack_leads[slot] = Some(ack_lead_ms(start, now));
@@ -356,9 +434,48 @@ impl Schedule {
                 armed,
                 server_unix_ms: Some(unix_ms()),
                 ack_lead_ms: row.ack_leads[slot],
+                late_milliseconds: if recovery { now.saturating_duration_since(start).as_millis() as u64 } else { 0 },
             }),
             scheduled,
         ))
+    }
+
+    pub(super) fn first_skipped(&self) -> bool {
+        self.subrounds[0].host_endpoint_changed
+    }
+
+    pub(super) fn skip_first(&mut self) {
+        if self.subrounds[1].ready == [false; 2]
+            && self.subrounds[0].completed.iter().any(Option::is_none)
+        {
+            self.subrounds[0].host_endpoint_changed = true;
+        }
+    }
+
+    pub(super) fn is_retry(&self, index: usize) -> bool {
+        self.subrounds.get(index).is_some_and(|row| !row.retried.is_empty())
+    }
+
+    pub(super) fn complete(
+        &mut self, slot: usize, index: usize, id: Uuid, completion: Completion, now: Instant, end: Instant,
+    ) -> Result<Settlement> {
+        let row = self.subrounds.get_mut(index).ok_or_else(|| Reason::InvalidIndex.expired())?;
+        if row.retried.contains(&id) {
+            return Ok(Settlement::Retry);
+        }
+        ensure!(row.armed() && row.start.is_some_and(|(current, _)| id == current), Reason::ScheduleChanged.expired());
+        if row.host_endpoint_changed {
+            return Ok(Settlement::HostOpener);
+        }
+        row.completed[slot].get_or_insert(completion);
+        if row.completed.iter().any(Option::is_none) {
+            return Ok(Settlement::Waiting);
+        }
+        if row.completed.contains(&Some(Completion::MissedStart)) && end.saturating_duration_since(now) >= RECOVERY_BUDGET {
+            row.reset_for_retry(id, [false; 2]);
+            return Ok(Settlement::Retry);
+        }
+        Ok(Settlement::Advance)
     }
 
     pub(super) fn acknowledgement(&self, index: usize, slot: usize) -> Option<i64> {
@@ -400,22 +517,52 @@ impl Client {
         index: usize,
         mut record: impl FnMut(Timing),
     ) -> Result<(Uuid, time::Instant)> {
+        loop {
+            let mut timing = Timing::new(index);
+            record(timing);
+            let result = self.await_collision_start(state, round, &mut timing, &mut record).await;
+            if let Err(error) = &result
+                && let Some(reason) = error.downcast_ref::<Reason>()
+            {
+                timing.reason = *reason;
+            }
+            record(timing);
+            self.report_raw_collision(state, round, timing);
+            if recovery_enabled(state)
+                && matches!(timing.reason, Reason::StartElapsed | Reason::WakeupLate)
+                && let Some(id) = timing.collision
+            {
+                match self.finish_raw_collision(state, round, index, id, Completion::MissedStart).await? {
+                    Settlement::Retry => continue,
+                    Settlement::HostOpener => return Err(Reason::EndpointChanging.expired()),
+                    _ => {}
+                }
+            }
+            return result;
+        }
+    }
+
+    async fn await_collision_start(
+        &self, state: &Value, round: Uuid, timing: &mut Timing, mut record: impl FnMut(Timing),
+    ) -> Result<(Uuid, time::Instant)> {
         let room = state["Room"].as_str().context("配对房间编号缺失")?;
-        let mut timing = Timing::new(index);
-        record(timing);
-        let mut schedule = None;
-        let result = async { loop {
+        let recovery = recovery_enabled(state);
+        let grace = if recovery { MAX_WAKE_LATENESS } else { LEGACY_WAKE_LATENESS };
+        let index = timing.index;
+        let mut schedule: Option<(Uuid, time::Instant)> = None;
+        loop {
             let ack = schedule.map(|(id, _)| id);
-            let update = Update { round, index, ack, timing: timing.rtt_ms.map(|_| timing) };
+            let update = Update { round, index, ack, timing: timing.rtt_ms.map(|_| *timing) };
             let message =
                 json!({"Token":state["Token"], "ProbeHash":state["ProbeHash"], (UPDATE):update});
             let sent = time::Instant::now();
             let sent_wall = unix_ms();
             let response = match self.room(room, &message).await {
                 Ok(response) => response,
-                Err(error) if transient_signal(&error) => {
+                Err(error) if transient_signal(&error) || recovery
+                    && error.downcast_ref::<Reason>() == Some(&Reason::PreviousSubroundActive) => {
                     timing.reason = Reason::SignalingRetry;
-                    record(timing);
+                    record(*timing);
                     time::sleep(if schedule.is_some() { ACK_POLL } else { POLL }).await;
                     continue;
                 }
@@ -431,41 +578,58 @@ impl Client {
                 timing.reason = Reason::RoundChanged;
                 return Err(error);
             }
-            if !enabled(&response) { return Err(Reason::ContextMismatch.expired()); }
+            if !enabled(&response) || recovery_enabled(&response) != recovery {
+                return Err(Reason::ContextMismatch.expired());
+            }
             if !response["RawCollision"].is_null() {
                 timing.reason = Reason::InvalidReply;
                 let reply: Start = serde_json::from_value(response["RawCollision"].clone())?;
                 ensure!(
-                    reply.index == index && !reply.id.is_nil(),
+                    reply.index == index && !reply.id.is_nil()
+                        && reply.late_milliseconds <= grace.as_millis() as u64,
                     "碰撞子轮调度无效"
                 );
-                if let Some((id, start)) = schedule {
-                    ensure!(reply.id == id, Reason::ScheduleChanged.expired());
+                ensure!(recovery || schedule.is_none_or(|(id, _)| reply.id == id), Reason::ScheduleChanged.expired());
+                if let Some((id, start)) = schedule.filter(|(id, _)| reply.id == *id) {
                     timing.ack_lead_ms = reply.ack_lead_ms.or(timing.ack_lead_ms);
                     if reply.armed {
+                        let start = reply.confirmed_start(start, received);
                         timing.reason = Reason::WaitingForStart;
-                        record(timing);
+                        record(*timing);
                         time::sleep_until(start).await;
-                        let (late, reason) = wakeup_lateness(start, time::Instant::now());
+                        let (late, reason) = wakeup_lateness(start, time::Instant::now(), grace);
                         timing.wakeup_late_ms = Some(late);
                         timing.reason = reason;
                         ensure!(reason == Reason::Started, reason.expired());
                         return Ok((id, start));
                     }
                     timing.reason = Reason::WaitingForPeerAck;
-                        ensure!(received <= start + MAX_WAKE_LATENESS, Reason::PeerAckTimeout.expired());
+                    ensure!(recovery || received <= start + grace, Reason::PeerAckTimeout.expired());
                 } else {
+                    schedule = None;
                     let rtt = received - sent;
+                    if timing.collision != Some(reply.id) {
+                        *timing = Timing::new(index);
+                    }
                     timing.collision = Some(reply.id);
                     timing.rtt_ms = Some(rtt.as_millis() as u64);
                     timing.clock_offset_ms = reply.server_unix_ms.map(|server| {
                         server.saturating_sub(sent_wall.saturating_add((rtt / 2).as_millis() as i64))
                     });
-                    match reply.local_start(received, rtt) {
+                    let start = reply.local_start(received, rtt).or_else(|reason| {
+                        if recovery && reason == Reason::StartTooClose {
+                            // ACK against the coordinator's deadline even if this
+                            // sample estimates little time until the start.
+                            Ok(received + Duration::from_millis(reply.start_after_milliseconds).saturating_sub(rtt / 2))
+                        } else {
+                            Err(reason)
+                        }
+                    });
+                    match start {
                         Ok(start) => {
                             timing.reason = Reason::WaitingForPeerAck;
                             schedule = Some((reply.id, start));
-                            record(timing);
+                            record(*timing);
                             continue;
                         }
                         Err(reason) => {
@@ -475,19 +639,33 @@ impl Client {
                     }
                 }
             } else {
+                if recovery { schedule = None; }
                 timing.reason = Reason::WaitingForPeerReady;
             }
-            record(timing);
+            record(*timing);
             time::sleep(if schedule.is_some() { ACK_POLL } else { POLL }).await;
-        }}.await;
-        if let Err(error) = &result
-            && let Some(reason) = error.downcast_ref::<Reason>()
-        {
-            timing.reason = *reason;
         }
-        record(timing);
-        self.report_raw_collision(state, round, timing);
-        result
+    }
+
+    pub(crate) async fn finish_raw_collision(
+        &self, state: &Value, round: Uuid, index: usize, id: Uuid, completion: Completion,
+    ) -> Result<Settlement> {
+        let room = state["Room"].as_str().context("配对房间编号缺失")?;
+        let request = Update { round, index, ack: Some(id), timing: None };
+        let message = json!({"Token":state["Token"], "ProbeHash":state["ProbeHash"], (UPDATE):request, (COMPLETE):completion});
+        loop {
+            match self.room(room, &message).await {
+                Ok(response) => {
+                    check_room_prediction(state, &response, round)?;
+                    ensure!(recovery_enabled(&response), Reason::ContextMismatch.expired());
+                    let result = serde_json::from_value::<Settlement>(response["RawCollisionSettlement"].clone())?;
+                    if result != Settlement::Waiting { return Ok(result); }
+                }
+                Err(error) if transient_signal(&error) => {}
+                Err(error) => return Err(error),
+            }
+            time::sleep(POLL).await;
+        }
     }
 
     pub(crate) fn report_raw_collision(&self, state: &Value, round: Uuid, timing: Timing) {
@@ -667,7 +845,7 @@ mod tests {
                 .unwrap();
             assert!(late_reply.armed && late_reply.start_after_milliseconds == 0);
             assert_eq!(
-                wakeup_lateness(host_starts, late_host),
+                wakeup_lateness(host_starts, late_host, LEGACY_WAKE_LATENESS),
                 (120, Reason::Started)
             );
             assert!(late_host.into_std() + ACTIVE_WINDOW + FINISH_GRACE < end);
@@ -738,6 +916,85 @@ mod tests {
                 .update(1, update(1, None), now + START_LEAD + ACTIVE_WINDOW, end)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_arms_with_1200_ms_rtt_and_releases_a_500_ms_late_peer() -> Result<()> {
+        let round = Uuid::new_v4();
+        let mut schedule = Schedule::default();
+        let now = Instant::now();
+        let end = now + RESERVE;
+        let rtt = Duration::from_millis(1200);
+        let update = |ack| Update { round, index: 0, ack, timing: None };
+        schedule.update_with_timing(0, update(None), now, end, true, true)?;
+        let offer = schedule.update_with_timing(1, update(None), now, end, true, true)?.0.unwrap();
+        let host_sample = schedule.update_with_timing(0, update(None), now + POLL, end, true, true)?.0.unwrap();
+        let expected = time::Instant::from_std(now + START_LEAD);
+        assert_eq!(offer.local_start(time::Instant::from_std(now + rtt / 2), rtt)?, expected);
+        assert_eq!(host_sample.local_start(time::Instant::from_std(now + POLL + rtt / 2), rtt)?, expected);
+        let ack = Some(offer.id);
+        assert!(!schedule.update_with_timing(1, update(ack), now + rtt, end, true, true)?.0.unwrap().armed);
+        let armed = schedule.update_with_timing(0, update(ack), now + POLL + rtt, end, true, true)?.0.unwrap();
+        assert!(armed.armed);
+        assert_eq!(armed.confirmed_start(expected, time::Instant::from_std(now + POLL + rtt)), expected);
+        let wake = expected + Duration::from_millis(500);
+        let late = schedule.update_with_timing(1, update(ack), wake.into_std(), end, true, true)?.0.unwrap();
+        assert!(late.armed);
+        assert_eq!(late.start_after_milliseconds, 0);
+        assert_eq!(late.late_milliseconds, 500);
+        assert_eq!(wakeup_lateness(late.confirmed_start(expected, wake), wake, MAX_WAKE_LATENESS), (500, Reason::Started));
+        assert!(expected + ACTIVE_WINDOW - wake > Duration::from_millis(5500));
+        let too_late = now + START_LEAD + MAX_WAKE_LATENESS + Duration::from_millis(1);
+        let error = schedule.update_with_timing(1, update(ack), too_late, end, true, true).unwrap_err();
+        assert_eq!(error.downcast_ref::<Reason>(), Some(&Reason::StartElapsed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missed_ack_replaces_the_unarmed_schedule_without_reusing_an_ack() -> Result<()> {
+        let mut schedule = Schedule::default();
+        let round = Uuid::new_v4();
+        let now = Instant::now();
+        let end = now + RESERVE;
+        let ready = |ack| Update { round, index: 0, ack, timing: None };
+        schedule.update_with_timing(0, ready(None), now, end, true, true)?;
+        let first = schedule.update_with_timing(1, ready(None), now, end, true, true)?.0.unwrap();
+        schedule.update_with_timing(0, ready(Some(first.id)), now, end, true, true)?;
+        let missed = now + START_LEAD;
+        let (fresh, scheduled) = schedule.update_with_timing(1, ready(Some(first.id)), missed, end, true, true)?;
+        let fresh = fresh.unwrap();
+        assert!(scheduled && fresh.id != first.id && !fresh.armed);
+        let rediscovered = schedule.update_with_timing(0, ready(Some(first.id)), missed, end, true, true)?.0.unwrap();
+        assert_eq!(rediscovered.id, fresh.id);
+        assert_eq!(rediscovered.ack_lead_ms, None);
+        assert!(!schedule.update_with_timing(0, ready(Some(fresh.id)), missed, end, true, true)?.0.unwrap().armed);
+        assert!(schedule.update_with_timing(1, ready(Some(fresh.id)), missed, end, true, true)?.0.unwrap().armed);
+        Ok(())
+    }
+
+    #[test]
+    fn late_armed_retry_waits_for_the_other_carrier_to_finish() -> Result<()> {
+        let mut schedule = Schedule::default();
+        let round = Uuid::new_v4();
+        let now = Instant::now();
+        let end = now + RESERVE;
+        let ready = |ack| Update { round, index: 0, ack, timing: None };
+        schedule.update_with_timing(0, ready(None), now, end, true, true)?;
+        let first = schedule.update_with_timing(1, ready(None), now, end, true, true)?.0.unwrap();
+        for slot in 0..2 {
+            schedule.update_with_timing(slot, ready(Some(first.id)), now, end, true, true)?;
+        }
+        let missed = now + START_LEAD + MAX_WAKE_LATENESS + Duration::from_millis(1);
+        assert_eq!(schedule.complete(0, 0, first.id, Completion::MissedStart, missed, end)?, Settlement::Waiting);
+        let finished = now + START_LEAD + ACTIVE_WINDOW;
+        assert_eq!(schedule.complete(1, 0, first.id, Completion::Finished, finished, end)?, Settlement::Retry);
+        assert_eq!(schedule.complete(0, 0, first.id, Completion::MissedStart, finished, end)?, Settlement::Retry);
+        assert!(schedule.update_with_timing(0, ready(Some(first.id)), finished, end, true, true)?.0.is_none());
+        assert!(schedule.update_with_timing(1, ready(None), finished, end, true, true)?.0.is_none());
+        let fresh = schedule.update_with_timing(0, ready(None), finished, end, true, true)?.0.unwrap();
+        assert_ne!(fresh.id, first.id);
+        assert!(!fresh.armed);
         Ok(())
     }
 }
