@@ -1216,6 +1216,12 @@ impl App {
             let id = conwu_core::id();
             let cid = conwu_core::id();
             let mut settings = Settings::default();
+            let local_stun = action.get("tcpStun")
+                .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+                .transpose()?;
+            if let Some(servers) = &local_stun {
+                settings.tcp_stun.clone_from(servers);
+            }
             settings.path_selection = format!("{}-only", code.mode);
             let mut reserved = next
                 .networks
@@ -1225,6 +1231,7 @@ impl App {
             settings.listen_port = free_port(&reserved)?;
             reserved.push(settings.listen_port);
             settings.source_port = free_port(&reserved)?;
+            settings.validate()?;
             let requested = action["requestedVirtualIp"]
                 .as_str()
                 .unwrap_or("")
@@ -1257,7 +1264,7 @@ impl App {
             let retained = next.rejoin_credentials.last().cloned();
             self.commit(next)?;
             self.engine
-                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained);
+                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, local_stun);
             return Ok(Value::Null);
         }
         if kind == "resolve-entries" {

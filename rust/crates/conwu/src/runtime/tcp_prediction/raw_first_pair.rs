@@ -58,27 +58,27 @@ impl Engine {
     pub(super) async fn raw_first_pair_host(
         self: &Arc<Self>, id: &str, mode: &str, path: ObservedPath,
         observation: &tokio::sync::Mutex<Option<TcpObservation>>, client: &Client,
-        state: &Value, round: Uuid, peer: SocketAddr, stop: &CancellationToken,
+        state: &Value, round: Uuid, peer: SocketAddr, stun_servers: &[String], stop: &CancellationToken,
     ) -> Result<()> {
-        self.raw_first_pair(Participant::Host(id), mode, path, observation, client, state, round, peer, stop).await?;
+        self.raw_first_pair(Participant::Host(id), mode, path, observation, client, state, round, peer, stun_servers, stop).await?;
         Ok(())
     }
 
     pub(in crate::runtime) async fn raw_first_pair_guest(
         self: &Arc<Self>, id: &str, observed: &ClientObservation, request: &Request, client: &Client,
-        state: &Value, round: Uuid, peer: SocketAddr, stop: &CancellationToken,
+        state: &Value, round: Uuid, peer: SocketAddr, stun_servers: &[String], stop: &CancellationToken,
     ) -> Result<Selected> {
         let mode = state["Mode"].as_str().context("配对承载缺失")?;
         let path = ObservedPath::new(observed.local, observed.mapped, observed.observer)
             .context("原始承载首配缺少 IPv4 同源观察")?;
         self.raw_first_pair(Participant::Guest(id, observed, request), mode, path, observed.tcp_observation(),
-            client, state, round, peer, stop).await?.context(FirstContact::NoReply { mode: mode.into(), prediction: true })
+            client, state, round, peer, stun_servers, stop).await?.context(FirstContact::NoReply { mode: mode.into(), prediction: true })
     }
 
     async fn raw_first_pair(
         self: &Arc<Self>, side: Participant<'_>, mode: &str, path: ObservedPath,
         observation: &tokio::sync::Mutex<Option<TcpObservation>>, client: &Client,
-        state: &Value, round: Uuid, peer: SocketAddr, stop: &CancellationToken,
+        state: &Value, round: Uuid, peer: SocketAddr, stun_servers: &[String], stop: &CancellationToken,
     ) -> Result<Option<Selected>> {
         let guest = matches!(side, Participant::Guest(..));
         let (local_key, peer_key) = if guest { ("GuestEndpoint", "HostEndpoint") } else { ("HostEndpoint", "GuestEndpoint") };
@@ -90,8 +90,6 @@ impl Engine {
         let SocketAddr::V4(target) = peer else { anyhow::bail!("首配角色协商需要 IPv4 对端"); };
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
         let id = match side { Participant::Host(id) | Participant::Guest(id, ..) => id };
-        let configured_observer = self.current(id).and_then(|network|
-            network.config.read().unwrap().settings.tcp_nat_observer(path.observer));
         let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode).for_network(id);
         trace.paths(state.get("LocalPathSummary"));
         let mut log = RoundLog::new(trace.clone(), &self.events);
@@ -137,9 +135,8 @@ impl Engine {
                 };
                 trace.stage("warmup");
                 let collision_capable = raw_collision::supported(mode);
-                let observer = client.room_tcp_observers(state, path.observer);
                 let local_mapping = if collision_capable {
-                    entry.triage_mapping(path, observer, configured_observer, stop, &trace).await
+                    entry.triage_mapping(path, stun_servers, stop, &trace).await
                 } else {
                     NatMappingKind::Unknown
                 };
@@ -148,12 +145,10 @@ impl Engine {
                     anyhow::bail!("双 IP STUN 检测到跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
                 }
                 let skip_warmup = collision_capable && matches!(local_mapping, NatMappingKind::Eim | NatMappingKind::EdmSameIp);
-                let peer_observer = peer_pool_observer(
-                    configured_observer.filter(|alternate| alternate.ip() == target.ip()), observer, target);
                 let estimate = if skip_warmup {
                     None
                 } else {
-                    entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?
+                    entry.estimate(path, stop, Some(&trace), stun_servers, Some(target)).await?
                 };
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
@@ -545,6 +540,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
     let running = super::tests::install_peer_with_listener(&host, profile, true, "tcp").await?;
     let id = running.config.read().unwrap().id.clone();
     let room = Host::new("建网端", None)?;
+    let local_stun = ["192.0.2.42:3478".to_owned()];
     let host_endpoint: SocketAddr = "198.51.100.1:45000".parse()?;
     let guest_endpoint: SocketAddr = "192.0.2.1:45001".parse()?;
     let target = DirectCode { endpoint: host_endpoint, mode: mode.into(), room: room.ticket.code.clone(), punch: true, coordinator: true };
@@ -642,6 +638,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
                 assert_eq!(id, guest_id);
                 assert_eq!(profile.pair.mode, mode);
                 assert_eq!(settings.path_selection, format!("{mode}-only"));
+                assert_eq!(settings.tcp_stun, local_stun);
                 let mut config = running.config.read().unwrap().as_ref().clone();
                 config.id = id.clone();
                 config.created_here = false;
@@ -661,7 +658,8 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
             let _finished = guest_finished.drop_guard();
             guest.engine.finish_guest_pair(GuestPair {
                 id: &guest_id, target: &target, key: &key, node_private: &guest_private, rejoin_digest: None,
-                coordinated: true, collision: Some(path), stream_peer: None, observation: None, stop: &probe_stop,
+                coordinated: true, collision: Some(path), stream_peer: None, observation: None,
+                stun_override: Some(&local_stun), stop: &probe_stop,
             }, pipe, ticket).await
         };
         let (_, peer, ()) = tokio::try_join!(approve, install, finish)?;

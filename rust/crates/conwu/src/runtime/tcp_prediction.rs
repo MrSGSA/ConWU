@@ -332,15 +332,9 @@ struct TargetPools {
 }
 
 struct CachedDualIp {
-    alternate: SocketAddrV4,
+    servers: Vec<String>,
     measured: time::Instant,
-    result: DualIpCheck,
-}
-
-// An observer advertised by the coordinator can supply peer-specific evidence
-// only for its exact destination; retain the existing manual override separately.
-fn peer_pool_observer(configured: Option<SocketAddrV4>, room: Option<SocketAddrV4>, peer: SocketAddrV4) -> Option<SocketAddrV4> {
-    configured.or(room.filter(|address| *address == peer))
+    result: Option<DualIpCheck>,
 }
 
 impl Cache {
@@ -439,11 +433,48 @@ impl CachedEgress {
         Ok(anchors)
     }
 
+    async fn observe_dual_ip(
+        &self,
+        primary: SocketAddrV4,
+        servers: &[String],
+        deadline: time::Instant,
+        measure_pools: bool,
+    ) -> std::result::Result<Option<DualIpCheck>, time::error::Elapsed> {
+        if servers.len() < 2 {
+            return Ok(None);
+        }
+        let mut cached = time::timeout_at(deadline, self.dual_ip.lock()).await?;
+        if cached.as_ref().is_none_or(|saved| {
+            let ttl = if saved.result.as_ref().is_some_and(|result| result.mapping != DualIpMapping::Unknown) {
+                TARGET_POOL_RECHECK
+            } else {
+                WARMUP_WAIT
+            };
+            saved.servers != servers || saved.measured.elapsed() >= ttl
+        }) {
+            let observed = discovery::tcp_nat::dual_ip_from_stun_list(primary, servers, deadline).await;
+            *cached = Some(CachedDualIp {
+                servers: servers.to_vec(),
+                measured: time::Instant::now(),
+                result: observed.as_ref().ok().cloned().flatten(),
+            });
+            observed?;
+        }
+        let result = &mut cached.as_mut().expect("initialized observation cache").result;
+        if measure_pools && let Some(result) = result {
+            let alternate = result.alternate();
+            result.supplement_pools(self.key.interface, self.key.local, self.key.public, deadline, async {
+                let pools = self.measure_target_pools(primary, alternate).await;
+                (pools.classification, pools.samples)
+            }).await;
+        }
+        Ok(result.clone())
+    }
+
     async fn triage_mapping(
         &self,
         path: ObservedPath,
-        advertised: Option<SocketAddrV4>,
-        configured: Option<SocketAddrV4>,
+        servers: &[String],
         stop: &CancellationToken,
         trace: &Trace,
     ) -> NatMappingKind {
@@ -451,26 +482,15 @@ impl CachedEgress {
             trace.stage("dual_ip_direct_public");
             return NatMappingKind::Eim;
         }
-        let Some(observer) = advertised.or(configured) else {
-            trace.stage("dual_ip_observer_unavailable");
-            return NatMappingKind::Unknown;
-        };
         let deadline = time::Instant::now() + WARMUP_WAIT / 2;
-        let check = async {
-            let mut cached = time::timeout_at(deadline, self.dual_ip.lock()).await?;
-            if cached.as_ref().is_none_or(|saved| saved.alternate != observer || saved.measured.elapsed() >= TARGET_POOL_RECHECK) {
-                let result = time::timeout_at(deadline, discovery::tcp_nat::dual_ip_check(path.observer, observer)).await?;
-                *cached = Some(CachedDualIp { alternate: observer, measured: time::Instant::now(), result });
-            }
-            Ok::<_, time::error::Elapsed>(cached.as_ref().unwrap().result.clone())
-        };
+        let check = self.observe_dual_ip(path.observer, servers, deadline, false);
         let observed = tokio::select! {
             _ = stop.cancelled() => return NatMappingKind::Unknown,
             _ = self.retired.cancelled() => return NatMappingKind::Unknown,
             result = check => result,
         };
         match observed {
-            Ok(result) => {
+            Ok(Some(result)) => {
                 let current = result.confirms_egress(self.key.interface, self.key.local, self.key.public);
                 let mapping = if current {
                     match result.mapping {
@@ -484,6 +504,10 @@ impl CachedEgress {
                 };
                 trace.dual_ip(result);
                 mapping
+            }
+            Ok(None) => {
+                trace.stage("dual_ip_observer_unavailable");
+                NatMappingKind::Unknown
             }
             Err(_) => {
                 trace.stage("dual_ip_check_timeout");
@@ -510,8 +534,8 @@ impl CachedEgress {
         path: ObservedPath,
         stop: &CancellationToken,
         trace: Option<&Trace>,
-        alternate: Option<SocketAddrV4>,
-        room_observer: Option<SocketAddrV4>,
+        stun_servers: &[String],
+        peer: Option<SocketAddrV4>,
     ) -> Result<Option<Estimate>> {
         // A directly addressable source can participate as the active dialer.
         if path.local == path.mapped {
@@ -520,35 +544,21 @@ impl CachedEgress {
         }
         let began = time::Instant::now();
         let mut deadline = began + WARMUP_WAIT;
-        if let Some(observer) = room_observer {
+        if stun_servers.len() >= 2 {
             // Basic and optional observations share the first half of the existing budget.
             let check_deadline = began + WARMUP_WAIT / 2;
-            let check = async {
-                let mut cached = time::timeout_at(check_deadline, self.dual_ip.lock()).await?;
-                if cached.as_ref().is_none_or(|saved|
-                    saved.alternate != observer || saved.measured.elapsed() >= TARGET_POOL_RECHECK) {
-                    let result = time::timeout_at(check_deadline,
-                        discovery::tcp_nat::dual_ip_check(path.observer, observer)).await?;
-                    *cached = Some(CachedDualIp { alternate: observer, measured: time::Instant::now(), result });
-                }
-                let saved = cached.as_mut().expect("initialized observation");
-                saved.result.supplement_pools(self.key.interface, self.key.local, self.key.public, check_deadline, async {
-                    let pools = self.measure_target_pools(path.observer, observer).await;
-                    (pools.classification, pools.samples)
-                }).await;
-                Ok::<_, time::error::Elapsed>(saved.result.clone())
-            };
+            let check = self.observe_dual_ip(path.observer, stun_servers, check_deadline, true);
             let observation = tokio::select! {
                 _ = stop.cancelled() => return Ok(None),
                 _ = self.retired.cancelled() => return Ok(None),
                 result = check => result,
             };
             match observation {
-                Ok(result) => {
+                Ok(Some(result)) => {
                     let current = result.confirms_egress(self.key.interface, self.key.local, self.key.public);
                     let changed = current && result.recommend_ipv6;
                     let peer_pools = result.classified_pool()
-                        .filter(|_| current && alternate == Some(observer));
+                        .filter(|_| current && peer == Some(result.alternate()));
                     if let Some(trace) = trace { trace.dual_ip(result); }
                     if changed {
                         // The observation invalidates reuse of A's public address as
@@ -561,22 +571,8 @@ impl CachedEgress {
                         return Ok(None);
                     }
                 }
+                Ok(None) => if let Some(trace) = trace { trace.stage("dual_ip_observer_unavailable"); },
                 Err(_) => if let Some(trace) = trace { trace.stage("dual_ip_check_timeout"); },
-            }
-        }
-        if let Some(alternate) = alternate.filter(|addr| Some(*addr) != room_observer) {
-            let result = tokio::select! {
-                _ = stop.cancelled() => return Ok(None),
-                _ = self.retired.cancelled() => return Ok(None),
-                result = time::timeout_at(deadline, self.measure_target_pools(path.observer, alternate)) => result,
-            };
-            if let Ok(pools) = result
-                && pools.classification != "unknown"
-            {
-                if let Some(trace) = trace {
-                    trace.block_prediction(pools.classification, pools.samples);
-                }
-                return Ok(None);
             }
         }
         let Ok(mut profile) = time::timeout_at(deadline, self.profile.lock()).await else {
@@ -1907,7 +1903,7 @@ impl Engine {
         let result = tokio::select! {
             _ = stop.cancelled() => return,
             _ = entry.retired.cancelled() => return,
-            result = entry.estimate(path, stop, None, None, None) => result,
+            result = entry.estimate(path, stop, None, &[], None) => result,
         };
         if result.is_err_and(|error| error.is::<ExitChanged>()) {
             self.tcp_prediction.retire(&entry);
@@ -1953,7 +1949,7 @@ impl Engine {
             };
             let mapping = (mode == "faketcp").then(|| self.faketcp_receiver(path.local.port())).transpose()?;
             let observation = mapping.as_ref().map_or(&running.tcp_observation, |m| m.observation());
-            self.raw_first_pair_host(id, mode, path, observation, client, state, round, peer, stop).await?;
+            self.raw_first_pair_host(id, mode, path, observation, client, state, round, peer, &n.settings.tcp_stun, stop).await?;
             return Ok(());
         }
         if agreed.is_some() && path.is_none() {
@@ -2085,7 +2081,7 @@ impl Engine {
         let RawPunch { path, stop, trace, .. } = punch;
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let sample = async {
-            let estimate = entry.estimate(path, stop, Some(trace), None, None).await?;
+            let estimate = entry.estimate(path, stop, Some(trace), &[], None).await?;
             let (ports, tail) = punch.candidates(self, &entry, estimate.as_ref(), registered).await?;
             ensure!(!ports.is_empty(), "{}", if estimate.is_none() {
                 "TCP STUN 热身缺少足够的有效锚点样本"
@@ -2113,7 +2109,7 @@ impl Engine {
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let sample = async {
             if path.local == path.mapped { return Ok(None); }
-            let estimate = entry.estimate(path, stop, None, None, None).await?;
+            let estimate = entry.estimate(path, stop, None, &[], None).await?;
             // Only the head observation is ordered with respect to the native SYN.
             // The helper's control acknowledgement alone cannot timestamp a tail anchor.
             let local = SocketAddrV4::new(*path.local.ip(), 0);
@@ -2165,6 +2161,7 @@ impl Engine {
         observation: &tokio::sync::Mutex<Option<TcpObservation>>,
         target: SocketAddr,
         round: Uuid,
+        stun_servers: &[String],
         stop: &CancellationToken,
     ) -> Result<Option<TcpStream>> {
         let SocketAddr::V4(target) = target else { return Ok(None) };
@@ -2178,8 +2175,6 @@ impl Engine {
             trace.close("egress_failed");
         })?;
         let entry = self.tcp_prediction.entry(egress);
-        let alternate = self.current(id).and_then(|network|
-            network.config.read().unwrap().settings.tcp_nat_alternate(path.observer, *target.ip()));
         let session = Session {
             trace: trace.clone(),
             components: &self.components,
@@ -2198,9 +2193,7 @@ impl Engine {
             _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(None); },
             result = async {
                 trace.stage("warmup");
-                let observer = client.room_tcp_observers(state, path.observer);
-                let peer_observer = peer_pool_observer(alternate, observer, target);
-                let estimate = entry.estimate(path, stop, Some(&trace), peer_observer, observer).await?;
+                let estimate = entry.estimate(path, stop, Some(&trace), stun_servers, Some(target)).await?;
                 session.enable_dual(estimate.as_ref()).run(estimate).await
             } => result,
         };
@@ -2242,7 +2235,6 @@ impl Engine {
         };
         let profile = network.profile.as_ref().context("TCP 预测成员身份缺失")?;
         let supports_dual = state["TcpDual"].as_u64() == Some(1);
-        let observer = client.room_tcp_observers(state, path.observer);
         let peer = remote_member(profile).context("TCP 预测对端成员已移除")?;
         if running.metrics.read().unwrap().connected
             || network.paused || !network.enabled || network.settings.existing_only()
@@ -2277,11 +2269,9 @@ impl Engine {
         };
         let operation = async {
             trace.stage("warmup");
-            let configured = network.settings.tcp_nat_alternate(path.observer, *target.ip());
-            let peer_observer = peer_pool_observer(configured, observer, target);
             let estimate = tokio::select! {
                 _ = stop.cancelled() => return Ok(false),
-                result = entry.estimate(path, &stop, Some(trace), peer_observer, observer) => result?,
+                result = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)) => result?,
             };
             let session = session.enable_dual(estimate.as_ref());
             if conwu_core::code::raw_tcp_mode(mode) {

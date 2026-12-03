@@ -1370,19 +1370,16 @@ mod tests {
         let poll = json!({"Token":host["Token"]});
         let state = client.room(room, &poll).await?;
         for (step, reply) in [("create", &host), ("join", &guest), ("poll", &state)] {
-            assert_eq!(reply["DualTcpStun"], 1, "{step}: missing capability");
-            assert_eq!(client.room_tcp_observers(reply, pair.primary), Some(pair.alternate), "{step}");
-            assert_eq!(client.room_tcp_observers(reply, "127.0.0.3:3478".parse()?), None);
+            assert!(reply.get("DualTcpStun").is_none(), "{step}");
+            assert!(reply.get("TcpStunObservers").is_none(), "{step}");
         }
-        let mut unknown = state.clone();
-        unknown["DualTcpStun"] = json!(2);
-        assert_eq!(client.room_tcp_observers(&unknown, pair.primary), None);
-        let old = client.post(&format!("v1/punch-assist/{room}"), &poll, None).await?;
-        assert!(old.get("TcpStunObservers").is_none() && old.get("DualTcpStun").is_none());
+        // Coordinators with a configured pair still support older clients that request it.
+        let opted_in = client.room(room, &json!({"Token":host["Token"],"DualTcpStun":1})).await?;
+        assert_eq!(opted_in["DualTcpStun"], 1);
+        assert_eq!(serde_json::from_value::<TcpObserverPair>(opted_in["TcpStunObservers"].clone())?, pair);
         assert!(client.room(room, &json!({"Token":"0".repeat(64)})).await.is_err());
         let tofu = Client::open(address, "", true).await?;
         assert!(tofu.room(room, &poll).await?.get("DualTcpStun").is_none());
-        assert_eq!(tofu.room_tcp_observers(&state, pair.primary), None);
 
         let mut profile = identity::Profile::create("tcp")?;
         profile.issue(None)?;
@@ -1395,12 +1392,14 @@ mod tests {
         let boot = uuid::Uuid::new_v4();
         let endpoint = "127.0.0.1:44000".parse()?;
         let (member, _) = client.member(&profile, boot, endpoint, false, false, None).await?;
-        assert_eq!(client.room_tcp_observers(&member, pair.primary), Some(pair.alternate));
+        assert!(member.get("DualTcpStun").is_none() && member.get("TcpStunObservers").is_none());
         let member_input = crate::assistance::MemberRequest::create(&profile, boot, endpoint)?;
         let legacy_member: Value = crate::transport::pinned_http(pin)?
             .post(format!("{address}v3/mesh/{network}/tcp-assist")).bearer_auth(&token)
+            .header(crate::assistance::DUAL_STUN_HEADER, "1")
             .json(&member_input).send().await?.error_for_status()?.json().await?;
-        assert!(legacy_member.get("DualTcpStun").is_none());
+        assert_eq!(legacy_member["DualTcpStun"], 1);
+        assert_eq!(serde_json::from_value::<TcpObserverPair>(legacy_member["TcpStunObservers"].clone())?, pair);
         let path = format!("v3/mesh/{network}/tcp-assist");
         let mut invalid = serde_json::to_value(member_input)?;
         invalid["Signature"] = json!("invalid");

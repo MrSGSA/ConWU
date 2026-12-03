@@ -1,12 +1,14 @@
 use super::{
-    TCP_OBSERVER_ATTEMPT, TcpObservation, ipv4_route::TcpIpv4Route, observe_tcp_before, stun_tcp,
-    tcp_ipv4_route,
+    TCP_OBSERVER_ATTEMPT, TcpObservation, ipv4_route::TcpIpv4Route, observe_tcp_before,
+    public, resolve_endpoint, stun_tcp, tcp_ipv4_route,
 };
 use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, error::Elapsed, timeout, timeout_at};
 
 pub(crate) mod filter;
 mod pools;
@@ -52,10 +54,6 @@ fn observer(text: &str) -> Result<SocketAddrV4> {
     let address = text.parse().context("TCP STUN 观测端点需要 IPv4:端口")?;
     ensure!(valid(address), "TCP STUN 观测端点无效");
     Ok(address)
-}
-
-pub(crate) fn validate_alternate(text: &str) -> Result<SocketAddrV4> {
-    observer(text)
 }
 
 pub(crate) fn different_observer_subnets(primary: Ipv4Addr, alternate: Ipv4Addr) -> bool {
@@ -160,6 +158,10 @@ pub(crate) struct DualIpCheck {
 }
 
 impl DualIpCheck {
+    pub(crate) fn alternate(&self) -> SocketAddrV4 {
+        self.alternate.observer
+    }
+
     pub(crate) fn confirms_egress(&self, interface: u32, local: Ipv4Addr, public: Ipv4Addr) -> bool {
         let Some(mapped) = self.primary.mapped else { return false };
         self.interface == Some(interface)
@@ -204,6 +206,41 @@ struct Report {
 }
 
 impl Report {
+    fn new(targets: Observers) -> Self {
+        let unavailable = |observer| Sample::unavailable(observer, State::PrimaryUnavailable);
+        Self {
+            local: None,
+            interface: None,
+            primary: unavailable(targets.primary),
+            primary_check: None,
+            same_ip: targets.same_ip.map(unavailable),
+            different_ip: targets.different_ip.map(unavailable),
+        }
+    }
+
+    async fn open_primary(&mut self) -> Option<(TcpIpv4Route, SocketAddrV4, TcpObservation)> {
+        let target = self.primary.observer;
+        let Ok(route) = tcp_ipv4_route(target).await else {
+            self.primary.state = State::RouteUnavailable;
+            return None;
+        };
+        let primary = match open(SocketAddrV4::new(route.source, 0), target).await {
+            Ok(primary) => primary,
+            Err(state) => {
+                self.primary.state = state;
+                return None;
+            }
+        };
+        let SocketAddr::V4(local) = primary.local else {
+            self.primary.state = State::RouteChanged;
+            return None;
+        };
+        self.local = Some(local);
+        self.interface = Some(route.interface);
+        self.primary = Sample::observed(target, primary.mapped);
+        self.primary.mapped.map(|_| (route, local, primary))
+    }
+
     fn triage(&self, alternate: Sample) -> DualIpCheck {
         let checked = self.primary_check.and_then(|sample| sample.mapped);
         let mapping = DualIpMapping::classify(self.primary.mapped, checked, Some(alternate));
@@ -319,15 +356,7 @@ async fn recheck_primary(
 }
 
 async fn measure(targets: Observers) -> Report {
-    let unavailable = |observer| Sample::unavailable(observer, State::PrimaryUnavailable);
-    let mut report = Report {
-        local: None,
-        interface: None,
-        primary: unavailable(targets.primary),
-        primary_check: None,
-        same_ip: targets.same_ip.map(unavailable),
-        different_ip: targets.different_ip.map(unavailable),
-    };
+    let mut report = Report::new(targets);
     if let Some(other) = targets.different_ip
         && (!valid(targets.primary)
             || !valid(other)
@@ -338,27 +367,9 @@ async fn measure(targets: Observers) -> Report {
         report.different_ip = Some(Sample::unavailable(other, State::InvalidObserverPair));
         return report;
     }
-    let Ok(route) = tcp_ipv4_route(targets.primary).await else {
-        report.primary.state = State::RouteUnavailable;
+    let Some((route, local, mut primary)) = report.open_primary().await else {
         return report;
     };
-    let mut primary = match open(SocketAddrV4::new(route.source, 0), targets.primary).await {
-        Ok(primary) => primary,
-        Err(state) => {
-            report.primary.state = state;
-            return report;
-        }
-    };
-    let SocketAddr::V4(local) = primary.local else {
-        report.primary.state = State::RouteChanged;
-        return report;
-    };
-    report.local = Some(local);
-    report.interface = Some(route.interface);
-    report.primary = Sample::observed(targets.primary, primary.mapped);
-    if report.primary.mapped.is_none() {
-        return report;
-    }
     for sample in [&mut report.same_ip, &mut report.different_ip]
         .into_iter()
         .flatten()
@@ -376,15 +387,75 @@ async fn measure(targets: Observers) -> Report {
     report
 }
 
-pub(crate) async fn dual_ip_check(primary: SocketAddrV4, alternate: SocketAddrV4) -> DualIpCheck {
-    let report = measure(Observers {
-        primary,
-        same_ip: None,
-        different_ip: Some(alternate),
-    })
-    .await;
-    // measure retains a sample for each requested observer, including its failure state.
-    report.triage(report.different_ip.expect("alternate observer requested"))
+fn alternate_addresses(primary: SocketAddrV4, resolved: Vec<SocketAddr>) -> Vec<SocketAddrV4> {
+    // Multiple addresses for the primary hostname are still one list entry.
+    if resolved.contains(&SocketAddr::V4(primary)) {
+        return vec![];
+    }
+    let allowed = |address: SocketAddrV4| {
+        let ip = *address.ip();
+        if primary.ip().is_loopback() {
+            ip.is_loopback()
+        } else {
+            public(ip.into()) || (primary.ip().is_private() && ip.is_private())
+        }
+    };
+    resolved.into_iter().filter_map(|address| match address {
+        SocketAddr::V4(address) if address.port() == primary.port()
+            && different_observer_subnets(*primary.ip(), *address.ip())
+            && valid(address) && allowed(address) => Some(address),
+        _ => None,
+    }).collect()
+}
+
+pub(crate) async fn dual_ip_from_stun_list(
+    primary: SocketAddrV4,
+    servers: &[String],
+    deadline: Instant,
+) -> Result<Option<DualIpCheck>, Elapsed> {
+    // Treat different spellings of the same configured server as one entry.
+    let mut seen = HashSet::new();
+    let servers: Vec<_> = servers.iter().map(|value| value.trim())
+        .map(|value| value.strip_prefix("tcp://").or_else(|| value.strip_prefix("udp://")).unwrap_or(value))
+        .filter(|value| {
+            value.rsplit_once(':').is_some_and(|(host, port)| {
+                seen.insert((host.trim_end_matches('.').to_ascii_lowercase(), port.parse::<u16>().ok()))
+            })
+        })
+        .collect();
+    if servers.len() < 2 {
+        return Ok(None);
+    }
+    let mut tried = HashSet::new();
+    let mut candidates = stream::iter(servers)
+        .map(|server| async move { alternate_addresses(primary, resolve_endpoint(server, true).await.unwrap_or_default()) })
+        .buffered(8)
+        .flat_map(stream::iter)
+        .filter(move |candidate| std::future::ready(tried.insert(*candidate)))
+        .take(8)
+        .boxed();
+    let Some(first) = timeout_at(deadline, candidates.next()).await? else {
+        return Ok(None);
+    };
+    let mut report = Report::new(Observers { primary, same_ip: None, different_ip: Some(first) });
+    if let Some((route, local, mut lease)) = timeout_at(deadline, report.open_primary()).await? {
+        // A dead list entry must not consume all of the observation window.
+        // Save enough time to recheck A on the same TCP connection after B replies.
+        let alternate_deadline = deadline - TCP_OBSERVER_ATTEMPT;
+        let mut candidate = first;
+        while let Ok(sample) = timeout_at(alternate_deadline, measure_other(local, candidate, route)).await {
+            report.different_ip = Some(sample);
+            if sample.mapped.is_some() {
+                report.primary_check = Some(timeout_at(deadline, recheck_primary(&mut lease, primary, route)).await?);
+                break;
+            }
+            let Ok(Some(next)) = timeout_at(alternate_deadline, candidates.next()).await else {
+                break;
+            };
+            candidate = next;
+        }
+    }
+    Ok(report.different_ip.map(|alternate| report.triage(alternate)))
 }
 
 pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
@@ -557,11 +628,29 @@ mod tests {
     async fn invalid_observer_pair_is_unknown_before_network_io() -> Result<()> {
         let a = "192.0.2.1:3478".parse()?;
         for b in [a, "203.0.113.2:3479".parse()?, "0.0.0.0:3478".parse()?] {
-            let check = dual_ip_check(a, b).await;
+            let report = measure(Observers { primary: a, same_ip: None, different_ip: Some(b) }).await;
+            let check = report.triage(report.different_ip.unwrap());
             assert_eq!(check.mapping, DualIpMapping::Unknown);
             assert!(check.local.is_none());
             assert_eq!(json!(check.alternate.state), "invalid_observer_pair");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_stun_candidates_keep_one_address_dimension_and_skip_the_primary_dns_entry() -> Result<()> {
+        let primary = "64.83.0.81:3478".parse()?;
+        let candidates = vec![
+            "64.83.0.167:3478".parse()?,
+            "51.83.201.84:3479".parse()?,
+            "[2001:db8::1]:3478".parse()?,
+            "127.0.1.2:3478".parse()?,
+            "51.83.201.84:3478".parse()?,
+        ];
+        assert_eq!(alternate_addresses(primary, candidates.clone()), ["51.83.201.84:3478".parse::<SocketAddrV4>()?]);
+        let mut primary_dns = vec![SocketAddr::V4(primary)];
+        primary_dns.extend(candidates);
+        assert!(alternate_addresses(primary, primary_dns).is_empty());
         Ok(())
     }
 }

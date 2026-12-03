@@ -68,9 +68,11 @@ async fn configuration_capacity_is_recoverable_and_reserves_pending_joins() -> R
         coordinator: false,
     };
     let joined = cmd(&app, json!({"method":"network","network":{
-        "action":"join-compact","code":code.issue()?,"name":"预留设置名额"
+        "action":"join-compact","code":code.issue()?,"name":"预留设置名额","tcpStun":["192.0.2.42:3478"]
     }})).await?;
     let id = joined["status"]["selectedNetworkId"].as_str().context("缺少申请编号")?;
+    assert_eq!(app.db.read().unwrap().networks.iter().find(|network| network.id == id)
+        .unwrap().settings.tcp_stun, ["192.0.2.42:3478"]);
     assert_eq!(app.status("")["aggregate"]["networkCount"], 0);
     let error = cmd(&app, copy.clone()).await.unwrap_err().to_string();
     assert!(error.contains("设置数量超过限制"), "{error}");

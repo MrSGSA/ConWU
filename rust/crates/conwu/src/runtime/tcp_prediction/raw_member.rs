@@ -118,7 +118,6 @@ impl Engine {
         let peer = remote_member(profile).context("原始承载对端成员已移除")?;
         let path = prepared.path;
         let supports_dual = state["TcpDual"].as_u64() == Some(1);
-        let observer = client.room_tcp_observers(state, path.observer);
         trace.stage("rotate_stun_path");
         let stop = running.cancel.child_token();
         let _stop_guard = stop.clone().drop_guard();
@@ -169,9 +168,7 @@ impl Engine {
                 _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(false); },
                 result = async {
                     trace.stage("warmup");
-                    let configured = network.settings.tcp_nat_alternate(path.observer, *target.ip());
-                    let peer_observer = peer_pool_observer(configured, observer, target);
-                    let estimate = entry.estimate(path, &stop, Some(trace), peer_observer, observer).await?;
+                    let estimate = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)).await?;
                     session.enable_dual(estimate.as_ref()).run_raw(self, running, &network, &entry, estimate.as_ref(), Some(receiver)).await
                 } => result,
             };

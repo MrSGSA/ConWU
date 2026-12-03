@@ -9,7 +9,7 @@ delete titles.coordinator;
 let terminalTheme='auto';try{terminalTheme=localStorage.getItem('streamlink-terminal-theme')||'auto';}catch{}
 const liveLogView=updateLogView;
 updateLogView=function(){const prior=saved.logging.terminal;saved.logging.terminal=terminalTheme;try{liveLogView();}finally{saved.logging.terminal=prior;}};
-const ui={coordination:null,coordinationBase:null,codeId:'',joinId:'',joinCoordinator:'',editor:null,device:null,deviceBase:null,newConfig:'',signature:'',range:60,chart:[],rates:new Map(),sample:null,disclosures:new Map(),test:null};
+const ui={coordination:null,coordinationBase:null,codeId:'',joinId:'',joinCoordinator:'',joinStun:null,joinStunOpen:false,editor:null,device:null,deviceBase:null,newConfig:'',signature:'',range:60,chart:[],rates:new Map(),sample:null,disclosures:new Map(),test:null};
 // Polling keeps running while text is selected. Delay DOM writes so a refresh
 // cannot destroy the browser's Range or an input's selected text mid-copy.
 function holdAutomaticPaint(){
@@ -168,7 +168,10 @@ joinPage=function(){
  const done=!!(ui.joinId&&n?.status.networkId),waiting=!n?.status.networkId&&p?.active&&!p.owner;
  const progress=waiting?`<section class="join-progress" aria-live="polite"><p><strong>${p.verification?'等待主机同意':'正在联系主机'}</strong></p><p>${esc(p.state)}</p>${p.verification?kv('双方校验码',p.verification,true):''}<button type="button" class="btn compact" data-ui-action="cancel-join" data-network="${esc(n.id)}">取消加入</button></section>`:
   done?`<section class="join-progress" aria-live="polite"><p><strong>已加入 ${esc(n.name)}</strong></p><p>${n.status.directPeers?'已建立直连':'正在建立直连'}</p><div class="row wrap"><button type="button" class="btn compact" data-page="overview">查看概况</button><button type="button" class="btn compact" data-ui-action="another-join">加入其他网络</button></div></section>`:'';
- const form=`<form id="join-form"><label class="pair-label" for="join-invite">目标主机的直连码</label><div class="code-control direct-code-control">${directGroups(joinInviteValue,true)}<input id="join-invite" aria-label="目标主机的直连码，IPv4 为16位，IPv6 为36位" type="text" maxlength="44" spellcheck="false" autocomplete="off" autocapitalize="characters" value="${esc(formatCompact(joinInviteValue))}"></div><label class="field" id="join-coordinator-field" ${coordinatedCode(joinInviteValue)?'':'hidden'}><span>协调服务器地址（可选）</span><input id="join-coordinator" type="url" maxlength="2113" spellcheck="false" autocomplete="off" placeholder="https://coord.example.com/" value="${esc(ui.joinCoordinator)}"></label><div class="form-operation"><button class="btn primary" id="join-submit" type="submit">请求加入${icon('join')}</button></div><div id="join-error" class="error" role="status">${esc(joinError||p?.error||'')}</div>${progress}${helpLink('join')}</form>`;
+ const stun=ui.joinStun??(workspaceState?.networkDefaults?.tcpStun||[]).join('\n');
+ const form=`<form id="join-form"><label class="pair-label" for="join-invite">目标主机的直连码</label><div class="code-control direct-code-control">${directGroups(joinInviteValue,true)}<input id="join-invite" aria-label="目标主机的直连码，IPv4 为16位，IPv6 为36位" type="text" maxlength="44" spellcheck="false" autocomplete="off" autocapitalize="characters" value="${esc(formatCompact(joinInviteValue))}"></div><label class="field" id="join-coordinator-field" ${coordinatedCode(joinInviteValue)?'':'hidden'}><span>协调服务器地址（可选）</span><input id="join-coordinator" type="url" maxlength="2113" spellcheck="false" autocomplete="off" placeholder="https://coord.example.com/" value="${esc(ui.joinCoordinator)}"></label>
+  <details id="join-stun-settings" ${ui.joinStunOpen?'open':''}><summary>TCP STUN 列表</summary><label class="field"><textarea id="join-stun" class="mono" rows="5" spellcheck="false" wrap="off" aria-label="TCP STUN 服务器列表">${esc(stun)}</textarea><span class="hint">每行一个地址。留空使用默认公共 STUN。</span></label></details>
+  <div class="form-operation"><button class="btn primary" id="join-submit" type="submit">请求加入${icon('join')}</button></div><div id="join-error" class="error" role="status">${esc(joinError||p?.error||'')}</div>${progress}${helpLink('join')}</form>`;
  return heading('加入网络','向目标主机发送申请，加入网络')+`<div class="network-columns"><article class="card pad" id="join-card">${form}</article>${networkList(false)}</div>`;
 };
 function requestsPage(){return heading('加入申请','核对设备与校验码，决定是否允许加入。')+incomingPage().replaceAll('data-action="approve"','data-ui-action="approve"').replaceAll('data-action="reject"','data-ui-action="reject"').replaceAll('data-request-network=','data-network=');}
@@ -512,6 +515,7 @@ controls=function(){
   $('join-submit').disabled=!ready||locked;
   $('join-invite').disabled=locked;
   $('join-coordinator').disabled=locked;
+  $('join-stun').disabled=locked;
  }if($('create-network'))$('create-network').disabled=!ready||!!ui.creating;
  for(const el of document.querySelectorAll('[data-ui-scope="device"],[data-ui-scope="deviceHost"]'))el.disabled=!!ui.savingDevice;
  if(ui.editor){
@@ -704,13 +708,19 @@ async function create(){
 async function join(){
  const code=compactCodeValue(joinInviteValue);if(!validCompactCode(code))throw Error('请输入完整的 16 位或 36 位直连码。');
  const coordinator=coordinatedCode(code)?ui.joinCoordinator.trim():'';
- const reply=await command('network',{networkId:'',network:{action:'join-compact',autoConfigure:true,code:coordinator?code+'@'+coordinator:code,mode:'faketcp',name:'连接 '+(all().length+1),expectedNetwork:''}});
+ const network={action:'join-compact',autoConfigure:true,code:coordinator?code+'@'+coordinator:code,mode:'faketcp',name:'连接 '+(all().length+1),expectedNetwork:''};
+ const servers=(ui.joinStun||'').split(/\r?\n/).map(server=>server.trim()).filter(Boolean);
+ if(servers.length)network.tcpStun=servers;
+ const reply=await command('network',{networkId:'',network});
  ui.joinId=reply.status?.selectedNetworkId||selectedNetwork;render();const p=row(ui.joinId)?.status.pairing;if(p?.error)notice(p.error,true,'pair');else notify('正在联系目标主机');
 }
 bindJoinInput=function(){
  const input=$('join-invite');if(!input)return;
  const coordinator=$('join-coordinator');
  coordinator.oninput=()=>{ui.joinCoordinator=coordinator.value;joinError='';$('join-error').textContent='';};
+ const stun=$('join-stun'),stunSettings=$('join-stun-settings');
+ stun.oninput=()=>{ui.joinStun=stun.value;joinError='';$('join-error').textContent='';};
+ stunSettings.ontoggle=()=>{ui.joinStunOpen=stunSettings.open;};
  const logicalOffset=offset=>compactCodeValue(input.value.slice(0,offset||0)).length;
  const visibleOffset=offset=>Math.min(input.value.length,input.value.includes('-')?offset+Math.floor(offset/4):offset);
  const updateSlots=()=>{
@@ -833,7 +843,7 @@ document.addEventListener('click',e=>{
   case 'new-create':{const abandoned=workspaceState.configurations.find(c=>c.id===ui.newConfig);if(abandoned&&!abandoned.networks.length)await command('configuration',{networkId:'',configuration:{action:'delete',id:abandoned.id,expectedRevision:abandoned.revision}});ui.codeId='';ui.newConfig='';configurationDrafts.delete('new');newNetworkName='';newNetworkIp='';try{localStorage.removeItem('conwu-create-ip-draft');localStorage.removeItem('conwu-create-configuration-draft');}catch{}render();break;}
   case 'select-host':openInvitation(id);break;case 'close-invitation':closeInvitation();break;case 'generate':{const target=id;await dialogAction(()=>generateFor(target),'invitation-dialog','invitation-error',()=>ui.codeId===target,$('invitation-generate'));break;}
   case 'copy-pair':{const code=invitationCode();if(code)await copyText(row(ui.codeId)?.status.pairing?.shareCode||formatCompact(code));break;}
-  case 'another-join':ui.joinId='';joinInviteValue='';ui.joinCoordinator='';joinError='';render();break;
+  case 'another-join':ui.joinId='';joinInviteValue='';ui.joinCoordinator='';ui.joinStun=null;ui.joinStunOpen=false;joinError='';render();break;
   case 'cancel-join':await command('network',{networkId:id,network:{action:'pair-cancel'}});ui.joinId=row(id)?.status.networkId?id:'';render();if(ui.joinId)notify('申请已获批准，可在右侧退出不再需要的网络。');break;
   case 'approve':case 'reject':{const n=row(id),p=n.status.pairing;await command('network',{networkId:id,network:{action:b.dataset.uiAction,verification:p.verification,candidate:p.candidate,proposedIp:p.proposedIp,expectedNetwork:n.status.networkId}});render();break;}
   case 'remove-network':case 'disconnect-network':await applyNetworkAction(id,b.dataset.uiAction);break;

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use conwu_core::{crypto as c, identity::Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -140,13 +140,6 @@ impl Settings {
         for server in &self.tcp_stun {
             crate::discovery::validate_endpoint(server)?;
         }
-        if let Some(observer) = self.extra.get("tcpNatAlternateObserver").filter(|value| !value.is_null()) {
-            let alternate = crate::discovery::tcp_nat::validate_alternate(
-                observer.as_str().context("TCP NAT 对照观察器需要 IPv4:端口")?)?;
-            ensure!(self.tcp_stun.iter().filter_map(|server| server.parse::<std::net::SocketAddrV4>().ok())
-                .all(|primary| crate::discovery::tcp_nat::different_observer_subnets(*primary.ip(), *alternate.ip())),
-                "TCP NAT 对照观察器与主 STUN 必须分属不同 /24");
-        }
         for gateway in &self.pkarr_gateways {
             let url = url::Url::parse(gateway)?;
             ensure!(
@@ -187,17 +180,6 @@ impl Settings {
     }
     pub fn existing_only(&self) -> bool {
         self.connection_source == "existing" || !self.manual_endpoint.is_empty()
-    }
-    pub(crate) fn tcp_nat_observer(&self, primary: std::net::SocketAddrV4) -> Option<std::net::SocketAddrV4> {
-        let text = self.extra.get("tcpNatAlternateObserver")?.as_str()?;
-        let alternate = crate::discovery::tcp_nat::validate_alternate(text).ok()?;
-        (primary.port() == alternate.port()
-            && crate::discovery::tcp_nat::different_observer_subnets(*primary.ip(), *alternate.ip()))
-            .then_some(alternate)
-    }
-    pub(crate) fn tcp_nat_alternate(&self, primary: std::net::SocketAddrV4, peer: std::net::Ipv4Addr) -> Option<std::net::SocketAddrV4> {
-        // Only stop prediction if the controlled observation covers the actual destination IP.
-        self.tcp_nat_observer(primary).filter(|alternate| *alternate.ip() == peer)
     }
     pub fn approved(&self, profile: &Profile, name: &str, entries: &[Entry]) -> Value {
         json!({"PathSelection":self.path_selection,"ConnectionSource":self.connection_source,"Entries":entries.iter().map(|e|json!({"PeerSlot":profile.member.slot,"Source":e.source})).collect::<Vec<_>>(),"EntryRefreshSeconds":self.entry_refresh_seconds,

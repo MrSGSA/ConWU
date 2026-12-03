@@ -1,16 +1,5 @@
 use super::*;
 
-#[test]
-fn advertised_pool_applies_only_to_its_observed_destination() -> Result<()> {
-    let b: SocketAddrV4 = "192.0.2.20:3478".parse()?;
-    let different_port = "192.0.2.20:51234".parse()?;
-    let other = "198.51.100.100:3478".parse()?;
-    assert_eq!(peer_pool_observer(None, Some(b), b), Some(b));
-    assert_eq!(peer_pool_observer(None, Some(b), different_port), None);
-    assert_eq!(peer_pool_observer(None, Some(b), other), None);
-    assert_eq!(peer_pool_observer(Some(other), Some(b), b), Some(other));
-    Ok(())
-}
 use crate::model::{Network, Settings};
 use conwu_core::nat_tcp_punch::estimator::PortCoupling;
 use std::sync::atomic::Ordering;
@@ -20,7 +9,7 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const TEST_WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
-async fn first_pair_uses_the_configured_stun_observer_when_the_room_has_no_pair() -> Result<()> {
+async fn first_pair_selects_a_live_alternate_from_the_configured_stun_list() -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn reflect(listener: TcpListener, mapped: SocketAddrV4, replies: usize) -> Result<SocketAddr> {
@@ -41,26 +30,29 @@ async fn first_pair_uses_the_configured_stun_observer_when_the_room_has_no_pair(
     let primary = TcpListener::bind((LOCAL, 0)).await?;
     let alternate_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 2), primary.local_addr()?.port());
     let alternate = TcpListener::bind(alternate_address).await?;
+    let broken_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 2, 2), primary.local_addr()?.port());
+    let broken = TcpListener::bind(broken_address).await?;
     let first_mapping: SocketAddrV4 = "198.51.100.10:43000".parse()?;
     let second_mapping: SocketAddrV4 = "198.51.100.10:43001".parse()?;
     let path = ObservedPath::new((LOCAL, 44000).into(), first_mapping.into(), primary.local_addr()?).unwrap();
     let entry = Cache::default().entry(Egress::read(path).await?);
     let stop = CancellationToken::new();
     let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
-    assert_eq!(entry.triage_mapping(path, None, None, &stop, &trace).await, NatMappingKind::Unknown);
+    let primary_only = [path.observer.to_string()];
+    assert_eq!(entry.triage_mapping(path, &primary_only, &stop, &trace).await, NatMappingKind::Unknown);
     assert!(trace.snapshot()["stages_ms"]["dual_ip_observer_unavailable"].is_number());
 
-    let mut settings = crate::model::Settings::default();
-    settings.extra.insert("tcpNatAlternateObserver".into(), serde_json::json!(alternate_address));
-    let configured = settings.tcp_nat_observer(path.observer);
-    // A separate observer is valid for triage but cannot provide peer-specific pool evidence.
-    assert_eq!(settings.tcp_nat_alternate(path.observer, "203.0.113.6".parse()?), None);
+    let servers = [path.observer.to_string(), broken_address.to_string(), alternate_address.to_string()];
     let trace = Trace::new(Uuid::new_v4(), "first_pair", "guest", "mimic");
-    let (first_source, second_source, mapping) = time::timeout(TEST_WAIT, async {
+    let (first_source, second_source, (), mapping) = time::timeout(TEST_WAIT, async {
         tokio::try_join!(
             reflect(primary, first_mapping, 2),
             reflect(alternate, second_mapping, 1),
-            async { Ok(entry.triage_mapping(path, None, configured, &stop, &trace).await) },
+            async {
+                drop(broken.accept().await?);
+                Ok(())
+            },
+            async { Ok(entry.triage_mapping(path, &servers, &stop, &trace).await) },
         )
     }).await??;
     assert_eq!(first_source, second_source);
@@ -70,22 +62,7 @@ async fn first_pair_uses_the_configured_stun_observer_when_the_room_has_no_pair(
     assert_eq!(observation["mapping"], "different_port");
     assert_eq!(observation["alternate"]["observer"], alternate_address.to_string());
     assert_eq!(observation["primaryCheck"]["mapped"], first_mapping.to_string());
-    Ok(())
-}
-
-#[test]
-fn client_rejects_same_subnet_observers_before_and_after_dns_resolution() -> Result<()> {
-    let primary: SocketAddrV4 = "64.83.0.81:3478".parse()?;
-    let mut settings = Settings::default();
-    settings.tcp_stun = vec![primary.to_string()];
-    settings.extra.insert("tcpNatAlternateObserver".into(), serde_json::json!("64.83.0.167:3478"));
-    assert!(settings.validate().is_err());
-    settings.tcp_stun = vec!["stun1.conwu.top:3478".into()];
-    settings.validate()?;
-    assert_eq!(settings.tcp_nat_observer(primary), None);
-    settings.extra.insert("tcpNatAlternateObserver".into(), serde_json::json!("51.83.201.84:3478"));
-    settings.validate()?;
-    assert_eq!(settings.tcp_nat_observer(primary), Some("51.83.201.84:3478".parse()?));
+    assert_eq!(entry.triage_mapping(path, &primary_only, &stop, &trace).await, NatMappingKind::Unknown);
     Ok(())
 }
 
@@ -882,7 +859,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     let cache = Cache::default();
     let egress = cache.entry(Egress::read(a_path).await?);
     let estimate = egress
-        .estimate(a_path, &stop, None, None, None)
+        .estimate(a_path, &stop, None, &[], None)
         .await?
         .context("回环热身未识别画像")?;
     assert_eq!(
@@ -1122,7 +1099,7 @@ async fn a_silent_resample_leaves_live_anchors_available_and_the_next_sample_rep
         regime: NatRegime::BoundedRandom { min: 23788, max: 23830 } });
     let stop = CancellationToken::new();
     let _cleanup = stop.clone().drop_guard();
-    let prior = time::timeout(RESAMPLE_WAIT + Duration::from_secs(1), entry.estimate(path, &stop, None, None, None))
+    let prior = time::timeout(RESAMPLE_WAIT + Duration::from_secs(1), entry.estimate(path, &stop, None, &[], None))
         .await??.context("silent warmup should retain the live-anchor snapshot")?;
     assert!(Arc::ptr_eq(&prior.stale, &stale));
     let responder = stop.clone();
@@ -1152,7 +1129,7 @@ async fn a_silent_resample_leaves_live_anchors_available_and_the_next_sample_rep
         }
         Ok::<_, std::io::Error>(())
     });
-    let fresh = entry.estimate(path, &stop, None, None, None).await?.context("new warmup missing")?;
+    let fresh = entry.estimate(path, &stop, None, &[], None).await?.context("new warmup missing")?;
     assert!(!Arc::ptr_eq(&fresh.stale, &stale));
     assert!(!fresh.stale.load(std::sync::atomic::Ordering::Acquire));
     stop.cancel();

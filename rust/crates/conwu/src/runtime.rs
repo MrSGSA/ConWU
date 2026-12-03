@@ -165,9 +165,11 @@ fn coordinated_first_contact(state: &Value) -> Duration {
     if state["ProbePlan"].is_null() { FIRST_CONTACT_TCP_WINDOW } else { crate::assistance::COORDINATED_FIRST_CONTACT }
 }
 
-struct GuestExchange {
+struct GuestExchange<'a> {
     key: KeyExchange,
     rejoin: Option<(String, conwu_core::rejoin::Proof)>,
+    stun_servers: &'a [String],
+    local_stun_override: bool,
 }
 
 struct GuestAttempt {
@@ -185,6 +187,7 @@ struct GuestPair<'a> {
     collision: Option<CollisionPath>,
     stream_peer: Option<SocketAddr>,
     observation: Option<crate::raw::ClientObservation>,
+    stun_override: Option<&'a [String]>,
     stop: &'a CancellationToken,
 }
 
@@ -2396,8 +2399,10 @@ impl Engine {
                                             _=token.cancelled()=>return,
                                             _=tokio::time::sleep_until(deadline)=>{}
                                         }
+                                        let config = running.config.read().unwrap().clone();
                                         let result = host.predict_room_path(
-                                            &task_id, &client, &updated, true, path, &running.tcp_observation, peer, round, &token,
+                                            &task_id, &client, &updated, true, path, &running.tcp_observation,
+                                            peer, round, &config.settings.tcp_stun, &token,
                                         ).await;
                                         match result {
                                             Ok(Some(socket)) => {
@@ -3551,6 +3556,7 @@ impl Engine {
         node_private: String,
         requested_ip: String,
         retained: Option<conwu_core::rejoin::Credential>,
+        local_stun: Option<Vec<String>>,
     ) {
         self.cancel_guest(&id);
         self.guest_states.write().unwrap().insert(id.clone(),json!({"active":true,"owner":false,"state":"正在联系目标主机","code":"","verification":"","candidate":"","peerName":"","expires":unix_seconds()+300,"format":"compact","method":"direct","direct":true}));
@@ -3560,13 +3566,15 @@ impl Engine {
         let engine = self.clone();
         self.tracker.spawn(async move {
             let _finished = finished.drop_guard();
+            let local_stun_override = local_stun.is_some();
+            let stun_servers = local_stun.unwrap_or_else(crate::model::default_tcp_stun);
             let mut last=anyhow::anyhow!("没有可联系的入口");
             for code in codes {
                 let key = match KeyExchange::new(Some(&node_private)) {
                     Ok(key) => key,
                     Err(error) => { last = error; break; }
                 };
-                let mut exchange = GuestExchange { key, rejoin: None };
+                let mut exchange = GuestExchange { key, rejoin: None, stun_servers: &stun_servers, local_stun_override };
                 let mut raw_retry = code.coordinator && raw_tcp_mode(&code.mode);
                 let mut retried = 0;
                 loop {
@@ -3616,7 +3624,7 @@ impl Engine {
         node_private: &str,
         requested_ip: &str,
         retained: Option<&conwu_core::rejoin::Credential>,
-        exchange: &mut GuestExchange,
+        exchange: &mut GuestExchange<'_>,
         raw_retry: bool,
         coordinated_only: bool,
         stop: &CancellationToken,
@@ -3980,7 +3988,7 @@ impl Engine {
         self: &Arc<Self>,
         id: &str,
         code: &DirectCode,
-        exchange: &mut GuestExchange,
+        exchange: &mut GuestExchange<'_>,
         name: &str,
         node_private: &str,
         requested_ip: &str,
@@ -4110,11 +4118,8 @@ impl Engine {
                     };
                 }
                 self.guest_state(id,json!({"active":true,"owner":false,"state":"准备同端口候选，继续双向探测","expires":unix_seconds()+60})).await;
-                let servers = if let Some(probe) = &probe {
-                    vec![probe.observer.to_string()]
-                } else {
-                    crate::model::default_tcp_stun()
-                };
+                let agreed = probe.as_ref().map(|plan| [plan.observer.to_string()]);
+                let observers = agreed.as_ref().map_or(exchange.stun_servers, |servers| servers.as_slice());
                 let mut mimic_candidates = None;
                 let multiple_raw_candidates = raw_prediction
                     && assistance.is_some_and(|(_, state)| state["RawMultiCandidate"] == true);
@@ -4127,7 +4132,6 @@ impl Engine {
                     trace.stage("observe_stun");
                     tcp_prediction::diagnostics::RoundLog::new(trace, &self.events)
                 });
-                let observers = if assistance.is_some() || stream_pair { &servers[..] } else { &servers[..1] };
                 let observe = || crate::raw::observe_client(self, &code.mode, observers, scoped_mimic && probe.is_none(), stop);
                 let mut observed = if probe.is_some() {
                     retry_pair_step("从机 TCP STUN 观察", discovery::transient_observer, |_| observe()).await?
@@ -4315,7 +4319,7 @@ impl Engine {
                     let (client, _) = assistance.context("原始承载首配缺少协调服务")?;
                     let (round, state) = scheduled.as_ref().context("原始承载首配缺少协调轮次")?;
                     let ((selected_pipe, ticket, peer), handoff) = self.raw_first_pair_guest(
-                        id, observed, &request, client, state, *round, target.endpoint, stop,
+                        id, observed, &request, client, state, *round, target.endpoint, exchange.stun_servers, stop,
                     ).await?;
                     target.endpoint = peer;
                     collision = handoff;
@@ -4461,7 +4465,7 @@ impl Engine {
                                 tokio::time::sleep_until(deadline).await;
                                 self.predict_room_path(
                                     id, client, state, false, path, observed.tcp_observation(),
-                                    target.endpoint, *round, stop,
+                                    target.endpoint, *round, exchange.stun_servers, stop,
                                 ).await
                             };
                             tokio::select! {
@@ -4506,14 +4510,15 @@ impl Engine {
         validate_pair_ticket(&ticket, assistance.map(|(_, state)| state))?;
         self.finish_guest_pair(GuestPair {
             id, target: &target, key, node_private, rejoin_digest, coordinated: assistance.is_some(),
-            collision, stream_peer, observation, stop,
+            collision, stream_peer, observation,
+            stun_override: exchange.local_stun_override.then_some(exchange.stun_servers), stop,
         }, pipe, ticket).await
     }
 
     async fn finish_guest_pair(
         self: &Arc<Self>, pair: GuestPair<'_>, mut pipe: Pipe, ticket: pairing::Ticket,
     ) -> Result<()> {
-        let GuestPair { id, target, key, node_private, rejoin_digest, coordinated, collision, stream_peer, observation, stop } = pair;
+        let GuestPair { id, target, key, node_private, rejoin_digest, coordinated, collision, stream_peer, observation, stun_override, stop } = pair;
         let mode = &target.mode;
         let stream_pair = stream_mode(mode);
         let carrier = conwu_core::id();
@@ -4627,6 +4632,9 @@ impl Engine {
                 let approved = approved.context("主机没有交付独立网络设置")?;
                 let mut settings = Settings::default();
                 settings.inherit(&profile, &approved)?;
+                if let Some(servers) = stun_override {
+                    settings.tcp_stun = servers.to_vec();
+                }
                 let (send, recv) = oneshot::channel();
                 let keep_carrier = stream_pair || (coordinated && raw_tcp_mode(mode));
                 let (installed, wait_install) = oneshot::channel();
