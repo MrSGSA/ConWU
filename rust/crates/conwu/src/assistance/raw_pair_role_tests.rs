@@ -36,18 +36,18 @@ fn six_attempts_require_fresh_host_ack_for_every_carrier() -> Result<()> {
             }
             service.request_logged(key,&json!({"Token":guest["Token"],"Withdraw":true}),peer,&mut events)?;
         }
-        assert_eq!(events.iter().filter(|s| s.ends_with("stage=round_expired")).count(),5);
-        assert_eq!(events.iter().filter(|s| s.ends_with("stage=round_started")).count(),6);
-        assert_eq!(events.iter().filter(|s| s.ends_with("stage=host_confirmed")).count(),6);
-        assert!(events.iter().all(|s| !s.contains(host["Token"].as_str().unwrap())
-            && !s.contains(&format!("room={key} "))));
+        assert_eq!(events.iter().filter(|event| event.text.ends_with("stage=round_expired")).count(),5);
+        assert_eq!(events.iter().filter(|event| event.text.ends_with("stage=round_started")).count(),6);
+        assert_eq!(events.iter().filter(|event| event.text.ends_with("stage=host_confirmed")).count(),6);
+        assert!(events.iter().all(|event| !event.text.contains(host["Token"].as_str().unwrap())
+            && !event.text.contains(&format!("room={key} "))));
         let absent = service.request_logged("join", &json!({"Code":key,"Mode":mode,"HostAckV1":1,
             "RequestId":conwu_core::id(),"Commitment":"C".repeat(64)}),peer,&mut events)?;
         let pending = service.request_logged(key,&json!({"Token":absent["Token"],"Endpoint":address,
             "Ready":true,"ProbeHash":hash}),peer,&mut events)?;
         assert_eq!(pending["Round"], uuid::Uuid::nil().to_string());
         let _ = service.request_logged(key,&json!({"Token":absent["Token"],"Withdraw":true}),peer,&mut events)?;
-        assert_eq!(events.iter().filter(|s| s.ends_with("stage=withdraw_before_host_ack")).count(), 1);
+        assert_eq!(events.iter().filter(|event| event.text.ends_with("stage=withdraw_before_host_ack")).count(), 1);
         service.rooms.lock().unwrap().get_mut(key).unwrap().expires = unix_seconds() - 1;
         assert_eq!(service.status()["waiting"], 0);
         assert_eq!(service.expire_rooms().len(), 1);
@@ -192,13 +192,19 @@ impl Pair {
             "Commitment":"A".repeat(64),"ProbePlan":plan,"ProbeHash":hash,
             "RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
         if let Some(version) = capabilities[0] { create["RawPairRoles"] = json!(version); }
-        if collision[0] { create[raw_collision::CAPABILITY] = json!(1); }
+        if collision[0] {
+            create[raw_collision::CAPABILITY] = json!(1);
+            create[raw_collision::EXTENDED_CAPABILITY] = json!(1);
+        }
         let host = service.request("create", &create, addresses[0])?;
         let room = host["Room"].as_str().unwrap().to_owned();
         let mut join = json!({"Code":room,"Mode":mode,"RequestId":conwu_core::id(),
             "Commitment":"B".repeat(64),"RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
         if let Some(version) = capabilities[1] { join["RawPairRoles"] = json!(version); }
-        if collision[1] { join[raw_collision::CAPABILITY] = json!(1); }
+        if collision[1] {
+            join[raw_collision::CAPABILITY] = json!(1);
+            join[raw_collision::EXTENDED_CAPABILITY] = json!(1);
+        }
         let guest = service.request("join", &join, addresses[1])?;
         let guest = service.request(&room, &json!({"Token":guest["Token"],"ProbeHash":hash,
             "Endpoint":"198.51.100.1:48001","Ready":true}), addresses[1])?;
@@ -224,7 +230,7 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         assert!(raw_collision::enabled(&pair.host) && raw_collision::enabled(&pair.guest));
         let peers = [&pair.host, &pair.guest];
         let invoke = |slot: usize, round, ack| {
-            let update = raw_collision::Update { round, index: 0, ack };
+            let update = raw_collision::Update { round, index: 0, ack, timing: None };
             let input = json!({"Token":peers[slot]["Token"],"ProbeHash":peers[slot]["ProbeHash"],
                 (raw_collision::UPDATE):update});
             pair.service.request(&pair.room, &input, pair.addresses[slot])
@@ -247,6 +253,25 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         assert!(!offer.armed);
         assert_eq!(invoke(0, pair.round, Some(offer.id))?["RawCollision"]["Armed"], false);
         assert_eq!(invoke(1, pair.round, Some(offer.id))?["RawCollision"]["Armed"], true);
+        let mut timing = raw_collision::Timing::new(0);
+        timing.collision = Some(offer.id);
+        timing.rtt_ms = Some(600);
+        timing.clock_offset_ms = Some(-34);
+        timing.wakeup_late_ms = Some(120);
+        timing.reason = raw_collision::Reason::Started;
+        let report = json!({"Token":pair.host["Token"], "ProbeHash":pair.host["ProbeHash"],
+            (raw_collision::REPORT):raw_collision::Report { round:pair.round, timing }});
+        let mut events = Vec::new();
+        pair.service.request_logged(&pair.room, &report, pair.addresses[0], &mut events)?;
+        pair.service.request_logged(&pair.room, &report, pair.addresses[0], &mut events)?;
+        assert_eq!(events.len(), 1);
+        assert!(events[0].text.contains("stage=collision_client_report"));
+        let fields = events[0].collision_sync.as_ref().unwrap();
+        assert_eq!(fields["rtt_ms"], 600);
+        assert_eq!(fields["clock_offset_ms"], -34);
+        assert_eq!(fields["wakeup_late_ms"], 120);
+        assert_eq!(fields["reason"], "started");
+        assert!(fields["ack_lead_ms"].as_i64().is_some_and(|ms| ms >= 100));
         let withdraw = json!({"Token":pair.guest["Token"],"Withdraw":true});
         pair.service.request(&pair.room, &withdraw, pair.addresses[1])?;
         assert!(invoke(0, pair.round, Some(offer.id)).unwrap_err().is::<RawRoundExpired>());
@@ -256,6 +281,45 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         let pair = Pair::open_with_collision(mode, [Some(1); 2], supported)?;
         assert!(!raw_collision::enabled(&pair.host) && !raw_collision::enabled(&pair.guest));
         assert_eq!(prediction_window_limit(&pair.host), TCP_PREDICTION_TTL);
+    }
+    Ok(())
+}
+
+#[test]
+fn active_collision_keeps_its_round_budget_after_invitation_expiry() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind;
+
+    let pair = Pair::open_with_collision("phantun", [Some(1); 2], [true; 2])?;
+    for (slot, mapping) in [NatMappingKind::Eim, NatMappingKind::EdmSameIp].into_iter().enumerate() {
+        pair.update(slot, &json!(PredictionUpdate {
+            round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
+            mapping_kind: Some(mapping), ..Default::default()
+        }))?;
+    }
+    {
+        let mut rooms = pair.service.rooms.lock().unwrap();
+        let room = rooms.get_mut(&pair.room).unwrap();
+        room.guest.as_mut().unwrap().raw_collision_extended = false;
+        let legacy = room_state(&pair.room, room, &room.owner);
+        assert!(raw_collision::enabled(&legacy));
+        assert!(legacy[raw_collision::EXTENDED_CAPABILITY].is_null());
+        assert_eq!(prediction_window_limit(&legacy), raw_collision::LEGACY_ROUND_LIFETIME);
+        room.guest.as_mut().unwrap().raw_collision_extended = true;
+        let now = Instant::now();
+        room.began = now - ROOM_LIFETIME - Duration::from_secs(1);
+        room.expires = unix_seconds() - 1;
+        room.start = Some(now - Duration::from_secs(23));
+        assert!(room.live() && !room.invitation_live());
+    }
+    assert!(pair.service.request("describe", &json!({"Code":pair.room}), pair.addresses[1]).is_err());
+    for (slot, peer) in [&pair.host, &pair.guest].into_iter().enumerate() {
+        let update = raw_collision::Update { round: pair.round, index: 0, ack: None, timing: None };
+        let state = pair.service.request(&pair.room, &json!({
+            "Token":peer["Token"], "ProbeHash":peer["ProbeHash"], (raw_collision::UPDATE):update
+        }), pair.addresses[slot])?;
+        assert!(state["PredictionWindowMilliseconds"].as_u64().unwrap() > 50_000);
+        assert!(state["Expires"].as_i64().unwrap() > unix_seconds() + 50);
+        assert_eq!(state["RawCollision"].is_object(), slot == 1);
     }
     Ok(())
 }

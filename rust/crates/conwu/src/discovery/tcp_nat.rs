@@ -58,6 +58,10 @@ pub(crate) fn validate_alternate(text: &str) -> Result<SocketAddrV4> {
     observer(text)
 }
 
+pub(crate) fn different_observer_subnets(primary: Ipv4Addr, alternate: Ipv4Addr) -> bool {
+    primary.octets()[..3] != alternate.octets()[..3]
+}
+
 pub(crate) async fn target_pool_classification(primary: SocketAddrV4, alternate: SocketAddrV4) -> (&'static str, usize) {
     let evidence = pools::measure(primary, alternate).await;
     (evidence.verdict(), evidence.sample_count())

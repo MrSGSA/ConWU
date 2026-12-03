@@ -141,7 +141,11 @@ impl Settings {
             crate::discovery::validate_endpoint(server)?;
         }
         if let Some(observer) = self.extra.get("tcpNatAlternateObserver").filter(|value| !value.is_null()) {
-            crate::discovery::tcp_nat::validate_alternate(observer.as_str().context("TCP NAT 对照观察器需要 IPv4:端口")?)?;
+            let alternate = crate::discovery::tcp_nat::validate_alternate(
+                observer.as_str().context("TCP NAT 对照观察器需要 IPv4:端口")?)?;
+            ensure!(self.tcp_stun.iter().filter_map(|server| server.parse::<std::net::SocketAddrV4>().ok())
+                .all(|primary| crate::discovery::tcp_nat::different_observer_subnets(*primary.ip(), *alternate.ip())),
+                "TCP NAT 对照观察器与主 STUN 必须分属不同 /24");
         }
         for gateway in &self.pkarr_gateways {
             let url = url::Url::parse(gateway)?;
@@ -187,7 +191,9 @@ impl Settings {
     pub(crate) fn tcp_nat_observer(&self, primary: std::net::SocketAddrV4) -> Option<std::net::SocketAddrV4> {
         let text = self.extra.get("tcpNatAlternateObserver")?.as_str()?;
         let alternate = crate::discovery::tcp_nat::validate_alternate(text).ok()?;
-        (primary.ip() != alternate.ip() && primary.port() == alternate.port()).then_some(alternate)
+        (primary.port() == alternate.port()
+            && crate::discovery::tcp_nat::different_observer_subnets(*primary.ip(), *alternate.ip()))
+            .then_some(alternate)
     }
     pub(crate) fn tcp_nat_alternate(&self, primary: std::net::SocketAddrV4, peer: std::net::Ipv4Addr) -> Option<std::net::SocketAddrV4> {
         // Only stop prediction if the controlled observation covers the actual destination IP.

@@ -1,6 +1,7 @@
 //! A round only accepts typed addresses, numeric observations and source-defined labels.
 //! The journal stores this object separately from its short human-readable message.
 use super::{BurstTiming, Estimate, MappingObservation};
+use crate::assistance::raw_collision;
 use crate::{discovery::StunLeaseStatus, runtime::Event};
 use conwu_core::nat_tcp_punch::burst::{ConnectAttempt, TtlChange};
 use serde::Serialize;
@@ -147,6 +148,15 @@ pub(crate) struct Summary {
     error_source: Option<&'static str>,
     attempts: BTreeMap<usize, Attempt>,
     stun_lease: Option<StunLeaseStatus>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", serialize_with = "collision_timings")]
+    collision_sync: BTreeMap<usize, raw_collision::Timing>,
+}
+
+fn collision_timings<S: serde::Serializer>(
+    timings: &BTreeMap<usize, raw_collision::Timing>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(timings.values().map(raw_collision::Timing::log_fields))
 }
 
 #[derive(Clone)]
@@ -185,6 +195,7 @@ impl Trace {
                 error_source: None,
                 attempts: Default::default(),
                 stun_lease: None,
+                collision_sync: Default::default(),
             })),
         }
     }
@@ -244,6 +255,16 @@ impl Trace {
     }
     pub(crate) fn stun_lease(&self, status: StunLeaseStatus) {
         self.inner.lock().unwrap().stun_lease = Some(status);
+    }
+    pub(super) fn collision_timing(&self, timing: raw_collision::Timing) {
+        self.inner.lock().unwrap().collision_sync.insert(timing.index, timing);
+    }
+    pub(super) fn abort_collision(&self, reason: raw_collision::Reason) -> Option<raw_collision::Timing> {
+        let mut data = self.inner.lock().unwrap();
+        let (_, timing) = data.collision_sync.iter_mut().next_back()?;
+        if !timing.reason.pending() { return None; }
+        timing.reason = reason;
+        Some(*timing)
     }
     pub(super) fn profile(
         &self,

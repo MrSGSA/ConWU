@@ -387,7 +387,8 @@ fn validated_settings(settings: &Value) -> Result<Option<TcpObserverPair>> {
         .context("tcpStunObservers 需要 primary 与 alternate 两个 IPv4:端口")?;
     let local_only = ip.is_loopback() && settings["trustCloudflare"] != true
         && settings["publicUrl"].as_str().unwrap_or("").is_empty();
-    ensure!(observers.valid_for(local_only), "双 IP STUN 需要不同的可用 IPv4、相同的非特权端口；公网协调不能发布内网观测地址");
+    ensure!(observers.valid_for(local_only),
+        "双 IP STUN 需要分属不同 /24 的可用 IPv4 和相同的非特权端口，公网协调需要公网观测地址");
     let listen: std::net::SocketAddrV4 = settings["tcpStunListen"].as_str()
         .context("双 IP STUN 需要配置 tcpStunListen")?.parse()?;
     ensure!(listen.ip().is_unspecified() && listen.port() == observers.primary.port(),
@@ -646,7 +647,7 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     app.engine.tracker.spawn(async move {
         loop {
             for event in registry.assist.expire_rooms() {
-                registry.app.log("INFO", &event);
+                registry.app.log_room_event(event);
             }
             let settings = running().lock().unwrap().as_ref().map(|r| r.settings.clone()).unwrap_or_default();
             let result = tokio::select! { _=probe_stop.cancelled()=>break,
@@ -876,6 +877,12 @@ async fn read(
 fn reply(result: Result<Value>) -> Response {
     match result {
         Ok(v) => axum::Json(v).into_response(),
+        Err(e) if e.is::<crate::assistance::RawRoundExpired>()
+            && e.downcast_ref::<crate::assistance::raw_collision::Reason>().is_some() => (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error":crate::assistance::RawRoundExpired.to_string(),
+                    "collisionReason":e.downcast_ref::<crate::assistance::raw_collision::Reason>()})),
+            ).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error":e.to_string()})),
@@ -913,7 +920,7 @@ async fn first_assist(
             let input: Value = body(request).await?;
             let mut transitions = Vec::new();
             let result = r.assist.request_logged(&action, &input, source, &mut transitions);
-            for transition in transitions { r.app.log("INFO", &transition); }
+            for transition in transitions { r.app.log_room_event(transition); }
             let mut result = result?;
             if result.get("Token").is_some() {
                 r.advertise_observers(&mut result, input["DualTcpStun"].as_u64() == Some(1), source);
@@ -1306,7 +1313,7 @@ mod tests {
     #[test]
     fn dual_stun_settings_require_a_covered_pair() -> Result<()> {
         let local = json!({"listenUrl":"https://127.0.0.1:40000","tcpStunListen":"0.0.0.0:3478",
-            "tcpStunObservers":{"primary":"127.0.0.1:3478","alternate":"127.0.0.2:3478"}});
+            "tcpStunObservers":{"primary":"127.0.0.1:3478","alternate":"127.0.1.2:3478"}});
         assert!(validated_settings(&local)?.is_some());
         for (key, value) in [("listenUrl", json!("https://0.0.0.0:40000")),
             ("publicUrl", json!("https://example.com/")), ("trustCloudflare", json!(true)),
@@ -1315,12 +1322,15 @@ mod tests {
             settings[key] = value;
             assert!(validate(&settings).is_err(), "{key}");
         }
-        for alternate in ["127.0.0.1:3478", "127.0.0.2:3479", "host:3478", "0.0.0.0:3478",
+        for alternate in ["127.0.0.1:3478", "127.0.0.2:3478", "127.0.1.2:3479", "host:3478", "0.0.0.0:3478",
                           "169.254.1.1:3478", "224.0.0.1:3478"] {
             let mut settings = local.clone();
             settings["tcpStunObservers"]["alternate"] = json!(alternate);
             assert!(validate(&settings).is_err(), "{alternate}");
         }
+        let public = json!({"tcpStunListen":"0.0.0.0:3478","trustCloudflare":true,
+            "tcpStunObservers":{"primary":"64.83.0.81:3478","alternate":"64.83.0.167:3478"}});
+        assert!(validate(&public).is_err());
         assert!(validated_settings(&json!({"tcpStunListen":"0.0.0.0:3478"}))?.is_none());
         Ok(())
     }
@@ -1329,7 +1339,7 @@ mod tests {
         use crate::assistance::Client;
 
         let client = Client::open(address, pin, false).await?;
-        let pair = TcpObserverPair { primary:"127.0.0.1:3478".parse()?, alternate:"127.0.0.2:3478".parse()? };
+        let pair = TcpObserverPair { primary:"127.0.0.1:3478".parse()?, alternate:"127.0.1.2:3478".parse()? };
         let create = json!({"Endpoint":"127.0.0.1:44000","HostRoom":"123456","Mode":"phantun",
                             "Commitment":"A".repeat(64),"TcpStunObservers":{"alternate":"203.0.113.9:3478"}});
         let (single, _) = client.create_pair_room(create.clone()).await?;

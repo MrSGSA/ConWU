@@ -61,6 +61,9 @@ impl Journal {
         rounds
     }
     pub fn push(&self, level: &str, message: &str) {
+        self.push_with_collision(level, message, None);
+    }
+    pub(crate) fn push_with_collision(&self, level: &str, message: &str, collision: Option<Value>) {
         let text = redact(message);
         match level {
             "ERROR" => tracing::error!("{text}"),
@@ -68,7 +71,8 @@ impl Journal {
             "DEBUG" => tracing::debug!("{text}"),
             _ => tracing::info!("{text}"),
         }
-        let row = json!({"id":conwu_core::id(),"timestamp":conwu_core::unix_seconds()*1000,"text":format!("[{level}] {text}")});
+        let mut row = json!({"id":conwu_core::id(),"timestamp":conwu_core::unix_seconds()*1000,"text":format!("[{level}] {text}")});
+        if let Some(collision) = collision { row["collision_sync"] = collision; }
         self.append(row);
     }
     pub fn punch_summary(&self, summary: Value) {

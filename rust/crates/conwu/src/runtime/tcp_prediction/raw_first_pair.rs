@@ -88,7 +88,7 @@ impl Engine {
         let round_deadline = time::Instant::now() + window;
         let collision_sync = raw_collision::enabled(state);
         let prediction_deadline = if collision_sync {
-            round_deadline - raw_collision::RESERVE.min(window)
+            round_deadline - raw_collision::reserve(state).min(window)
         } else { round_deadline };
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let mut receiver = None;
@@ -257,14 +257,30 @@ impl Engine {
                 }
                 Ok(None)
             });
+        let report_abort = |reason| {
+            if let Some(timing) = trace.abort_collision(reason) {
+                client.report_raw_collision(state, round, timing);
+            }
+        };
         let result = tokio::select! {
-            _ = stop.cancelled() => Err(anyhow::anyhow!("首配已取消")),
-            _ = entry.retired.cancelled() => Err(ExitChanged.into()),
-            outcome = time::timeout_at(round_deadline, operation) =>
-                outcome.unwrap_or_else(|_| Err(RawRoundExpired.into())),
+            _ = stop.cancelled() => {
+                report_abort(raw_collision::Reason::Cancelled);
+                Err(anyhow::anyhow!("首配已取消"))
+            }
+            _ = entry.retired.cancelled() => {
+                report_abort(raw_collision::Reason::EgressChanged);
+                Err(ExitChanged.into())
+            }
+            outcome = time::timeout_at(round_deadline, operation) => outcome.unwrap_or_else(|_| {
+                report_abort(raw_collision::Reason::RoundDeadline);
+                Err(raw_collision::Reason::RoundDeadline.expired())
+            }),
         };
         if let Some(receiver) = receiver { receiver.finish().await; }
         if let Err(error) = &result {
+            if error.is::<discovery::StunLeaseLost>() {
+                report_abort(raw_collision::Reason::ObserverLost);
+            }
             if error.is::<ExitChanged>() { self.tcp_prediction.retire(&entry); }
             trace.error(error);
             trace.close(if error.is::<RawRoundExpired>() { "round_expired" } else { "pairing_failed" });
@@ -311,7 +327,8 @@ impl Engine {
             };
             let (sub_round, start) = if synchronized {
                 trace.stage("collision_wait_peer");
-                session.client.wait_raw_collision(state, session.round, idx).await?
+                session.client.wait_raw_collision(state, session.round, idx,
+                    |timing| trace.collision_timing(timing)).await?
             } else { (Uuid::new_v4(), time::Instant::now()) };
             let subround_end = || if synchronized { start + raw_collision::ACTIVE_WINDOW }
                 else { time::Instant::now() + collision::COLLISION_ROUND_WINDOW };

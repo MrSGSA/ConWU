@@ -39,7 +39,7 @@ async fn first_pair_uses_the_configured_stun_observer_when_the_room_has_no_pair(
     }
 
     let primary = TcpListener::bind((LOCAL, 0)).await?;
-    let alternate_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), primary.local_addr()?.port());
+    let alternate_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 1, 2), primary.local_addr()?.port());
     let alternate = TcpListener::bind(alternate_address).await?;
     let first_mapping: SocketAddrV4 = "198.51.100.10:43000".parse()?;
     let second_mapping: SocketAddrV4 = "198.51.100.10:43001".parse()?;
@@ -70,6 +70,22 @@ async fn first_pair_uses_the_configured_stun_observer_when_the_room_has_no_pair(
     assert_eq!(observation["mapping"], "different_port");
     assert_eq!(observation["alternate"]["observer"], alternate_address.to_string());
     assert_eq!(observation["primaryCheck"]["mapped"], first_mapping.to_string());
+    Ok(())
+}
+
+#[test]
+fn client_rejects_same_subnet_observers_before_and_after_dns_resolution() -> Result<()> {
+    let primary: SocketAddrV4 = "64.83.0.81:3478".parse()?;
+    let mut settings = Settings::default();
+    settings.tcp_stun = vec![primary.to_string()];
+    settings.extra.insert("tcpNatAlternateObserver".into(), serde_json::json!("64.83.0.167:3478"));
+    assert!(settings.validate().is_err());
+    settings.tcp_stun = vec!["stun1.conwu.top:3478".into()];
+    settings.validate()?;
+    assert_eq!(settings.tcp_nat_observer(primary), None);
+    settings.extra.insert("tcpNatAlternateObserver".into(), serde_json::json!("51.83.201.84:3478"));
+    settings.validate()?;
+    assert_eq!(settings.tcp_nat_observer(primary), Some("51.83.201.84:3478".parse()?));
     Ok(())
 }
 

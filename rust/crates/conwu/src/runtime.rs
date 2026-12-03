@@ -1908,6 +1908,7 @@ impl Engine {
             create["RawPairRoles"] = json!(1);
             if crate::assistance::raw_collision::supported(mode) {
                 create[crate::assistance::raw_collision::CAPABILITY] = json!(1);
+                create[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
             }
         }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
@@ -1929,6 +1930,7 @@ impl Engine {
         let code = DirectCode { endpoint: locator_endpoint, mode: mode.into(), room: room.into(),
             punch: false, coordinator: true }.issue()?;
         let code = locator.share_code(&code);
+        let ticket_expires = host.ticket.expires;
         {
             let mut rooms = self.rooms.lock().unwrap();
             ensure!(Arc::ptr_eq(&n, &running.config.read().unwrap()), "网络设置已改变，请重新生成直连码");
@@ -1959,6 +1961,18 @@ impl Engine {
         let transport_stop = running.cancel.clone();
         self.tracker.spawn(async move {
             let key = state["Room"].as_str().unwrap().to_owned();
+            let invitation_expires = state["Expires"].as_i64().unwrap_or(0);
+            let mut signaling_expires = invitation_expires;
+            let set_ticket_expiry = |expires| {
+                let mut rooms = engine.rooms.lock().unwrap();
+                if let Some((host, _)) = rooms.get_mut(&id)
+                    && state["Commitment"] == host.key.commitment.as_str()
+                    && host.state.guest_public.is_empty()
+                {
+                    host.ticket.expires = expires;
+                    host.state.expires = expires;
+                }
+            };
             let mut ack_for: Option<(String, SocketAddr)> = None;
             let mut endpoint = endpoint;
             let mut reported_change = None;
@@ -1975,7 +1989,7 @@ impl Engine {
             let mut mimic_task = None::<tokio::task::JoinHandle<()>>;
             let mut previous_mimic = None;
             loop {
-                if state["Expires"].as_i64().unwrap_or(0) <= unix_seconds() {
+                if signaling_expires <= unix_seconds() {
                     engine.pair_log("INFO", "首配主机结束 reason=invitation_expired".into());
                     break;
                 }
@@ -2071,6 +2085,17 @@ impl Engine {
                     let matching = ["Room", "Token", "HostRoom", "Commitment", "Mode", "ProbePlan", "ProbeHash"]
                         .iter().all(|k| updated[*k] == state[*k]);
                     if !matching { engine.pair_log("WARN", "首配主机结束 reason=room_binding_changed".into()); break; }
+                    let round_expiry = if updated[crate::assistance::raw_collision::EXTENDED_CAPABILITY] == 1
+                        && crate::assistance::raw_collision::enabled(&updated)
+                    {
+                        let limit = invitation_expires.saturating_add(
+                            crate::assistance::raw_collision::ROUND_LIFETIME.as_secs() as i64 + 1);
+                        updated["Expires"].as_i64().unwrap_or(invitation_expires).clamp(invitation_expires, limit)
+                    } else { invitation_expires };
+                    if round_expiry != signaling_expires {
+                        signaling_expires = round_expiry;
+                        set_ticket_expiry(if round_expiry > invitation_expires { round_expiry } else { ticket_expires });
+                    }
                     let reported = updated["HostEndpoint"].as_str().and_then(|s| s.parse::<SocketAddr>().ok());
                     if reported_change.is_some() && reported == reported_change || follow_mapping && ack_for.is_none()
                         && reported.zip(endpoint).is_some_and(|(new, old)| new.ip() == old.ip()) {
@@ -2239,6 +2264,7 @@ impl Engine {
                 tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(400))=>{}}
             }
             probe_stop.cancel();
+            if signaling_expires > invitation_expires { set_ticket_expiry(ticket_expires); }
             if stop.is_cancelled() {
                 engine.pair_log("INFO", format!("首配主机结束 round={prior} reason=invitation_cancelled"));
             }
@@ -3416,6 +3442,7 @@ impl Engine {
                 input["RawPairRoles"] = json!(1);
                 if crate::assistance::raw_collision::supported(&code.mode) {
                     input[crate::assistance::raw_collision::CAPABILITY] = json!(1);
+                    input[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
                 }
             }
             input[crate::assistance::FORECAST_CAPABILITY] = json!(1);
@@ -4002,6 +4029,7 @@ impl Engine {
                                     "RawMultiCandidate",
                                     "RawPairRoles",
                                     crate::assistance::raw_collision::CAPABILITY,
+                                    crate::assistance::raw_collision::EXTENDED_CAPABILITY,
                                     "ProbePlan",
                                     "ProbeHash"
                                 ]

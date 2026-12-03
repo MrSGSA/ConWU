@@ -99,6 +99,12 @@ impl App {
         let configured = self.db.read().unwrap().log_level.clone();
         if Self::log_enabled(level, &configured) { self.logs.push(level, text); }
     }
+    pub(crate) fn log_room_event(&self, event: crate::assistance::RoomEvent) {
+        let configured = self.db.read().unwrap().log_level.clone();
+        if Self::log_enabled("INFO", &configured) {
+            self.logs.push_with_collision("INFO", &event.text, event.collision_sync);
+        }
+    }
     fn log_enabled(level: &str, configured: &str) -> bool {
         let rank = |s: &str| match s.to_ascii_lowercase().as_str() {
             "off" => 5,
