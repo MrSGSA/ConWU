@@ -1,9 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::mpsc, time};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+const PROBE_WINDOW: Duration = Duration::from_millis(800);
+const RETRY: Duration = Duration::from_secs(60);
 
 pub struct Lease {
     pub endpoint: SocketAddr,
@@ -25,8 +30,12 @@ enum Kind {
     },
 }
 impl Lease {
-    pub fn port(&self) -> u16 {
-        self.port
+    fn protocol(&self) -> &'static str {
+        match self.kind {
+            Kind::Pcp(_) => "pcp",
+            Kind::Pmp => "nat_pmp",
+            Kind::Upnp { .. } => "upnp_igd",
+        }
     }
 
     /// Extend the owned mapping in place: closing it first would interrupt an
@@ -45,9 +54,7 @@ impl Lease {
                 .await?
             }
             Kind::Pmp => {
-                let response = exchange(self.local, self.gateway, &[0, 0], 12).await?;
-                ensure!(response[..4] == [0, 128, 0, 0], "NAT-PMP 公网地址应答无效");
-                let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&response[8..12])?);
+                let ip = pmp_public(self.local, self.gateway).await?;
                 let (port, lifetime) = pmp_exchange(
                     self.local,
                     self.gateway,
@@ -87,20 +94,6 @@ impl Lease {
         self.expires = Instant::now() + Duration::from_secs(lifetime as u64);
         Ok(())
     }
-    pub async fn acquire(port: u16, pcp_pmp: bool) -> Result<Self> {
-        let (local, gateway) = tokio::task::spawn_blocking(route).await??;
-        if let Ok(lease) = upnp(local, gateway, port).await {
-            return Ok(lease);
-        }
-        ensure!(pcp_pmp, "网关 UPnP 未提供可用映射；PCP/NAT-PMP 后备未开启");
-        if let Ok(lease) = pcp(local, gateway, port).await {
-            return Ok(lease);
-        }
-        if let Ok(lease) = pmp(local, gateway, port).await {
-            return Ok(lease);
-        }
-        anyhow::bail!("UPnP、PCP 与 NAT-PMP 均未取得公网映射")
-    }
     pub async fn close(&self) -> Result<()> {
         match &self.kind {
             Kind::Pcp(nonce) => {
@@ -115,7 +108,7 @@ impl Lease {
                 .await?;
             }
             Kind::Pmp => {
-                pmp_exchange(self.local, self.gateway, self.port, self.endpoint.port(), 0).await?;
+                pmp_exchange(self.local, self.gateway, self.port, 0, 0).await?;
             }
             Kind::Upnp {
                 client,
@@ -134,6 +127,180 @@ impl Lease {
             }
         }
         Ok(())
+    }
+}
+
+struct UpnpGateway {
+    client: reqwest::Client,
+    url: url::Url,
+    service: String,
+}
+
+enum Gateway {
+    Upnp(UpnpGateway),
+    Pmp(Ipv4Addr),
+    Pcp,
+}
+
+impl Gateway {
+    fn protocol(&self) -> &'static str {
+        match self {
+            Self::Upnp(_) => "upnp_igd",
+            Self::Pmp(_) => "nat_pmp",
+            Self::Pcp => "pcp",
+        }
+    }
+
+    async fn map(self, local: Ipv4Addr, gateway: Ipv4Addr, port: u16) -> Result<Lease> {
+        match self {
+            Self::Upnp(igd) => upnp_lease(igd.client, igd.url, igd.service, local, gateway, port).await,
+            Self::Pmp(ip) => pmp(local, gateway, port, ip).await,
+            Self::Pcp => pcp(local, gateway, port).await,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeFailure {
+    NoGateway,
+    Unsupported,
+    Timeout,
+}
+
+impl ProbeFailure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::NoGateway => "no_default_ipv4_gateway",
+            Self::Unsupported => "no_gateway_with_public_ipv4",
+            Self::Timeout => "probe_timeout",
+        }
+    }
+}
+
+async fn probe_within<T>(
+    probe: impl std::future::Future<Output = Result<T, ProbeFailure>>,
+) -> Result<T, ProbeFailure> {
+    time::timeout(PROBE_WINDOW, probe).await.unwrap_or(Err(ProbeFailure::Timeout))
+}
+
+async fn probe_gateway(port: u16) -> Result<(Ipv4Addr, Ipv4Addr, Gateway), ProbeFailure> {
+    use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+    let end = time::Instant::now() + PROBE_WINDOW;
+    let (local, gateway) = probe_within(async {
+        tokio::task::spawn_blocking(route).await.ok().and_then(Result::ok).ok_or(ProbeFailure::NoGateway)
+    }).await?;
+    // Race read-only discovery. Prefer a gateway that already confirmed
+    // public IPv4. PCP ANNOUNCE can only confirm protocol support.
+    let mut probes = FuturesUnordered::new();
+    probes.push(async move {
+        let igd = upnp(local, gateway).await?;
+        public_endpoint(upnp_ip(&igd.client, &igd.url, &igd.service).await?, port)?;
+        Ok::<_, anyhow::Error>(Gateway::Upnp(igd))
+    }.boxed());
+    probes.push(async move {
+        let ip = pmp_public(local, gateway).await?;
+        public_endpoint(ip, port)?;
+        Ok(Gateway::Pmp(ip))
+    }.boxed());
+    probes.push(async move {
+        let mut request = pcp_wire(local, port, port, [0; 12], 0);
+        request[1] = 0; // ANNOUNCE
+        let reply = exchange(local, gateway, &request[..24], 24).await?;
+        ensure!(reply[..4] == [2, 128, 0, 0], "PCP ANNOUNCE 应答无效");
+        Ok(Gateway::Pcp)
+    }.boxed());
+    let mut fallback = None;
+    let failure = loop {
+        match time::timeout_at(end, probes.next()).await {
+            Ok(Some(Ok(Gateway::Pcp))) => fallback = Some((local, gateway, Gateway::Pcp)),
+            Ok(Some(Ok(protocol))) => return Ok((local, gateway, protocol)),
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break ProbeFailure::Unsupported,
+            Err(_) => break ProbeFailure::Timeout,
+        }
+    };
+    fallback.ok_or(failure)
+}
+
+type EndpointState = Arc<Mutex<Option<(SocketAddr, Ipv4Addr, Instant)>>>;
+
+pub(crate) struct Mapping {
+    endpoint: EndpointState,
+    pub(crate) stop: CancellationToken,
+    pub(crate) finished: CancellationToken,
+}
+
+impl Mapping {
+    pub(crate) fn start(port: u16, parent: &CancellationToken, tracker: &TaskTracker,
+        events: mpsc::Sender<crate::runtime::Event>) -> Self
+    {
+        let mapping = Self { endpoint: Arc::default(), stop: parent.child_token(), finished: CancellationToken::new() };
+        let (endpoint, stop, finished) = (mapping.endpoint.clone(), mapping.stop.clone(), mapping.finished.clone());
+        tracker.spawn(async move {
+            let _finished = finished.drop_guard();
+            let mut lease: Option<Lease> = None;
+            let mut delay = Duration::ZERO;
+            let record = |protocol, status, reason: Option<&str>, endpoint| {
+                let _ = events.try_send(crate::runtime::Event::GatewayMapping(serde_json::json!({
+                    "port":port, "protocol":protocol, "status":status, "reason":reason, "endpoint":endpoint,
+                })));
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = time::sleep(delay) => {}
+                }
+                if let Some(current) = lease.as_mut() {
+                    if current.expires <= Instant::now() {
+                        lease = None;
+                    } else if current.extend().await.is_ok() {
+                        *endpoint.lock().unwrap() = Some((current.endpoint, current.local, current.expires));
+                        record(Some(current.protocol()), "renewed", None, Some(current.endpoint));
+                        delay = current.renew.saturating_duration_since(Instant::now());
+                        continue;
+                    } else {
+                        record(Some(current.protocol()), "renew_failed", Some("lease_renewal_failed"), Some(current.endpoint));
+                        delay = RETRY.min(current.expires.saturating_duration_since(Instant::now()));
+                        continue;
+                    }
+                }
+                *endpoint.lock().unwrap() = None;
+                delay = RETRY;
+                match probe_gateway(port).await {
+                    Ok((local, gateway, protocol)) if !stop.is_cancelled() => {
+                        let name = protocol.protocol();
+                        match protocol.map(local, gateway, port).await {
+                            Ok(current) => {
+                                *endpoint.lock().unwrap() = Some((current.endpoint, current.local, current.expires));
+                                record(Some(name), "mapped", None, Some(current.endpoint));
+                                delay = current.renew.saturating_duration_since(Instant::now());
+                                lease = Some(current);
+                            }
+                            Err(error) => {
+                                let reason = crate::logging::redact(&error.to_string());
+                                record(Some(name), "mapping_failed", Some(&reason), None);
+                            }
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(error) => record(None, "unavailable", Some(error.reason()), None),
+                }
+            }
+            *endpoint.lock().unwrap() = None;
+            if let Some(lease) = lease {
+                let result = lease.close().await;
+                record(Some(lease.protocol()), if result.is_ok() { "released" } else { "release_failed" },
+                    result.is_err().then_some("lease_cleanup_failed"), Some(lease.endpoint));
+            }
+        });
+        mapping
+    }
+
+    pub(crate) fn endpoint(&self) -> Option<(SocketAddr, Ipv4Addr)> {
+        if self.stop.is_cancelled() { return None; }
+        self.endpoint.lock().unwrap().filter(|(_, _, expires)| *expires > Instant::now())
+            .map(|(endpoint, local, _)| (endpoint, local))
     }
 }
 fn public_endpoint(ip: Ipv4Addr, port: u16) -> Result<SocketAddr> {
@@ -206,9 +373,15 @@ async fn pcp_exchange(
 async fn pcp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16) -> Result<Lease> {
     let nonce = conwu_core::crypto::random();
     let (ip, external, lifetime) = pcp_exchange(local, gateway, port, port, nonce, 3600).await?;
-    ensure!(lifetime >= 30, "PCP 租期过短");
+    let endpoint = (|| {
+        ensure!(lifetime >= 30, "PCP 租期过短");
+        public_endpoint(ip, external)
+    })();
+    if endpoint.is_err() && external != 0 && lifetime > 0 {
+        let _ = pcp_exchange(local, gateway, port, external, nonce, 0).await;
+    }
     Ok(Lease {
-        endpoint: public_endpoint(ip, external)?,
+        endpoint: endpoint?,
         renew: Instant::now() + Duration::from_secs(lifetime as u64 / 2),
         expires: Instant::now() + Duration::from_secs(lifetime as u64),
         kind: Kind::Pcp(nonce),
@@ -230,24 +403,36 @@ async fn pmp_exchange(
     request[6..8].copy_from_slice(&external.to_be_bytes());
     request[8..12].copy_from_slice(&lifetime.to_be_bytes());
     let response = exchange(local, gateway, &request, 16).await?;
-    ensure!(
-        response[..4] == [0, 130, 0, 0] && response[8..10] == internal.to_be_bytes(),
-        "NAT-PMP 映射无效"
-    );
+    pmp_mapping(&response, internal)
+}
+fn pmp_mapping(response: &[u8], internal: u16) -> Result<(u16, u32)> {
+    ensure!(response.len() >= 16 && response[..4] == [0, 130, 0, 0]
+        && response[8..10] == internal.to_be_bytes(), "NAT-PMP 映射无效");
     Ok((
         u16::from_be_bytes(response[10..12].try_into()?),
         u32::from_be_bytes(response[12..16].try_into()?),
     ))
 }
-async fn pmp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16) -> Result<Lease> {
+async fn pmp_public(local: Ipv4Addr, gateway: Ipv4Addr) -> Result<Ipv4Addr> {
     let response = exchange(local, gateway, &[0, 0], 12).await?;
-    ensure!(response[..4] == [0, 128, 0, 0], "NAT-PMP 公网地址应答无效");
-    let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&response[8..12])?);
+    pmp_address(&response)
+}
+fn pmp_address(response: &[u8]) -> Result<Ipv4Addr> {
+    ensure!(response.len() >= 12 && response[..4] == [0, 128, 0, 0], "NAT-PMP 公网地址应答无效");
+    Ok(Ipv4Addr::from(<[u8; 4]>::try_from(&response[8..12])?))
+}
+async fn pmp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16, ip: Ipv4Addr) -> Result<Lease> {
     public_endpoint(ip, port)?;
     let (external, lifetime) = pmp_exchange(local, gateway, port, port, 3600).await?;
-    ensure!(lifetime >= 30, "NAT-PMP 租期过短");
+    let endpoint = public_endpoint(ip, external).and_then(|endpoint| {
+        ensure!(lifetime >= 30, "NAT-PMP 租期过短");
+        Ok(endpoint)
+    });
+    if endpoint.is_err() && lifetime > 0 {
+        let _ = pmp_exchange(local, gateway, port, 0, 0).await;
+    }
     Ok(Lease {
-        endpoint: public_endpoint(ip, external)?,
+        endpoint: endpoint?,
         renew: Instant::now() + Duration::from_secs(lifetime as u64 / 2),
         expires: Instant::now() + Duration::from_secs(lifetime as u64),
         kind: Kind::Pmp,
@@ -365,9 +550,11 @@ async fn upnp_ip(client: &reqwest::Client, url: &url::Url, service: &str) -> Res
         .context("网关无公网地址")?
         .parse()?)
 }
-async fn upnp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16) -> Result<Lease> {
+async fn upnp(local: Ipv4Addr, gateway: Ipv4Addr) -> Result<UpnpGateway> {
     let socket = UdpSocket::bind((local, 0)).await?;
-    socket.send_to(b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n","239.255.255.250:1900").await?;
+    let search = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+    let _ = socket.send_to(search, (gateway, 1900)).await;
+    socket.send_to(search, "239.255.255.250:1900").await?;
     let location = tokio::time::timeout(Duration::from_secs(2), async {
         let mut bytes = [0; 8192];
         loop {
@@ -421,7 +608,7 @@ async fn upnp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16) -> Result<Lease> {
             service.to_string(),
         )
     };
-    upnp_lease(client, url, service, local, gateway, port).await
+    Ok(UpnpGateway { client, url, service })
 }
 async fn upnp_lease(
     client: reqwest::Client,
@@ -547,6 +734,28 @@ fn route() -> Result<(Ipv4Addr, Ipv4Addr)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pmp_replies_are_bound_to_the_requested_port_and_require_a_success_result() -> Result<()> {
+        assert_eq!(pmp_address(&[0, 128, 0, 0, 0, 0, 0, 1, 198, 51, 100, 4])?, Ipv4Addr::new(198, 51, 100, 4));
+        let mut mapping = [0, 130, 0, 0, 0, 0, 0, 2, 0xa0, 0x28, 0xc3, 0x50, 0, 0, 14, 16];
+        assert_eq!(pmp_mapping(&mapping, 41000)?, (50000, 3600));
+        assert!(pmp_mapping(&mapping, 41001).is_err());
+        assert!(pmp_mapping(&mapping[..12], 41000).is_err());
+        mapping[3] = 2;
+        assert!(pmp_mapping(&mapping, 41000).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_silent_gateway_probe_returns_no_mapping_at_the_800_ms_budget() {
+        assert_eq!(PROBE_WINDOW, Duration::from_millis(800));
+        let began = time::Instant::now();
+        let result = time::timeout(Duration::from_millis(1300),
+            probe_within(std::future::pending::<Result<Gateway, ProbeFailure>>())).await;
+        assert!(matches!(result, Ok(Err(ProbeFailure::Timeout))));
+        assert!(began.elapsed() >= PROBE_WINDOW);
+    }
     #[tokio::test]
     async fn gateway_lookup_faults_distinguish_a_free_port_from_a_failed_query() -> Result<()> {
         use axum::{
@@ -654,7 +863,7 @@ mod tests {
             40000,
         )
         .await?;
-        assert_eq!(lease.port(), 40000);
+        assert_eq!(lease.port, 40000);
         assert_eq!(lease.endpoint, "203.0.113.9:51000".parse()?);
         lease.extend().await?;
         lease.close().await?;

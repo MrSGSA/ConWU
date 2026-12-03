@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use conwu_core::{
     crypto as c,
     identity::{Member, Profile},
-    nat_tcp_punch::collision::{CollisionRound, NatMappingKind},
+    nat_tcp_punch::collision::{CollisionRound, NatMappingKind, PortHint},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,7 +43,12 @@ impl Plan {
 #[serde(rename_all_fields = "PascalCase")]
 pub(in crate::assistance) enum MemberMessage {
     Capability,
-    Declare { round: Uuid, mapping: NatMappingKind },
+    Declare {
+        round: Uuid,
+        mapping: NatMappingKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_hint: Option<PortHint>,
+    },
     Update { update: Update, completion: Option<Completion> },
     Report(Report),
 }
@@ -134,14 +139,17 @@ impl MemberChannel<'_> {
         Ok(())
     }
 
-    pub(crate) async fn declare(self, client: &Client, round: Uuid, mapping: NatMappingKind) -> Result<NatMappingKind> {
+    pub(crate) async fn declare(
+        self, client: &Client, round: Uuid, mapping: NatMappingKind, port_hint: Option<&PortHint>,
+    ) -> Result<(NatMappingKind, Option<PortHint>)> {
         loop {
-            let post = self.post(MemberMessage::Declare { round, mapping })?;
+            let post = self.post(MemberMessage::Declare { round, mapping: mapping.coarse(), port_hint: port_hint.cloned() })?;
             match post.send(client).await {
                 Ok(response) => {
                     self.check(&response, round)?;
                     if !response["PeerMapping"].is_null() {
-                        return Ok(serde_json::from_value(response["PeerMapping"].clone())?);
+                        return Ok((serde_json::from_value(response["PeerMapping"].clone())?,
+                            serde_json::from_value(response["PeerPortHint"].clone())?));
                     }
                 }
                 Err(error) if transient_signal(&error) => {}
@@ -155,6 +163,7 @@ impl MemberChannel<'_> {
 #[derive(Default)]
 pub(in crate::assistance) struct MemberState {
     mapping: [Option<NatMappingKind>; 2],
+    port_hints: [Option<PortHint>; 2],
     schedule: Schedule,
 }
 
@@ -176,9 +185,17 @@ impl MemberState {
             RoomEvent { text: format!("成员协调 round={round} mode={} slot={member_slot} stage={stage}", input.mode), collision_sync: Some(fields) }
         };
         match message {
-            MemberMessage::Declare { mapping, .. } => {
+            MemberMessage::Declare { mapping, port_hint, .. } => {
+                ensure!(port_hint.as_ref().is_none_or(|hint| {
+                    *mapping == NatMappingKind::EdmSameIp && input.endpoint.parse::<std::net::SocketAddrV4>()
+                        .is_ok_and(|endpoint| hint.valid_for(*endpoint.ip()))
+                }), Reason::ContextMismatch.expired());
+                ensure!(self.mapping[slot].is_none() || self.port_hints[slot] == *port_hint,
+                    Reason::ContextMismatch.expired());
                 ensure!(*self.mapping[slot].get_or_insert(*mapping) == *mapping, Reason::ContextMismatch.expired());
+                self.port_hints[slot] = port_hint.clone();
                 response["PeerMapping"] = json!(self.mapping[1 - slot]);
+                response["PeerPortHint"] = json!(self.port_hints[1 - slot]);
             }
             MemberMessage::Report(report) => {
                 let mut timing = report.timing;
@@ -293,8 +310,8 @@ mod tests {
             request.verify(network, &p.member, endpoint.ip())?;
             assist.exchange_member_collision(network, request, &other.member, &mut Vec::new())
         };
-        message(&host, &guest, a_boot, a, MemberMessage::Declare { round, mapping: NatMappingKind::Eim })?;
-        message(&guest, &host, b_boot, b, MemberMessage::Declare { round, mapping: NatMappingKind::EdmSameIp })?;
+        message(&host, &guest, a_boot, a, MemberMessage::Declare { round, mapping: NatMappingKind::Eim, port_hint: None })?;
+        message(&guest, &host, b_boot, b, MemberMessage::Declare { round, mapping: NatMappingKind::EdmSameIp, port_hint: None })?;
         let update = |ack| MemberMessage::Update { update: Update { round, index: 0, ack, timing: None }, completion: None };
         assert!(message(&host, &guest, a_boot, a, update(None))?["RawCollision"].is_null());
         let scheduled = message(&guest, &host, b_boot, b, update(None))?;

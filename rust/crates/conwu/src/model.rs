@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use conwu_core::{crypto as c, identity::Profile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -48,6 +48,8 @@ pub struct Settings {
     #[serde(alias = "pacing_interval_ms", skip_serializing_if = "Option::is_none")]
     pub pacing_interval_ms: Option<u32>,
     pub tcp_peer_reflexive: bool,
+    #[serde(alias = "DisableSymmetricCollision")]
+    pub disable_symmetric_collision: bool,
     pub connection_source: String,
     pub direct_mode: bool,
     pub discovery_mode: String,
@@ -76,6 +78,7 @@ impl Default for Settings {
             stream_flow_lanes: false,
             pacing_interval_ms: None,
             tcp_peer_reflexive: true,
+            disable_symmetric_collision: false,
             connection_source: "custom".into(),
             direct_mode: true,
             discovery_mode: "pkarr".into(),
@@ -184,7 +187,8 @@ impl Settings {
     pub fn approved(&self, profile: &Profile, name: &str, entries: &[Entry]) -> Value {
         json!({"PathSelection":self.path_selection,"ConnectionSource":self.connection_source,"Entries":entries.iter().map(|e|json!({"PeerSlot":profile.member.slot,"Source":e.source})).collect::<Vec<_>>(),"EntryRefreshSeconds":self.entry_refresh_seconds,
             "TcpStun":self.tcp_stun,"CoordinatorBackup":false,"Service":self.service,"CertificatePin":self.certificate_pin,"HostListenPort":self.listen_port,
-            "StreamFlowLanes":self.stream_flow_lanes,"NetworkName":name,"DiscoveryMode":self.discovery_mode,"PairingService":self.pairing_service,"PairingCertificatePin":self.pairing_certificate_pin,"PkarrGateways":self.pkarr_gateways})
+            "StreamFlowLanes":self.stream_flow_lanes,"DisableSymmetricCollision":self.disable_symmetric_collision,
+            "NetworkName":name,"DiscoveryMode":self.discovery_mode,"PairingService":self.pairing_service,"PairingCertificatePin":self.pairing_certificate_pin,"PkarrGateways":self.pkarr_gateways})
     }
     pub fn inherit(&mut self, profile: &Profile, approved: &Value) -> Result<()> {
         ensure!(
@@ -204,6 +208,9 @@ impl Settings {
         self.service = approved["Service"].as_str().unwrap_or("").into();
         self.certificate_pin = approved["CertificatePin"].as_str().unwrap_or("").into();
         self.stream_flow_lanes = approved["StreamFlowLanes"].as_bool().unwrap_or(false);
+        if let Some(value) = approved.get("DisableSymmetricCollision") {
+            self.disable_symmetric_collision |= value.as_bool().context("碰撞设置必须为布尔值")?;
+        }
         if let Ok(servers) = serde_json::from_value(approved["TcpStun"].clone()) {
             self.tcp_stun = servers;
         }
@@ -222,6 +229,23 @@ impl Settings {
         }
         self.validate()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn symmetric_collision_opt_out_is_optional_and_preserved_on_approval() -> Result<()> {
+    use serde_json::json;
+    let mut settings: Settings = serde_json::from_value(json!({}))?;
+    assert!(!settings.disable_symmetric_collision);
+    assert!(serde_json::from_value::<Settings>(json!({"disableSymmetricCollision":"true"})).is_err());
+    let profile = Profile::create("phantun")?;
+    settings.path_selection = "phantun-only".into();
+    settings.disable_symmetric_collision = true;
+    let approval = settings.approved(&profile, "测试网络", &[]);
+    let mut guest = Settings::default();
+    guest.inherit(&profile, &approval)?;
+    assert!(guest.disable_symmetric_collision);
+    Ok(())
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

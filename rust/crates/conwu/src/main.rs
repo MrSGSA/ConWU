@@ -14,6 +14,7 @@ mod discovery;
 mod dns;
 mod flow;
 mod gateway;
+mod collision_feedback;
 #[cfg(windows)]
 mod installer;
 mod instance;

@@ -152,6 +152,8 @@ pub(crate) struct Summary {
     collision_sync: BTreeMap<usize, raw_collision::Timing>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     collision_workers: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collision_backoff: Option<crate::collision_feedback::Level>,
 }
 
 fn collision_timings<S: serde::Serializer>(
@@ -199,6 +201,7 @@ impl Trace {
                 stun_lease: None,
                 collision_sync: Default::default(),
                 collision_workers: Vec::new(),
+                collision_backoff: None,
             })),
         }
     }
@@ -267,6 +270,9 @@ impl Trace {
             "index":index + 1, "collision":collision, "role":if sprayer { "sprayer" } else { "opener" },
             "commands_queued":commands,
         }));
+    }
+    pub(super) fn collision_backoff(&self, level: crate::collision_feedback::Level) {
+        self.inner.lock().unwrap().collision_backoff = Some(level);
     }
     pub(in crate::runtime) fn tried_collision(&self) -> bool {
         let data = self.inner.lock().unwrap();

@@ -1400,7 +1400,7 @@ mod tests {
         });
         let boot = uuid::Uuid::new_v4();
         let endpoint = "127.0.0.1:44000".parse()?;
-        let (member, _) = client.member(&profile, boot, endpoint, false, false, None).await?;
+        let (member, _) = client.member(&profile, boot, endpoint, false, false, None, true).await?;
         assert!(member.get("DualTcpStun").is_none() && member.get("TcpStunObservers").is_none());
         let member_input = crate::assistance::MemberRequest::create(&profile, boot, endpoint)?;
         let legacy_member: Value = crate::transport::pinned_http(pin)?
@@ -1540,6 +1540,7 @@ mod tests {
                 direct_paths: None,
                 pkarr_source: None,
                 existing_endpoints: None,
+                gateway_endpoint: None,
                 existing_entry_only: false,
                 connection_paused: false,
             };

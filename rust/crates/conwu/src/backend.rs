@@ -616,6 +616,20 @@ impl App {
                         self.logs.collision_worker(&text, summary);
                     }
                 }
+                Event::GatewayMapping(fields) => {
+                    if matches!(fields["status"].as_str(), Some("mapped" | "renewed"))
+                        && let Some(port) = fields["port"].as_u64().and_then(|port| u16::try_from(port).ok())
+                    {
+                        self.engine.gateway_changed(port);
+                    }
+                    let level = match fields["status"].as_str() {
+                        Some("mapped" | "renewed" | "released") => "INFO",
+                        _ => "DEBUG",
+                    };
+                    if Self::log_enabled(level, &self.db.read().unwrap().log_level) {
+                        self.logs.gateway_mapping(level, fields);
+                    }
+                }
                 Event::PairRpc(fields) => {
                     if Self::log_enabled("INFO", &self.db.read().unwrap().log_level) {
                         self.logs.pair_rpc(fields);
@@ -1227,6 +1241,10 @@ impl App {
             if let Some(servers) = &local_stun {
                 settings.tcp_stun.clone_from(servers);
             }
+            let disable_collision = action.get("disableSymmetricCollision")
+                .map(|value| value.as_bool().context("碰撞设置必须为布尔值"))
+                .transpose()?.unwrap_or_default();
+            settings.disable_symmetric_collision = disable_collision;
             settings.path_selection = format!("{}-only", code.mode);
             let mut reserved = next
                 .networks
@@ -1269,7 +1287,7 @@ impl App {
             let retained = next.rejoin_credentials.last().cloned();
             self.commit(next)?;
             self.engine
-                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, local_stun);
+                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, local_stun, disable_collision);
             return Ok(Value::Null);
         }
         if kind == "resolve-entries" {

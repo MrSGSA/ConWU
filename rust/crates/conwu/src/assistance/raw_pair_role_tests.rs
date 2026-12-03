@@ -184,6 +184,10 @@ impl Pair {
     }
 
     fn open_with_collision(mode: &str, capabilities: [Option<u8>; 2], collision: [bool; 2]) -> Result<Self> {
+        Self::open_with_opt_out(mode, capabilities, collision, [false; 2])
+    }
+
+    fn open_with_opt_out(mode: &str, capabilities: [Option<u8>; 2], collision: [bool; 2], disabled: [bool; 2]) -> Result<Self> {
         let service = Assist::default();
         let addresses = ["192.0.2.1".parse()?, "198.51.100.1".parse()?];
         let plan = ProbePlan::new(mode, "192.0.2.2:3478".parse()?);
@@ -197,6 +201,7 @@ impl Pair {
             create[raw_collision::EXTENDED_CAPABILITY] = json!(1);
             create[raw_collision::RECOVERY_CAPABILITY] = json!(1);
         }
+        if disabled[0] { create[raw_collision::DISABLED] = json!(true); }
         let host = service.request("create", &create, addresses[0])?;
         let room = host["Room"].as_str().unwrap().to_owned();
         let mut join = json!({"Code":room,"Mode":mode,"RequestId":conwu_core::id(),
@@ -207,6 +212,7 @@ impl Pair {
             join[raw_collision::EXTENDED_CAPABILITY] = json!(1);
             join[raw_collision::RECOVERY_CAPABILITY] = json!(1);
         }
+        if disabled[1] { join[raw_collision::DISABLED] = json!(true); }
         let guest = service.request("join", &join, addresses[1])?;
         let guest = service.request(&room, &json!({"Token":guest["Token"],"ProbeHash":hash,
             "Endpoint":"198.51.100.1:48001","Ready":true}), addresses[1])?;
@@ -221,6 +227,83 @@ impl Pair {
         self.service.request(&self.room, &json!({"Token":participant["Token"],"RawPairRoleUpdate":value}),
             self.addresses[slot])
     }
+}
+
+#[test]
+fn either_first_pair_participant_can_disable_collision_for_older_peers() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind::{EdmSameIp, Eim};
+    for (mode, disabled) in [("phantun", [true, false]), ("mimic", [false, true])] {
+        let pair = Pair::open_with_opt_out(mode, [Some(1); 2], [true; 2], disabled)?;
+        for side in [&pair.host, &pair.guest] {
+            assert_eq!(side[raw_collision::DISABLED], true);
+            assert!(!raw_collision::enabled(side));
+        }
+        for (slot, mapping) in [EdmSameIp, Eim, EdmSameIp].into_iter().enumerate() {
+            let response = pair.update(slot % 2, &json!(PredictionUpdate {
+                round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
+                mapping_kind: Some(mapping), ..Default::default()
+            }))?;
+            assert!(response["Prediction"]["PeerMapping"].is_null());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn collision_samples_are_bound_to_the_sender_address_and_remain_optional() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::{NatMappingKind::EdmSameIp, PortHint};
+    let pair = Pair::open_with_collision("mimic", [Some(1); 2], [true; 2])?;
+    let public_ip = "192.0.2.1".parse()?;
+    let hint = PortHint { public_ip, kind: EdmSameIp, ports: vec![48000, 48100] };
+    let same = PredictionUpdate {
+        round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned), mapping_kind: Some(EdmSameIp),
+        collision_port_hint: Some(hint.clone()), ..Default::default()
+    };
+    pair.update(0, &json!(same))?;
+    let wrong = PredictionUpdate {
+        collision_port_hint: Some(PortHint { public_ip: "192.0.2.9".parse()?, ..hint.clone() }), ..same.clone()
+    };
+    assert!(pair.update(0, &json!(wrong)).is_err());
+    let legacy = PredictionUpdate { collision_port_hint: None, ..same };
+    pair.update(0, &json!(legacy))?;
+    let response = pair.update(1, &json!(legacy))?;
+    assert_eq!(response["Prediction"]["PeerPortHint"], json!(hint));
+    assert_eq!(response["Prediction"]["PeerMapping"], json!(EdmSameIp));
+    Ok(())
+}
+
+#[test]
+fn a_gateway_candidate_is_advertised_independently_of_the_stun_endpoint() -> Result<()> {
+    let service = Assist::default();
+    let source = "192.0.2.1".parse()?;
+    let create = json!({"Endpoint":"192.0.2.1:48000","GatewayEndpoint":"192.0.2.1:49000",
+        "HostRoom":"123456","Mode":"phantun","Commitment":"A".repeat(64)});
+    let state = service.request("create", &create, source)?;
+    assert_eq!(state["HostEndpoint"], "192.0.2.1:48000");
+    assert_eq!(state["GatewayEndpoint"], "192.0.2.1:49000");
+    assert_eq!(state["ShortCode"], true);
+    let room = state["Room"].as_str().unwrap();
+    let update = |gateway| service.request(room, &json!({
+        "Token":state["Token"], "GatewayEndpoint":gateway,
+    }), source);
+    assert!(update(Value::Null)?["GatewayEndpoint"].is_null());
+    let restored = update(json!("192.0.2.1:49001"))?;
+    assert_eq!(restored["HostEndpoint"], state["HostEndpoint"]);
+    assert_eq!(restored["Round"], state["Round"]);
+    let guest_source = "192.0.2.2".parse()?;
+    let guest = service.request("join", &json!({
+        "Code":room,"Mode":"phantun","Commitment":"B".repeat(64),"RequestId":conwu_core::id(),
+    }), guest_source)?;
+    assert_eq!(guest["GatewayEndpoint"], "192.0.2.1:49001");
+    let guest_poll = service.request(room, &json!({
+        "Token":guest["Token"],"GatewayEndpoint":"192.0.2.2:49002",
+    }), guest_source)?;
+    assert_eq!(guest_poll["GatewayEndpoint"], "192.0.2.1:49001");
+    let mut spoofed = create;
+    spoofed["GatewayEndpoint"] = json!("192.0.2.4:49000");
+    let state = service.request("create", &spoofed, source)?;
+    assert!(state["GatewayEndpoint"].is_null());
+    Ok(())
 }
 
 #[test]

@@ -7,7 +7,7 @@ pub(super) use crate::assistance::raw_pair_roles;
 pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
 use crate::discovery::tcp_nat::{DualIpCheck, DualIpMapping};
-use conwu_core::nat_tcp_punch::collision::{self, NatMappingKind};
+use conwu_core::nat_tcp_punch::collision::{self, NatMappingKind, PortHint};
 use super::{Engine, OuterPath, Route, Running, remote_member};
 use crate::{
     assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply,
@@ -55,6 +55,7 @@ const PUBLISH_WAIT: Duration = Duration::from_millis(1500);
 const RAW_SAMPLE_WAIT: Duration = Duration::from_secs(20);
 const ANCHOR_REUSE_DELAY: Duration = Duration::from_secs(120);
 const TARGET_POOL_RECHECK: Duration = Duration::from_secs(120);
+const SYMMETRIC_SAMPLE_WAIT: Duration = Duration::from_millis(2200);
 const RAW_TAIL_DELAY: Duration = Duration::from_millis(4);
 const RAW_MEMBER_OFFER_WAIT: Duration = Duration::from_secs(6);
 const RAW_MEMBER_WINDOW: Duration = Duration::from_secs(8);
@@ -320,6 +321,7 @@ struct CachedEgress {
     raw_pool_samples: Mutex<VecDeque<(time::Instant, [(u16, u16); 2])>>,
     target_pools: tokio::sync::Mutex<Option<TargetPools>>,
     dual_ip: tokio::sync::Mutex<Option<CachedDualIp>>,
+    symmetric_ports: tokio::sync::Mutex<Option<CachedPortHint>>,
     retired: CancellationToken,
 }
 
@@ -335,6 +337,12 @@ struct CachedDualIp {
     servers: Vec<String>,
     measured: time::Instant,
     result: Option<DualIpCheck>,
+}
+
+struct CachedPortHint {
+    alternate: SocketAddrV4,
+    measured: time::Instant,
+    hint: Option<PortHint>,
 }
 
 impl Cache {
@@ -368,6 +376,7 @@ impl Cache {
             raw_pool_samples: Default::default(),
             target_pools: Default::default(),
             dual_ip: Default::default(),
+            symmetric_ports: Default::default(),
             retired: CancellationToken::new(),
         });
         entries.insert(observer, entry.clone());
@@ -471,28 +480,29 @@ impl CachedEgress {
         Ok(result.clone())
     }
 
-    async fn triage_mapping(
+    async fn triage_profile(
         &self,
         path: ObservedPath,
         servers: &[String],
         stop: &CancellationToken,
         trace: &Trace,
-    ) -> NatMappingKind {
+        sample_ports: bool,
+    ) -> (NatMappingKind, Option<PortHint>) {
         if path.local == path.mapped {
             trace.stage("dual_ip_direct_public");
-            return NatMappingKind::Eim;
+            return (NatMappingKind::Eim, None);
         }
         let deadline = time::Instant::now() + WARMUP_WAIT / 2;
         let check = self.observe_dual_ip(path.observer, servers, deadline, false);
         let observed = tokio::select! {
-            _ = stop.cancelled() => return NatMappingKind::Unknown,
-            _ = self.retired.cancelled() => return NatMappingKind::Unknown,
+            _ = stop.cancelled() => return (NatMappingKind::Unknown, None),
+            _ = self.retired.cancelled() => return (NatMappingKind::Unknown, None),
             result = check => result,
         };
         match observed {
-            Ok(Some(result)) => {
+            Ok(Some(mut result)) => {
                 let current = result.confirms_egress(self.key.interface, self.key.local, self.key.public);
-                let mapping = if current {
+                let raw = if current {
                     match result.mapping {
                         DualIpMapping::Same => NatMappingKind::Eim,
                         DualIpMapping::DifferentPort => NatMappingKind::EdmSameIp,
@@ -502,18 +512,49 @@ impl CachedEgress {
                 } else {
                     NatMappingKind::Unknown
                 };
+                let hint = if raw == NatMappingKind::EdmSameIp && sample_ports {
+                    let profile = tokio::select! {
+                        _ = stop.cancelled() => return (NatMappingKind::Unknown, None),
+                        _ = self.retired.cancelled() => return (NatMappingKind::Unknown, None),
+                        profile = self.symmetric_port_profile(path.observer, result.alternate()) => profile,
+                    };
+                    profile.or_else(|| result.port_hint.clone())
+                } else {
+                    None
+                };
+                let mapping = hint.as_ref().map_or(raw, |hint| hint.kind);
+                result.symmetric_kind = (mapping.coarse() == NatMappingKind::EdmSameIp).then_some(mapping);
+                result.port_hint = hint.clone();
                 trace.dual_ip(result);
-                mapping
+                (mapping, hint)
             }
             Ok(None) => {
                 trace.stage("dual_ip_observer_unavailable");
-                NatMappingKind::Unknown
+                (NatMappingKind::Unknown, None)
             }
             Err(_) => {
                 trace.stage("dual_ip_check_timeout");
-                NatMappingKind::Unknown
+                (NatMappingKind::Unknown, None)
             }
         }
+    }
+
+    #[cfg(test)]
+    async fn triage_mapping(&self, path: ObservedPath, servers: &[String], stop: &CancellationToken, trace: &Trace) -> NatMappingKind {
+        self.triage_profile(path, servers, stop, trace, false).await.0
+    }
+
+    async fn symmetric_port_profile(&self, primary: SocketAddrV4, alternate: SocketAddrV4) -> Option<PortHint> {
+        let deadline = time::Instant::now() + SYMMETRIC_SAMPLE_WAIT;
+        let mut cached = time::timeout_at(deadline, self.symmetric_ports.lock()).await.ok()?;
+        if let Some(previous) = &*cached
+            && previous.alternate == alternate && previous.measured.elapsed() < TARGET_POOL_RECHECK
+        {
+            return previous.hint.clone();
+        }
+        let hint = discovery::tcp_nat::symmetric_port_hint(primary, alternate, self.key.public, deadline).await;
+        *cached = Some(CachedPortHint { alternate, measured: time::Instant::now(), hint: hint.clone() });
+        hint
     }
 
     async fn measure_target_pools(&self, primary: SocketAddrV4, alternate: SocketAddrV4) -> TargetPools {
@@ -945,6 +986,7 @@ struct Feedback {
     forecast: Option<DualForecast>,
     forecast_barrier: Option<crate::assistance::ForecastBarrierReply>,
     peer_mapping: Option<NatMappingKind>,
+    peer_port_hint: Option<PortHint>,
     round_trip: Duration,
 }
 
@@ -1000,6 +1042,7 @@ struct Session<'a> {
     round: Uuid,
     plan_hash: Option<String>,
     mapping_kind: Option<NatMappingKind>,
+    local_port_hint: Option<PortHint>,
     path: ObservedPath,
     observation: &'a tokio::sync::Mutex<Option<TcpObservation>>,
     target: SocketAddrV4,
@@ -1033,7 +1076,8 @@ impl Session<'_> {
         let supports_dual = can_burst && matches!(self.signal,
             Signal::Room { supports_dual: true, .. } | Signal::Member { supports_dual: true, .. });
         let update = PredictionUpdate { round: self.round, can_burst, offer, role_hint, plan_hash: self.plan_hash.clone(),
-            dual: supports_dual.then_some(DualPrediction { forecast }), mapping_kind: self.mapping_kind };
+            dual: supports_dual.then_some(DualPrediction { forecast }), mapping_kind: self.mapping_kind.map(NatMappingKind::coarse),
+            collision_port_hint: self.local_port_hint.clone() };
         match &self.signal {
             Signal::Member { profile, peer, boot, .. } => {
                 let reply = self.client.prediction(profile, *boot, self.path.mapped.into(), update).await?;
@@ -1048,7 +1092,7 @@ impl Session<'_> {
                 } else { None };
                 let dual = supports_dual && reply.supports_dual();
                 Ok(Feedback { senders: reply.senders, offer, dual, forecast, forecast_barrier: None,
-                    peer_mapping: reply.peer_mapping, round_trip: Duration::ZERO })
+                    peer_mapping: reply.peer_mapping, peer_port_hint: None, round_trip: Duration::ZERO })
             }
             Signal::Room { state, slot, .. } => {
                 let room = state["Room"].as_str().context("配对房间编号缺失")?;
@@ -1069,10 +1113,16 @@ impl Session<'_> {
                     request().await?
                 };
                 let reply = RoomPredictionReply::read(state, &response, self.round, *slot)?;
-                let offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
+                let mut offer = peer_attempt.and_then(|attempt| reply.offers.get(attempt)?.clone());
+                let hint = reply.peer_port_hint.filter(|hint| hint.valid_for(*self.target.ip()));
+                if self.mapping_kind.is_some_and(|kind| kind.coarse() == NatMappingKind::EdmSameIp)
+                    && let (Some(hint), Some(offer)) = (&hint, &mut offer)
+                {
+                    hint.rank_prediction(&mut offer.ports);
+                }
                 let forecast = peer_attempt.and_then(|attempt| reply.forecasts.as_ref()?.get(attempt)?.clone());
                 Ok(Feedback { senders: reply.senders, offer, dual: supports_dual && reply.forecasts.is_some(),
-                    forecast, forecast_barrier: reply.forecast_barrier, peer_mapping: reply.peer_mapping, round_trip })
+                    forecast, forecast_barrier: reply.forecast_barrier, peer_mapping: reply.peer_mapping, peer_port_hint: hint, round_trip })
             }
         }
     }
@@ -1102,12 +1152,12 @@ impl Session<'_> {
     }
 
     async fn plan(&self, estimate: Option<&Estimate>, wait: Duration) -> Result<Option<SenderPlan>> {
-        Ok(self.plan_with_mapping(estimate, wait).await?.map(|(plan, _)| plan))
+        Ok(self.plan_with_mapping(estimate, wait).await?.map(|(plan, _, _)| plan))
     }
 
     async fn plan_with_mapping(
         &self, estimate: Option<&Estimate>, wait: Duration,
-    ) -> Result<Option<(SenderPlan, Option<NatMappingKind>)>> {
+    ) -> Result<Option<(SenderPlan, Option<NatMappingKind>, Option<PortHint>)>> {
         let raw_pair = matches!(self.signal, Signal::Room { state, .. } if raw_pair_roles(state));
         let estimate = estimate.filter(|e| !raw_pair || e.raw_pair_sender(self.path));
         let can_burst = estimate.is_some_and(|e| e.budget().is_some());
@@ -1121,12 +1171,12 @@ impl Session<'_> {
             loop {
                 let reply = self.signal(can_burst, role_hint, None, None).await?;
                 if let Some(senders) = reply.senders {
-                    return Ok::<_, anyhow::Error>(Some((senders, reply.dual, reply.peer_mapping)));
+                    return Ok::<_, anyhow::Error>(Some((senders, reply.dual, reply.peer_mapping, reply.peer_port_hint)));
                 }
                 time::sleep(interval).await;
             }
         };
-        let Some((senders, dual, peer_mapping)) = time::timeout(wait, responses).await.unwrap_or(Ok(None))?
+        let Some((senders, dual, peer_mapping, peer_port_hint)) = time::timeout(wait, responses).await.unwrap_or(Ok(None))?
         else {
             self.trace.close("plan_timeout");
             if raw_pair { return Err(crate::assistance::RawRoundExpired.into()); }
@@ -1152,7 +1202,7 @@ impl Session<'_> {
             }
             self.trace.close("neither_can_burst");
         }
-        Ok(Some((SenderPlan { senders, local_slot, can_burst, role_hint, dual }, peer_mapping)))
+        Ok(Some((SenderPlan { senders, local_slot, can_burst, role_hint, dual }, peer_mapping, peer_port_hint)))
     }
 
     fn synchronized_forecast(&self, plan: &SenderPlan) -> bool {
@@ -1335,6 +1385,7 @@ impl Session<'_> {
 
     async fn run_raw(&self, engine: &Arc<Engine>, running: &Arc<Running>, n: &crate::model::Network,
         entry: &CachedEgress, estimate: Option<&Estimate>, isolated: Option<&crate::raw::MemberReceiver>,
+        hint: Option<&PortHint>,
     ) -> Result<bool> {
         let mode = n.settings.mode()?;
         let estimate = estimate.filter(|entry| mode != "faketcp" || entry.raw_pair_sender(self.path));
@@ -1499,6 +1550,7 @@ impl Session<'_> {
                     |status| self.trace.stun_lease(status), offer, |ports| async {
                         let Some(mut ports) = ports else { self.trace.close("offer_timeout"); return Ok(false); };
                         if ports.is_empty() { self.trace.close("empty_offer"); return Ok(false); }
+                        if let Some(hint) = hint { hint.rank_prediction(&mut ports); }
                         if aligned {
                             ports.truncate(1);
                             if attempt > 0 { time::sleep(Duration::from_millis(45)).await; }
@@ -2182,7 +2234,7 @@ impl Engine {
             signal: Signal::Room { state, slot: if owner { 0 } else { 1 }, supports_dual: false },
             round,
             plan_hash: state["ProbeHash"].as_str().map(str::to_owned),
-            mapping_kind: None,
+            mapping_kind: None, local_port_hint: None,
             path,
             observation,
             target,
@@ -2262,7 +2314,7 @@ impl Engine {
             signal: Signal::Member { profile, peer: &peer, boot: running.boot, supports_dual },
             round,
             plan_hash: (network.settings.tcp_stun.len() == 1).then(|| ProbePlan::new(&profile.pair.mode, path.observer.into()).hash()).transpose()?,
-            mapping_kind: None,
+            mapping_kind: None, local_port_hint: None,
             path,
             observation: fake.as_ref().map_or(&running.tcp_observation, |mapping| mapping.observation()),
             target,
@@ -2270,7 +2322,8 @@ impl Engine {
         };
         let operation = async {
             if conwu_core::code::raw_tcp_mode(mode) {
-                let connected = session.reconnect_raw(self, running, &network, &entry, None, collision_deadline).await?;
+                let connected = session.reconnect_raw(self, running, &network, &entry, None, collision_deadline,
+                    state[crate::assistance::raw_collision::PORT_HINT_CAPABILITY] == 1).await?;
                 if connected {
                     trace.outer_path(authenticated_outer_path(running));
                     trace.stage("mesh_authenticated");

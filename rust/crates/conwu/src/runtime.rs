@@ -124,6 +124,8 @@ async fn coordinated_faketcp_does_not_reuse_a_listener_without_a_ready_receiver(
         observation_error: None,
         observation_retry_at: None,
         ipv6: None,
+        ipv4_finished: finished.clone(),
+        gateway: None,
     };
     app.engine.listeners.lock().unwrap().insert(key.clone(), listener);
     let old = cancel.clone();
@@ -148,6 +150,8 @@ async fn interrupted_mimic_stop_waits_for_the_same_helper_on_retry() -> Result<(
         policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None, direct_service: None },
         observation_error: None, observation_retry_at: None,
         ipv6: None,
+        ipv4_finished: finished.clone(),
+        gateway: None,
     });
     let mut first = Box::pin(app.engine.release_unused_listener(&key));
     assert!(futures_util::poll!(&mut first).is_pending() && cancel.is_cancelled());
@@ -175,6 +179,8 @@ struct GuestExchange<'a> {
 struct GuestAttempt {
     stop: CancellationToken,
     finished: CancellationToken,
+    disable_collision: bool,
+    collision_backoff: Arc<crate::collision_feedback::Backoff>,
 }
 
 struct GuestPair<'a> {
@@ -316,6 +322,7 @@ pub enum Event {
     },
     PunchSummary(Value),
     CollisionWorker { text: String, summary: Value },
+    GatewayMapping(Value),
     PairRpc(Value),
     Log {
         level: String,
@@ -341,6 +348,7 @@ pub struct Metrics {
     pub pkarr: Value,
     pub local_endpoints: Vec<String>,
     pub faketcp_stun_endpoint: Option<SocketAddr>,
+    pub gateway_endpoint: Option<SocketAddr>,
 }
 struct Route {
     carrier: String,
@@ -471,6 +479,7 @@ pub struct Running {
     coordinator_publication: RwLock<Option<CoordinatorPublication>>,
     // Scoped to this running network, including successive coordinator rounds.
     raw_sender_recovery: tcp_prediction::SenderRecovery,
+    collision_backoff: Arc<crate::collision_feedback::Backoff>,
     pub config: RwLock<Arc<Network>>,
     pub metrics: RwLock<Metrics>,
     pub memory: Option<Arc<Memory>>,
@@ -509,6 +518,8 @@ struct Listener {
     observation_error: Option<crate::raw::LocalCarrierError>,
     observation_retry_at: Option<Instant>,
     ipv6: Option<IpAddr>,
+    ipv4_finished: CancellationToken,
+    gateway: Option<crate::gateway::Mapping>,
 }
 impl Listener {
     fn observation_retry_due(&self) -> bool {
@@ -730,6 +741,7 @@ impl Engine {
             );
             let restart_discovery = changed_member || old.paused != network.paused
                 || !reconnect::same_local_settings(&old.settings, &network.settings);
+            let disable_collision = !old.settings.disable_symmetric_collision && network.settings.disable_symmetric_collision;
             let wake_discovery = restart_discovery || old.bootstrap != network.bootstrap
                 || old.peer_pkarr != network.peer_pkarr
                 || old.settings.extra.get("coordinatorEndpoints") != network.settings.extra.get("coordinatorEndpoints");
@@ -745,6 +757,11 @@ impl Engine {
             }
             if restart_discovery {
                 prior.reconnect.lock().unwrap().reset();
+            }
+            if disable_collision
+                && let Some(token) = self.assists.lock().unwrap().remove(&old.id)
+            {
+                token.cancel();
             }
             if wake_discovery {
                 prior.refresh.notify_one();
@@ -837,6 +854,7 @@ impl Engine {
             guest_attempt_finished,
             coordinator_publication: RwLock::new(None),
             raw_sender_recovery: Default::default(),
+            collision_backoff: Arc::default(),
             config: RwLock::new(Arc::new(network)),
             metrics: RwLock::new(metrics),
             memory,
@@ -930,17 +948,66 @@ impl Engine {
     // Both callers hold listener_transaction. Keep the entry on timeout so a
     // retry also waits for the old helper to exit before it reuses the port.
     async fn stop_listener(&self, key: &(String, u16)) -> Result<()> {
-        let finished = {
+        let (finished, gateway) = {
             let listeners = self.listeners.lock().unwrap();
             let Some(listener) = listeners.get(key) else { return Ok(()); };
             listener.cancel.cancel();
-            listener.finished.clone()
+            (listener.finished.clone(), listener.gateway.as_ref().map(|mapping| mapping.finished.clone()))
         };
-        tokio::time::timeout(Duration::from_secs(25), finished.cancelled())
+        tokio::time::timeout(Duration::from_secs(25), async {
+            finished.cancelled().await;
+            if let Some(gateway) = gateway { gateway.cancelled().await; }
+        })
             .await
             .context("旧监听未能及时释放，请查看承载组件状态")?;
         self.listeners.lock().unwrap().remove(key);
         Ok(())
+    }
+
+    fn gateway_allowed(&self, settings: &Settings) -> bool {
+        !self.memory && !settings.existing_only()
+            && settings.extra.get("disableGatewayMapping") != Some(&json!(true))
+    }
+
+    fn sync_gateway(&self, listener: &mut Listener, port: u16, enabled: bool) {
+        if enabled && !listener.ipv4_finished.is_cancelled() && !listener.cancel.is_cancelled() {
+            if listener.gateway.as_ref().is_none_or(|mapping| mapping.finished.is_cancelled()) {
+                listener.gateway = Some(crate::gateway::Mapping::start(
+                    port, &listener.cancel, &self.tracker, self.events.clone(),
+                ));
+            }
+        } else if let Some(mapping) = &listener.gateway {
+            mapping.stop.cancel();
+        }
+    }
+
+    fn gateway_endpoint(&self, settings: &Settings) -> Option<SocketAddr> {
+        if !self.gateway_allowed(settings) { return None; }
+        let mode = settings.mode().ok()?;
+        let port = settings.listen_port;
+        let mut listeners = self.listeners.lock().unwrap();
+        let listener = listeners.get_mut(&(mode.to_owned(), port))?;
+        self.sync_gateway(listener, port, true);
+        if listener.ipv4_finished.is_cancelled() { return None; }
+        let (endpoint, local) = listener.gateway.as_ref()?.endpoint()?;
+        if mode == "faketcp" {
+            let mappings = self.fake_mappings.read().unwrap();
+            let mapping = mappings.get(&port)?;
+            if mapping.cancel.is_cancelled() || mapping.local.ip() != local { return None; }
+        } else if raw_tcp_mode(mode) {
+            let controls = self.raw_controls.lock().unwrap();
+            let source = controls.get(&(mode.into(), port))?.source.ip();
+            if !source.is_unspecified() && source != local { return None; }
+        }
+        Some(endpoint)
+    }
+
+    pub(crate) fn gateway_changed(&self, port: u16) {
+        for running in self.networks.read().unwrap().values() {
+            if running.config.read().unwrap().settings.listen_port == port {
+                running.refresh.notify_one();
+            }
+        }
     }
     pub fn cancel_guest(&self, id: &str) {
         let mut guests = self.guests.lock().unwrap();
@@ -1025,6 +1092,7 @@ impl Engine {
     ) -> Result<()> {
         let _transaction = self.listener_transaction.lock().await;
         let port = settings.listen_port;
+        let gateway = autonomous && self.gateway_allowed(settings);
         let stun = &settings.tcp_stun;
         let key = (mode.into(), port);
         let policy = ListenerPolicy {
@@ -1055,6 +1123,9 @@ impl Engine {
                     || running.reconnect.lock().unwrap().collision_active())
         });
         if unchanged && !retry_observation && (!require_observation || self.faketcp_receiver(port).is_ok()) {
+            if let Some(listener) = self.listeners.lock().unwrap().get_mut(&key) {
+                self.sync_gateway(listener, port, gateway);
+            }
             return Ok(());
         }
         self.stop_listener(&key).await?;
@@ -1101,6 +1172,7 @@ impl Engine {
                 let mode = mode.to_owned();
                 let cancel = stop.clone();
                 let finished = finished.clone();
+                let ipv4_finished = ipv4_finished.clone();
                 self.tracker.spawn(async move {
                     let _finished = finished.drop_guard();
                     listener.serve(&engine, &mode, &cancel).await;
@@ -1110,33 +1182,35 @@ impl Engine {
             let observation_retry_at = observation_error.as_ref()
                 .filter(|_| ipv6.is_none() || !stun.is_empty())
                 .map(|_| Instant::now() + FAKETCP_OBSERVATION_RETRY);
-            self.listeners.lock().unwrap().insert(
-                key,
-                Listener {
+            let mut listener = Listener {
                     cancel: stop,
                     finished,
                     policy,
                     observation_error,
                     observation_retry_at,
                     ipv6,
-                },
-            );
+                    ipv4_finished,
+                    gateway: None,
+            };
+            self.sync_gateway(&mut listener, port, gateway);
+            self.listeners.lock().unwrap().insert(key, listener);
             return Ok(());
         }
         let listener = transport::listener(port, false).await?;
         let ipv6 = transport::listener(port, true).await.ok();
         let cancel = self.cancel.child_token();
-        self.listeners.lock().unwrap().insert(
-            key,
-            Listener {
+        let mut runtime_listener = Listener {
                 cancel: cancel.clone(),
                 finished: finished.clone(),
                 policy,
                 observation_error: None,
                 observation_retry_at: None,
                 ipv6: ipv6.as_ref().map(|_| Ipv6Addr::UNSPECIFIED.into()),
-            },
-        );
+                ipv4_finished: finished.clone(),
+                gateway: None,
+        };
+        self.sync_gateway(&mut runtime_listener, port, gateway);
+        self.listeners.lock().unwrap().insert(key, runtime_listener);
         let mut tasks = Vec::new();
         for listener in std::iter::once(listener).chain(ipv6) {
             let engine = self.clone();
@@ -2020,6 +2094,7 @@ impl Engine {
         let automatic = n.settings.manual_endpoint.is_empty();
         let native_port = n.settings.listen_port;
         let client = locator.connect().await?;
+        let gateway = automatic.then(|| self.gateway_endpoint(&n.settings)).flatten();
         let native_faketcp = mode == "faketcp";
         let follow_mapping = native_faketcp && client.endpoint.is_ipv4() && (follow_faketcp_stun || automatic);
         let direct_path_mode = conwu_core::code::supports_coordinated_direct_paths(mode);
@@ -2052,7 +2127,7 @@ impl Engine {
         };
         let mut same_source = match observe.await {
             Ok(path) => path,
-            Err(_) if direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
+            Err(_) if gateway.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
             Err(error) => return Err(error),
         };
         let endpoint = if follow_mapping {
@@ -2073,13 +2148,16 @@ impl Engine {
             }.await;
             match ipv4 {
                 Ok(path) => { same_source = Some(path); Some(path.mapped) }
-                Err(_) if direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
+                Err(_) if gateway.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
                 Err(error) => return Err(error),
             }
         } else {
             same_source.map(|path| path.mapped).or(endpoint).filter(|_| client.endpoint.is_ipv4())
         };
+        let gateway = gateway.or_else(|| automatic.then(|| self.gateway_endpoint(&n.settings)).flatten())
+            .filter(|_| client.endpoint.is_ipv4());
         let native_prepare = native_faketcp && endpoint.is_some();
+        let endpoint = endpoint.or(gateway);
         ensure!(endpoint.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
             "尚未取得可用的直连候选，请检查本机监听与协调入口");
         let prediction = same_source.filter(|_| stream_mode(mode) && automatic)
@@ -2093,6 +2171,7 @@ impl Engine {
             "RawHostPrediction":raw_tcp_mode(mode) && n.settings.manual_endpoint.is_empty(),
             "RawMultiCandidate":true,"RawRoundSync":true,"MimicEndpointRotation":mode == "mimic","ProbePlan":probe,"ProbeHash":probe_hash
         });
+        if let Some(gateway) = gateway { create["GatewayEndpoint"] = json!(gateway); }
         if let Some(paths) = &direct_paths {
             create["DirectPaths"] = json!(1);
             create["LanEndpoints"] = json!(paths.lan);
@@ -2102,7 +2181,9 @@ impl Engine {
         }
         if raw_tcp_mode(mode) && automatic && probe.is_some() {
             create["RawPairRoles"] = json!(1);
-            if crate::assistance::raw_collision::supported(mode) {
+            if n.settings.disable_symmetric_collision {
+                create[crate::assistance::raw_collision::DISABLED] = json!(true);
+            } else if crate::assistance::raw_collision::supported(mode) {
                 create[crate::assistance::raw_collision::CAPABILITY] = json!(1);
                 create[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
                 create[crate::assistance::raw_collision::RECOVERY_CAPABILITY] = json!(1);
@@ -2212,6 +2293,10 @@ impl Engine {
                 let ready = !native_prepare || prepared.is_some();
                 let ready_for = prepared.map(|peer: SocketAddr| peer.to_string()).unwrap_or_default();
                 let mut input = json!({"Token":state["Token"],"Ready":ready,"ReadyFor":ready_for,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
+                if automatic && client.endpoint.is_ipv4() {
+                    let config = running.config.read().unwrap().clone();
+                    input["GatewayEndpoint"] = json!(engine.gateway_endpoint(&config.settings));
+                }
                 if let Some((generation, guest)) = &ack_for {
                     input["HostAckFor"] = json!(generation);
                     input["AckEndpoint"] = json!(guest);
@@ -2648,6 +2733,7 @@ impl Engine {
                 if metrics.connected != connected {
                     if connected {
                         running.reconnect.lock().unwrap().connected();
+                        running.collision_backoff.connected();
                         if let Ok(mode) = n.settings.mode()
                             && let Some(retry) = self.listener_retries.lock().unwrap()
                                 .get_mut(&(mode.to_owned(), n.settings.listen_port))
@@ -2721,6 +2807,7 @@ impl Engine {
                         direct_paths: None,
                         pkarr_source: source,
                         existing_endpoints: Some(own),
+                        gateway_endpoint: metrics.gateway_endpoint.map(|endpoint| endpoint.to_string()),
                         existing_entry_only: n.settings.existing_only(),
                         connection_paused: n.paused,
                     };
@@ -2887,7 +2974,8 @@ impl Engine {
                 Some(client) => client,
                 None => crate::assistance::Client::open(&settings.service, &settings.certificate_pin, false).await?,
             };
-            let (state, rtt) = client.member(profile, running.boot, endpoint, true, prediction.is_some(), finished).await?;
+            let (state, rtt) = client.member(profile, running.boot, endpoint, true, prediction.is_some(), finished,
+                !settings.disable_symmetric_collision).await?;
             Ok::<_, anyhow::Error>((client, state, rtt))
         };
         let result = tokio::select! {
@@ -2919,6 +3007,7 @@ impl Engine {
         };
         let peer_boot = state["PeerBoot"].as_str().and_then(|id| id.parse().ok());
         let collision_deadline = crate::assistance::raw_collision::member_deadline(&state, rtt);
+        let collision_deadline = collision_deadline.filter(|_| !settings.disable_symmetric_collision);
         {
             let mut reconnect = running.reconnect.lock().unwrap();
             if !reconnect.begin(round, peer_boot, &request) { return true; }
@@ -3029,6 +3118,7 @@ impl Engine {
         own: &[SocketAddr],
         mapping: Option<discovery::TcpAddresses>,
         paths: Option<&DirectPaths>,
+        gateway: Option<SocketAddr>,
     ) {
         let name = self.device_name.read().unwrap().clone();
         let announcement = conwu_core::metadata::Announcement {
@@ -3036,14 +3126,15 @@ impl Engine {
             device: profile.member.device.clone(),
             revision: tcp_prediction::diagnostics::unix_ms(),
             expires: unix_seconds() + 120,
-            endpoint: mapping.map(|path| path.mapped).or_else(|| own.iter().find(|e| e.is_ipv4()).copied())
+            endpoint: gateway.or_else(|| mapping.map(|path| path.mapped)).or_else(|| own.iter().find(|e| e.is_ipv4()).copied())
                 .map(|endpoint| endpoint.to_string()).unwrap_or_default(),
             name: name.clone(),
             boot_id: Some(running.boot),
             traversal: crate::managed::capabilities(running).and_then(|c| serde_json::to_value(c).ok()),
             direct_paths: paths.and_then(|paths| serde_json::to_value(paths).ok()),
             pkarr_source: None,
-            existing_endpoints: Some(own.iter().map(ToString::to_string).collect()),
+            existing_endpoints: Some(own.iter().take(8).map(ToString::to_string).collect()),
+            gateway_endpoint: gateway.map(|endpoint| endpoint.to_string()),
             existing_entry_only: false,
             connection_paused: network.paused,
         };
@@ -3079,9 +3170,7 @@ impl Engine {
     async fn discovery_loop(self: Arc<Self>, running: Arc<Running>) {
         let mut last_publish = 0i64;
         let mut last_sequence = 0i64;
-        let mut gateway: Option<crate::gateway::Lease> = None;
-        let mut gateway_acquire: Option<tokio::task::JoinHandle<Option<crate::gateway::Lease>>> = None;
-        let mut next_gateway = 0;
+        let mut gateway_attempt = None::<(SocketAddr, Instant)>;
         let mut last_own = Vec::new();
         let mut last_ack = uuid::Uuid::nil();
         let mut candidate_attempts = CandidateAttempts::default();
@@ -3137,7 +3226,8 @@ impl Engine {
                     running.reconnect.lock().unwrap().reset();
                 } else {
                     let paths = direct_paths.then(|| self.local_direct_paths(&n, observed.map(|path| path.local.ip())));
-                    self.announce_member(&running, &n, profile, &announced_endpoints, observed, paths.as_ref()).await;
+                    self.announce_member(&running, &n, profile, &announced_endpoints, observed, paths.as_ref(),
+                        self.gateway_endpoint(&n.settings)).await;
                     let delay = running.reconnect.lock().unwrap().presence_delay();
                     if let Some(delay) = delay {
                         tokio::select! {
@@ -3242,43 +3332,10 @@ impl Engine {
             let mut own = tokio::select! {_=running.cancel.cancelled()=>break,r=discovery::resolve(&local,mode,&self.pkarr,&n.settings.pkarr_gateways)=>r};
             let mut faketcp_stun_endpoint = None;
             let mut mapping = None;
-            if gateway_acquire.as_ref().is_some_and(|task| task.is_finished()) {
-                gateway = gateway_acquire.take().unwrap().await.ok().flatten();
-            }
-            if !n.settings.existing_only()
-                && ipv4_available
-                && n.settings.extra.get("disableGatewayMapping") != Some(&json!(true))
-            {
-                if gateway
-                    .as_ref()
-                    .is_some_and(|g| g.port() != n.settings.listen_port)
-                {
-                    if let Some(old) = gateway.take() {
-                        let _ = old.close().await;
-                    }
-                    next_gateway = 0;
-                }
-                if gateway.as_ref().is_none_or(|g| g.renew <= Instant::now()) && now >= next_gateway
-                {
-                    if let Some(lease) = gateway.as_mut() {
-                        if lease.extend().await.is_err() && lease.expires <= Instant::now() {
-                            gateway = None;
-                        }
-                    } else if gateway_acquire.is_none() {
-                        // Discovery can use the current STUN path while the
-                        // optional gateway discovery waits for local replies.
-                        let port = n.settings.listen_port;
-                        gateway_acquire = Some(self.tracker.spawn(async move {
-                            crate::gateway::Lease::acquire(port, true).await.ok()
-                        }));
-                    }
-                    next_gateway = now + 15;
-                }
-                if let Some(g) = gateway.as_ref().filter(|g| g.expires > Instant::now()) {
-                    own.push(g.endpoint);
-                }
-            } else if let Some(g) = gateway.take() {
-                let _ = g.close().await;
+            let gateway = ipv4_available.then(|| self.gateway_endpoint(&n.settings)).flatten();
+            if let Some(endpoint) = gateway {
+                own.retain(|&candidate| candidate != endpoint);
+                own.insert(0, endpoint);
             }
             if !n.settings.existing_only() {
                 let ipv6 = if let Some(paths) = &paths { paths.ipv6 } else if stream_mode(mode) {
@@ -3341,6 +3398,7 @@ impl Engine {
                 let mut metrics = running.metrics.write().unwrap();
                 metrics.local_endpoints = own.iter().map(ToString::to_string).collect();
                 metrics.faketcp_stun_endpoint = faketcp_stun_endpoint;
+                metrics.gateway_endpoint = gateway;
             }
             let mut peer_candidates: Vec<SocketAddr> = Vec::new();
             let mut peer_boot = None;
@@ -3378,11 +3436,34 @@ impl Engine {
                 }
             }
             if coordinated {
-                self.announce_member(&running, &n, profile, &own, mapping, paths.as_ref()).await;
+                self.announce_member(&running, &n, profile, &own, mapping, paths.as_ref(), gateway).await;
                 if running.cancel.is_cancelled() { break; }
                 announced_endpoints.clone_from(&own);
                 if direct_paths && !connected && remote_member(profile).is_some() {
                     preferred_connected = self.reconnect_direct_paths(&running, &n, profile).await;
+                }
+                if !connected && !preferred_connected && !n.paused && ipv4_available && remote_member(profile).is_some() {
+                    let mapped = running.reconnect.lock().unwrap().gateway_endpoint();
+                    if let Some(peer) = mapped
+                        && gateway_attempt.is_none_or(|(last, at)| last != peer || at.elapsed() >= Duration::from_secs(30))
+                        && let Ok(_dialing) = running.dialing.clone().try_lock_owned()
+                    {
+                        gateway_attempt = Some((peer, Instant::now()));
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        let request = running.reconnect.lock().unwrap().report().0;
+                        let dial = async {
+                            match self.dial_reserved(&n.id, peer, &running).await {
+                                Ok(Some(dial)) => dial.authenticate_until(&running, &request, deadline).await,
+                                Ok(None) => tcp_prediction::wait_for_member_link(&running, deadline, Some(peer)).await,
+                                Err(_) => false,
+                            }
+                        };
+                        preferred_connected = tokio::select! {
+                            _ = running.cancel.cancelled() => break,
+                            _ = request.cancelled() => false,
+                            result = tokio::time::timeout_at(deadline, dial) => result.unwrap_or(false),
+                        };
+                    }
                 }
                 coordinator_available = preferred_connected || self.coordinate_member(&running, &n, profile, &own, mapping,
                     &mut member_client, &mut raw_reconnect).await;
@@ -3486,6 +3567,7 @@ impl Engine {
                 candidate_attempts.clear();
                 last_connected_since = connected_since;
                 mimic_bootstrap_wait = None;
+                gateway_attempt = None;
             }
             let raw = raw_tcp_mode(mode);
             if !connected && !preferred_connected && remote_member(profile).is_some()
@@ -3557,19 +3639,7 @@ impl Engine {
                 _ = running.cancel.cancelled() => break,
                 _ = running.refresh.notified() => { last_publish = 0; }
                 _ = tokio::time::sleep(poll) => {}
-                result = async { gateway_acquire.as_mut().unwrap().await }, if gateway_acquire.is_some() => {
-                    gateway_acquire = None;
-                    gateway = result.ok().flatten();
-                }
             }
-        }
-        if let Some(task) = gateway_acquire
-            && let Ok(Some(lease)) = task.await
-        {
-            let _ = lease.close().await;
-        }
-        if let Some(gateway) = gateway {
-            let _ = gateway.close().await;
         }
         *running.observed_tcp.write().unwrap() = None;
         running.tcp_observation.lock().await.take();
@@ -3585,12 +3655,15 @@ impl Engine {
         requested_ip: String,
         retained: Option<conwu_core::rejoin::Credential>,
         local_stun: Option<Vec<String>>,
+        disable_collision: bool,
     ) {
         self.cancel_guest(&id);
         self.guest_states.write().unwrap().insert(id.clone(),json!({"active":true,"owner":false,"state":"正在联系目标主机","code":"","verification":"","candidate":"","peerName":"","expires":unix_seconds()+300,"format":"compact","method":"direct","direct":true}));
         let stop = self.cancel.child_token();
         let finished = CancellationToken::new();
-        self.guests.lock().unwrap().insert(id.clone(), GuestAttempt { stop: stop.clone(), finished: finished.clone() });
+        self.guests.lock().unwrap().insert(id.clone(), GuestAttempt {
+            stop: stop.clone(), finished: finished.clone(), disable_collision, collision_backoff: Arc::default(),
+        });
         let engine = self.clone();
         self.tracker.spawn(async move {
             let _finished = finished.drop_guard();
@@ -3678,7 +3751,10 @@ impl Engine {
             });
             if raw_retry {
                 input["RawPairRoles"] = json!(1);
-                if crate::assistance::raw_collision::supported(&code.mode) {
+                let disabled = self.guests.lock().unwrap().get(id).is_some_and(|attempt| attempt.disable_collision);
+                if disabled {
+                    input[crate::assistance::raw_collision::DISABLED] = json!(true);
+                } else if crate::assistance::raw_collision::supported(&code.mode) {
                     input[crate::assistance::raw_collision::CAPABILITY] = json!(1);
                     input[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
                     input[crate::assistance::raw_collision::RECOVERY_CAPABILITY] = json!(1);
@@ -4034,7 +4110,9 @@ impl Engine {
         let probe = assistance.map(|(_, state)| crate::assistance::ProbePlan::read(state, &code.mode))
             .transpose()?.flatten();
         let direct_paths = assistance.map(|(_, state)| crate::assistance::room_host_paths(state)).transpose()?.flatten();
-        ensure!(!coordinated_only || probe.is_some() || direct_paths.is_some(), "协调服务器未提供统一探测配置");
+        let gateway = assistance.and_then(|(_, state)| state["GatewayEndpoint"].as_str())
+            .and_then(|endpoint| crate::assistance::candidate(endpoint).ok());
+        ensure!(!coordinated_only || probe.is_some() || direct_paths.is_some() || gateway.is_some(), "协调服务器未提供统一探测配置");
         if raw_prediction {
             tracing::debug!(mode = %code.mode, "首次配对进入原始 TCP 主机端口预测");
         }
@@ -4069,12 +4147,30 @@ impl Engine {
         // contact must allow that setup plus the bounded pairing RPC to finish.
         let initial_limit = if cfg!(windows) && code.mode == "mimic" { 55 } else { 8 };
         let attempted = Default::default();
-        let (preferred, local_sources) = if let (Some(paths), Some((_, state))) = (&direct_paths, assistance) {
+        let (mut preferred, local_sources) = if let (Some(paths), Some((_, state))) = (&direct_paths, assistance) {
             let tiers = paths.dial_tiers(state["SharedLan"] == true);
             let local = tiers.each_ref().map(|tier| tier.iter().map(|(_, source)| source.ip())
                 .collect::<std::collections::BTreeSet<_>>().len());
             (self.pair_direct_paths(&code.mode, state, paths, tiers, &request, stop, &attempted).await, Some(local))
         } else { (None, None) };
+        if preferred.is_none() && let Some(mapped) = gateway {
+            let dial = async {
+                let mut pipe = if stream_pair {
+                    transport::connect(&code.mode, mapped, "", true, &self.cancel).await?
+                } else {
+                    crate::raw::connect_ref(self, &code.mode, mapped, 0, stop, "网关映射首配").await?
+                };
+                let ticket = rpc(&mut pipe, &mut request.clone(), stop).await?.ticket.context("网关入口未返回配对票据")?;
+                validate_pair_ticket(&ticket, assistance.map(|(_, state)| state))?;
+                Ok::<_, anyhow::Error>((mapped, pipe, ticket))
+            };
+            preferred = tokio::select! {
+                _ = stop.cancelled() => anyhow::bail!("加入已取消"),
+                result = tokio::time::timeout(Duration::from_millis(1800), dial) => result.ok().and_then(Result::ok),
+            };
+            let status = if preferred.is_some() { "connected" } else { "fallback" };
+            self.pair_log("INFO", format!("首配网关入口 {status}"));
+        }
         let [lan, ipv6] = attempted.map(|n| n.into_inner());
         let path_reason = |offered: usize, tried: usize, lan_tier: bool| {
             if direct_paths.is_none() { "not_negotiated" }

@@ -4,7 +4,7 @@ use conwu_core::{
     code::{raw_tcp_mode, stream_mode},
     crypto as c,
     identity::{Member, Profile},
-    nat_tcp_punch::collision::NatMappingKind,
+    nat_tcp_punch::collision::{NatMappingKind, PortHint},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,6 +43,8 @@ pub(crate) struct PredictionUpdate {
     pub dual: Option<DualPrediction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mapping_kind: Option<NatMappingKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collision_port_hint: Option<PortHint>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -58,6 +60,7 @@ struct Declaration {
     hash: Option<String>,
     dual: bool,
     mapping: Option<NatMappingKind>,
+    port_hint: Option<PortHint>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -184,13 +187,17 @@ impl PredictionUpdate {
     }
 
     fn declaration(&self) -> Declaration {
-        Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone(), dual: self.dual.is_some(), mapping: self.mapping_kind }
+        Declaration { can_burst: self.can_burst, role: self.role_hint, hash: self.plan_hash.clone(),
+            dual: self.dual.is_some(), mapping: self.mapping_kind, port_hint: self.collision_port_hint.clone() }
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(!self.round.is_nil(), "端口预测轮次无效");
         ensure!((self.can_burst || self.role_hint.is_none()) && self.plan_hash.as_ref().is_none_or(|hash|
             hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())), "端口预测声明无效");
+        ensure!(self.collision_port_hint.as_ref().is_none_or(|hint| {
+            self.mapping_kind == Some(NatMappingKind::EdmSameIp) && hint.valid_for(hint.public_ip)
+        }), "碰撞采样提示无效");
         if let Some(offer) = &self.offer {
             ensure!(
                 self.can_burst
@@ -229,6 +236,8 @@ pub(crate) struct RoomPredictionReply {
     pub forecast_barrier: Option<ForecastBarrierReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_mapping: Option<NatMappingKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_port_hint: Option<PortHint>,
 }
 
 pub(super) fn check_room_prediction(state: &Value, response: &Value, round: Uuid) -> Result<()> {
@@ -290,6 +299,7 @@ impl RoomPrediction {
         if let Some(previous) = &state.ready[slot] {
             // Older clients omit MappingKind on polls and offers after declaring it.
             declaration.mapping = declaration.mapping.or(previous.mapping);
+            declaration.port_hint = declaration.port_hint.or_else(|| previous.port_hint.clone());
             ensure!(previous == &declaration, "端口预测配置或角色已改变");
         }
         // A rejected offer must not pin the role before this participant declares it.
@@ -361,7 +371,8 @@ impl RoomPrediction {
                 .and(state.forecasts[attempt].as_ref()).cloned()
         }));
         let peer_mapping = state.ready[1 - slot].as_ref().and_then(|peer| peer.mapping);
-        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts, forecast_barrier, peer_mapping })
+        let peer_port_hint = state.ready[1 - slot].as_ref().and_then(|peer| peer.port_hint.clone());
+        Ok(RoomPredictionReply { round: state.round, senders, offers, forecasts, forecast_barrier, peer_mapping, peer_port_hint })
     }
 }
 
@@ -780,6 +791,7 @@ mod tests {
             round, can_burst: true, offer: None, role_hint: Some(PredictionRole::Sequential),
             plan_hash: Some("a".repeat(64)), dual: Some(DualPrediction { forecast: None }),
             mapping_kind: None,
+            collision_port_hint: None,
         };
         let mut room = None;
         let window = |milliseconds, attempt| Some(ForecastWindow {

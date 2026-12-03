@@ -333,6 +333,7 @@ struct Participant {
     raw_collision_sync: bool,
     raw_collision_extended: bool,
     raw_collision_recovery: bool,
+    collision_disabled: bool,
     direct_paths: Option<DirectPaths>,
 }
 
@@ -353,6 +354,7 @@ struct Room {
     guest: Option<Participant>,
     withdrawn_guest: Option<Participant>,
     next_host_endpoint: Option<String>,
+    gateway_endpoint: Option<SocketAddr>,
     raw_prediction_supported: bool,
     raw_prediction_requested: bool,
     raw_multi_supported: bool,
@@ -460,8 +462,12 @@ impl Room {
     }
 
     fn raw_collision_sync(&self) -> bool {
-        self.raw_pair_roles_v1() && raw_collision::supported(&self.mode) && self.owner.raw_collision_sync
+        !self.collision_disabled() && self.raw_pair_roles_v1() && raw_collision::supported(&self.mode) && self.owner.raw_collision_sync
             && self.guest.as_ref().is_some_and(|guest| guest.raw_collision_sync)
+    }
+
+    fn collision_disabled(&self) -> bool {
+        self.owner.collision_disabled || self.guest.as_ref().is_some_and(|guest| guest.collision_disabled)
     }
 
     fn raw_collision_extended(&self) -> bool {
@@ -533,7 +539,10 @@ impl MemberReply {
             "PredictionWindowMilliseconds": window,
         });
         if prediction && window.is_some() { response["TcpDual"] = json!(1); }
-        if collision { response[raw_collision::MEMBER_CAPABILITY] = json!(1); }
+        if collision {
+            response[raw_collision::MEMBER_CAPABILITY] = json!(1);
+            response[raw_collision::PORT_HINT_CAPABILITY] = json!(1);
+        }
         response
     }
 }
@@ -577,6 +586,10 @@ pub fn candidate(s: &str) -> Result<SocketAddr> {
 fn matches_source(s: &str, source: IpAddr) -> Result<()> {
     ensure!(candidate(s)?.ip() == source, "候选与观察来源不符");
     Ok(())
+}
+
+fn gateway_candidate(value: &Value, source: IpAddr) -> Option<SocketAddr> {
+    candidate(value.as_str()?).ok().filter(|address| address.is_ipv4() && address.ip() == source)
 }
 
 fn direct_paths(input: &Value, mode: &str, source: IpAddr) -> Result<Option<DirectPaths>> {
@@ -718,11 +731,13 @@ impl Assist {
                     raw_collision_sync: input[raw_collision::CAPABILITY] == 1,
                     raw_collision_extended: input[raw_collision::EXTENDED_CAPABILITY] == 1,
                     raw_collision_recovery: input[raw_collision::RECOVERY_CAPABILITY] == 1,
+                    collision_disabled: input[raw_collision::DISABLED] == true,
                     direct_paths: paths,
                 },
                 guest: None,
                 withdrawn_guest: None,
                 next_host_endpoint: None,
+                gateway_endpoint: gateway_candidate(&input["GatewayEndpoint"], source),
                 raw_prediction_supported: conwu_core::code::raw_tcp_mode(&mode) && input["RawHostPrediction"] == true,
                 raw_prediction_requested: false,
                 raw_multi_supported: input["RawMultiCandidate"] == true,
@@ -766,7 +781,7 @@ impl Assist {
         })?;
         if action == "describe" {
             ensure!(r.invitation_live(), "辅助会话已过期");
-            ensure!(r.probe.is_some() || r.owner.direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
+            ensure!(r.probe.is_some() || r.gateway_endpoint.is_some() || r.owner.direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
                 "此会话请使用主机复制的完整直连码");
             return Ok(json!({"Mode":r.mode,"Expires":r.expires}));
         }
@@ -807,6 +822,7 @@ impl Assist {
                     raw_collision_sync: input[raw_collision::CAPABILITY] == 1,
                     raw_collision_extended: input[raw_collision::EXTENDED_CAPABILITY] == 1,
                     raw_collision_recovery: input[raw_collision::RECOVERY_CAPABILITY] == 1,
+                    collision_disabled: input[raw_collision::DISABLED] == true,
                     direct_paths: paths,
                 });
                 r.generation = conwu_core::id();
@@ -851,6 +867,9 @@ impl Assist {
             return Ok(room_state(&key, r, if owner { &r.owner } else { r.guest.as_ref().unwrap() }));
         }
         ensure!(p.source == source, "辅助会话来源已变化");
+        if owner && let Some(endpoint) = input.get("GatewayEndpoint") {
+            r.gateway_endpoint = gateway_candidate(endpoint, source);
+        }
         if input["Withdraw"] == true {
             ensure!(!owner, "只有申请方能撤回辅助申请");
             r.record_expiry(events);
@@ -992,7 +1011,17 @@ impl Assist {
         }
         let raw_update = input.get("RawPairRoleUpdate");
         if let Some(update) = raw_update.or_else(|| input.get("PredictionUpdate")) {
-            let update: PredictionUpdate = serde_json::from_value(update.clone())?;
+            let mut update: PredictionUpdate = serde_json::from_value(update.clone())?;
+            if raw_update.is_some() {
+                if r.collision_disabled() {
+                    update.mapping_kind = None;
+                    update.collision_port_hint = None;
+                }
+                let reported = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
+                ensure!(update.collision_port_hint.as_ref().is_none_or(|hint| {
+                    reported.endpoint.parse::<SocketAddrV4>().is_ok_and(|endpoint| hint.valid_for(*endpoint.ip()))
+                }), "碰撞采样与已登记的公网出口不符");
+            }
             ensure!(r.probe_hash.as_ref().is_none_or(|hash| update.plan_hash.as_ref() == Some(hash)),
                 "TCP 探测配置未确认");
             let active = r.round == update.round && r.round_deadline().is_some_and(|end| Instant::now() < end);
@@ -1401,6 +1430,12 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
     if dynamic {
         state["RawPairRoles"] = json!(1);
     }
+    if let Some(endpoint) = r.gateway_endpoint {
+        state["GatewayEndpoint"] = json!(endpoint);
+        state["ShortCode"] = json!(true);
+    }
+    if r.collision_disabled() { state[raw_collision::DISABLED] = json!(true); }
+    if r.raw_collision_sync() { state[raw_collision::PORT_HINT_CAPABILITY] = json!(1); }
     if r.raw_collision_sync() {
         state[raw_collision::CAPABILITY] = json!(1);
     }
@@ -2713,6 +2748,7 @@ impl Client {
         wait: bool,
         prediction: bool,
         finished: Option<uuid::Uuid>,
+        collision: bool,
     ) -> Result<(Value, Duration)> {
         let query = if wait { "?wait=1" } else { "" };
         let path = format!("v3/mesh/{}/tcp-assist{query}", p.pair.network);
@@ -2721,7 +2757,7 @@ impl Client {
             let mut request = MemberRequest::create(p, boot, endpoint)?;
             if prediction {
                 request.synchronize_prediction(p, finished)?;
-                if raw_collision::supported(&p.pair.mode) {
+                if collision && raw_collision::supported(&p.pair.mode) {
                     request.sign_member_collision(p, raw_collision::MemberMessage::Capability)?;
                 }
             }

@@ -20,6 +20,8 @@ pub(crate) use member::{AUTH_GRACE, MEMBER_CAPABILITY, MemberChannel, member_dea
 pub(crate) const CAPABILITY: &str = "RawCollisionSync";
 pub(crate) const EXTENDED_CAPABILITY: &str = "RawCollisionExtended";
 pub(crate) const RECOVERY_CAPABILITY: &str = "RawCollisionRecovery";
+pub(crate) const PORT_HINT_CAPABILITY: &str = "CollisionPortHints";
+pub(crate) const DISABLED: &str = "DisableSymmetricCollision";
 pub(super) const UPDATE: &str = "RawCollisionUpdate";
 pub(super) const REPORT: &str = "RawCollisionReport";
 pub(super) const COMPLETE: &str = "RawCollisionComplete";
@@ -74,6 +76,7 @@ impl Plan {
 
     fn for_slots(slot: u8, local: NatMappingKind, peer_slot: u8, peer: NatMappingKind) -> Option<Self> {
         use NatMappingKind::{EdmSameIp, Eim, Unknown};
+        let (local, peer) = (local.coarse(), peer.coarse());
         let directed = matches!((local, peer), (Eim, EdmSameIp) | (EdmSameIp, Eim));
         let dual_edm = (local, peer) == (EdmSameIp, EdmSameIp);
         // A single STUN pair cannot establish that the peer-facing mappings both vary.

@@ -26,6 +26,8 @@ pub struct Announcement {
     pub pkarr_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub existing_endpoints: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub existing_entry_only: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -148,6 +150,9 @@ impl Envelope {
                     .all(|s| s.parse().is_ok_and(|e| crate::code::valid_endpoint(&e)))),
             "公告入口集合无效"
         );
+        ensure!(a.gateway_endpoint.as_ref().is_none_or(|text| text.len() <= 64
+            && text.parse::<std::net::SocketAddr>().is_ok_and(|address| address.is_ipv4() && crate::code::valid_endpoint(&address))),
+            "公告网关入口无效");
         Ok(a)
     }
 }

@@ -3,6 +3,7 @@ use super::{
     observe_tcp_before, public, resolve_endpoint, stun_tcp, tcp_ipv4_route,
 };
 use anyhow::{Context, Result, ensure};
+use conwu_core::nat_tcp_punch::collision::{NatMappingKind, PortHint};
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -64,6 +65,12 @@ pub(crate) fn different_observer_subnets(primary: Ipv4Addr, alternate: Ipv4Addr)
 pub(crate) async fn target_pool_classification(primary: SocketAddrV4, alternate: SocketAddrV4) -> (&'static str, usize) {
     let evidence = pools::measure(primary, alternate).await;
     (evidence.verdict(), evidence.sample_count())
+}
+
+pub(crate) async fn symmetric_port_hint(
+    primary: SocketAddrV4, alternate: SocketAddrV4, public: Ipv4Addr, deadline: Instant,
+) -> Option<PortHint> {
+    pools::measure_before(primary, alternate, deadline).await.port_hint(public)
 }
 
 fn valid(address: SocketAddrV4) -> bool {
@@ -158,6 +165,9 @@ pub(crate) struct DualIpCheck {
     primary_check: Option<Sample>,
     pub(crate) mapping: DualIpMapping,
     pub(crate) recommend_ipv6: bool,
+    pub(crate) symmetric_kind: Option<NatMappingKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) port_hint: Option<PortHint>,
     pool_classification: &'static str,
     pool_check_status: &'static str,
     pool_samples: Option<usize>,
@@ -262,6 +272,14 @@ impl Report {
             primary_check: self.primary_check,
             mapping,
             recommend_ipv6: mapping == DualIpMapping::DifferentPublicIp,
+            symmetric_kind: (mapping == DualIpMapping::DifferentPort).then_some(NatMappingKind::EdmSameIp),
+            port_hint: self.primary.mapped.zip(alternate.mapped).and_then(|(primary, peer)| {
+                let hint = PortHint {
+                    public_ip: *primary.ip(), kind: NatMappingKind::EdmSameIp,
+                    ports: vec![primary.port(), peer.port()],
+                };
+                (mapping == DualIpMapping::DifferentPort && hint.valid_for(*peer.ip())).then_some(hint)
+            }),
             pool_classification: "unknown",
             pool_check_status: "not_sampled",
             pool_samples: None,

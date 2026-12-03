@@ -1,12 +1,13 @@
 use super::{check_route, valid};
 use crate::discovery::{stun_tcp, tcp_ipv4_route};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use conwu_core::nat_tcp_punch::collision::{NatMappingKind, PortHint, classify_port_samples};
 use serde::Serialize;
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
-use tokio::{net::TcpSocket, time::timeout};
+use tokio::{net::TcpSocket, time::{Instant, timeout_at}};
 
 // Compare consecutive allocations against interleaved ones on two configured observers.
 const ORDER: [usize; 12] = [0, 0, 1, 1, 0, 1, 0, 1, 0, 0, 1, 1];
@@ -37,6 +38,20 @@ impl Evidence {
         } else {
             "unknown"
         }
+    }
+
+    pub(super) fn port_hint(&self, expected: Ipv4Addr) -> Option<PortHint> {
+        if !self.route_confirmed || self.samples.iter().any(|sample| *sample.mapped.ip() != expected) {
+            return None;
+        }
+        let ports: Vec<_> = self.samples.iter().map(|sample| sample.mapped.port()).collect();
+        let kind = if self.verdict() == "independent_pools" {
+            NatMappingKind::EdmSameIp
+        } else {
+            classify_port_samples(&ports)
+        };
+        let hint = PortHint { public_ip: expected, kind, ports };
+        (hint.kind != NatMappingKind::EdmSameIp && hint.valid_for(expected)).then_some(hint)
     }
 }
 
@@ -95,8 +110,13 @@ fn verdict(samples: &[Sample]) -> &'static str {
 }
 
 pub(super) async fn measure(primary: SocketAddrV4, alternate: SocketAddrV4) -> Evidence {
+    measure_before(primary, alternate, Instant::now() + BUDGET).await
+}
+
+pub(super) async fn measure_before(primary: SocketAddrV4, alternate: SocketAddrV4, deadline: Instant) -> Evidence {
     let mut samples = Vec::with_capacity(ORDER.len());
-    let measured = timeout(BUDGET, async {
+    let samples_by = deadline - Duration::from_millis(200);
+    let measured = timeout_at(deadline, async {
         let route = tcp_ipv4_route(primary).await?;
         ensure!(
             check_route(alternate, route).await.is_ok(),
@@ -105,16 +125,17 @@ pub(super) async fn measure(primary: SocketAddrV4, alternate: SocketAddrV4) -> E
         let sockets = bind_sources(route.source)?;
         let mut leases = Vec::with_capacity(ORDER.len());
         for (socket, index) in sockets.into_iter().zip(ORDER) {
+            if Instant::now() >= samples_by { break; }
             let observer = [primary, alternate][index];
             let local = socket.local_addr()?;
             socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
-            let (stream, mapped) = timeout(TRIAL, async {
+            let sample = timeout_at(samples_by.min(Instant::now() + TRIAL), async {
                 let mut stream = socket.connect(observer.into()).await?;
                 let mapped = stun_tcp(&mut stream).await?;
                 Ok::<_, anyhow::Error>((stream, mapped))
             })
-            .await
-            .context("TCP 目标端口池观测超时")??;
+            .await;
+            let Ok(Ok((stream, mapped))) = sample else { break; };
             let (SocketAddr::V4(local), SocketAddr::V4(mapped)) = (local, mapped) else {
                 anyhow::bail!("TCP 目标端口池观测需要 IPv4");
             };

@@ -121,13 +121,13 @@ pub(crate) struct PhantunPunchOptions {
 }
 
 impl PhantunPunchOptions {
-    pub(crate) fn collision(sprayer: bool, opener_attempts: u8) -> Self {
-        use conwu_core::nat_tcp_punch::collision::{EDM_SECOND_PULSE_DELAY, PACING_INTERVAL};
+    pub(crate) fn collision(sprayer: bool, opener_attempts: u8, pacing: Duration) -> Self {
+        use conwu_core::nat_tcp_punch::collision::EDM_SECOND_PULSE_DELAY;
         Self {
             max_syn_attempts: Some(if sprayer { 1 } else { opener_attempts }),
             suppress_timeout_rst: Some(true),
             cancel_pending_on_established: Some(true),
-            pacing_interval_ms: Some(PACING_INTERVAL.as_millis() as u64),
+            pacing_interval_ms: Some(pacing.as_millis() as u64),
             timeout_ms: Some(if sprayer { 2500 } else { 3600 }),
             retry_interval_ms: Some(if sprayer { 2500 } else { EDM_SECOND_PULSE_DELAY.as_millis() as u64 }),
             local_port: None,
@@ -151,11 +151,12 @@ pub struct Control {
     multi_source_port: bool,
 }
 
-#[derive(Clone, Copy)]
 struct CollisionBatch {
     round: uuid::Uuid,
     index: usize,
     sprayer: bool,
+    flow: &'static str,
+    feedback: crate::collision_feedback::Round,
 }
 
 struct PendingReply<'a> {
@@ -261,10 +262,14 @@ impl Control {
         self.multi_source_port
     }
 
-    pub(crate) fn track_collision(&self, round: uuid::Uuid, index: usize, subround: uuid::Uuid, sprayer: bool) {
+    pub(crate) fn track_collision(
+        &self, round: uuid::Uuid, index: usize, subround: uuid::Uuid, sprayer: bool, flow: &'static str,
+        feedback: &crate::collision_feedback::Round,
+    ) {
         let mut batches = self.collision_batches.lock().unwrap();
-        if batches.len() < 32 {
-            batches.insert(subround, CollisionBatch { round, index, sprayer });
+        if self.round_summary && batches.len() < 32 && !batches.contains_key(&subround) {
+            feedback.registered();
+            batches.insert(subround, CollisionBatch { round, index, sprayer, flow, feedback: feedback.clone() });
         }
     }
 
@@ -680,13 +685,14 @@ async fn spawn(
                         if let Some((subround, text)) = round_summary_log(&carrier, &v) {
                             let batch = batches.lock().unwrap().remove(&subround);
                             let event = if let Some(batch) = batch {
+                                batch.feedback.reported(v["firstSyn"].as_u64().unwrap(), v["response"].as_u64().unwrap());
                                 let mut counts = v;
                                 counts.as_object_mut().unwrap().retain(|key, _| {
                                     matches!(key.as_str(), "commands" | "reused" | "skipped" | "firstSyn" | "response"
                                         | "rst" | "rstSent" | "cancelled" | "timeout" | "firstSynMs" | "lastEventMs" | "shutdown")
                                 });
                                 let summary = json!({
-                                    "flow":"reconnect", "transport":carrier, "round":batch.round,
+                                    "flow":batch.flow, "transport":carrier, "round":batch.round, "backoff":batch.feedback.level,
                                     "collision":subround, "index":batch.index + 1,
                                     "role":if batch.sprayer { "sprayer" } else { "opener" }, "counts":counts
                                 });

@@ -1,10 +1,9 @@
 //! 1D stratified random grid collision planning for userspace raw TCP carriers
-//! (Phantun / Mimic). Makes no assumption about sequential or modulo-structured
-//! CGNAT allocation; guarantees birthday-bound coverage on pure-random pools
-//! while eliminating modular resonance against strided or contiguous pools.
+//! (Phantun / Mimic). Distribute global candidates across the entire port
+//! domain, with an optional prioritized prefix for a measured allocation window.
 
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::HashSet, net::Ipv4Addr, ops::Range, time::Duration};
 
 pub const PORT_MIN: u16 = 1024;
 pub const PORT_MAX: u16 = 65535;
@@ -27,7 +26,104 @@ pub enum NatMappingKind {
     Unknown,
     Eim,
     EdmSameIp,
+    EdmIncremental,
+    EdmBoundedPool,
+    EdmRandom,
     EdmDifferentIp,
+}
+
+impl NatMappingKind {
+    // The established coordinator protocol only recognizes the broad mapping kinds.
+    pub fn coarse(self) -> Self {
+        match self {
+            Self::EdmIncremental | Self::EdmBoundedPool | Self::EdmRandom => Self::EdmSameIp,
+            kind => kind,
+        }
+    }
+
+    pub fn weak_symmetric(self) -> bool {
+        matches!(self, Self::EdmIncremental | Self::EdmBoundedPool)
+    }
+}
+
+pub const MAX_PORT_SAMPLES: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PortHint {
+    pub public_ip: Ipv4Addr,
+    pub kind: NatMappingKind,
+    pub ports: Vec<u16>,
+}
+
+impl PortHint {
+    pub fn valid_for(&self, public_ip: Ipv4Addr) -> bool {
+        self.public_ip == public_ip && self.kind.coarse() == NatMappingKind::EdmSameIp
+            && (2..=MAX_PORT_SAMPLES).contains(&self.ports.len())
+            && self.ports.iter().all(|&port| port >= PORT_MIN)
+            && self.ports.windows(2).any(|pair| pair[0] != pair[1])
+            && (self.kind == NatMappingKind::EdmSameIp || self.kind == classify_port_samples(&self.ports))
+    }
+
+    fn block(&self) -> Option<Range<usize>> {
+        if !self.valid_for(self.public_ip) || self.kind == NatMappingKind::EdmRandom {
+            return None;
+        }
+        let last = usize::from(*self.ports.last()?);
+        let base = last & !511;
+        let width = if self.ports.iter().all(|&port| usize::from(port) & !511 == base) { 512 } else { 1024 };
+        let start = last & !(width - 1);
+        Some(start..start + width)
+    }
+
+    /// Preserve all live candidates, but try the ones supported by the
+    /// measured allocation window first when both peers use symmetric NAT.
+    pub fn rank_prediction(&self, candidates: &mut [u16]) {
+        if !self.kind.weak_symmetric() { return; }
+        let Some(block) = self.block() else { return; };
+        let last = i32::from(*self.ports.last().unwrap());
+        let anchor = if self.kind == NatMappingKind::EdmIncremental {
+            last + last - i32::from(self.ports[self.ports.len() - 2])
+        } else {
+            last
+        };
+        candidates.sort_by_key(|&port| {
+            (!block.contains(&usize::from(port)), if self.kind == NatMappingKind::EdmIncremental {
+                (i32::from(port) - anchor).unsigned_abs()
+            } else {
+                self.ports.iter().map(|&sample| u32::from(port.abs_diff(sample))).min().unwrap_or_default()
+            })
+        });
+    }
+}
+
+/// Call only after confirming destination-dependent mapping on the same IPv4.
+pub fn classify_port_samples(ports: &[u16]) -> NatMappingKind {
+    use NatMappingKind::*;
+    if ports.len() < 6 || ports.iter().any(|&port| port < PORT_MIN) {
+        return EdmSameIp;
+    }
+    let step = i32::from(ports[1]) - i32::from(ports[0]);
+    let regular = step != 0 && ports.windows(2).all(|pair| i32::from(pair[1]) - i32::from(pair[0]) == step);
+    if regular && step.abs() <= 16 {
+        return EdmIncremental;
+    }
+    let unique: HashSet<_> = ports.iter().copied().collect();
+    if unique.len() < 6 { return EdmSameIp; }
+    let first = ports[0] / 1024;
+    if ports.iter().all(|&port| port / 1024 == first) {
+        return EdmBoundedPool;
+    }
+    if !regular && ports.len() >= 8 && unique.len() >= 8 {
+        let blocks: HashSet<_> = ports.iter().map(|&port| port / 1024).collect();
+        let min = *ports.iter().min().unwrap();
+        let max = *ports.iter().max().unwrap();
+        let jumps = ports.windows(2).filter(|pair| pair[0].abs_diff(pair[1]) >= 1024).count();
+        if blocks.len() >= 4 && max - min >= 4096 && jumps * 2 >= ports.len() {
+            return EdmRandom;
+        }
+    }
+    EdmSameIp
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +147,7 @@ pub fn negotiate_collision(
     mapping_b: NatMappingKind,
 ) -> CollisionAction {
     use NatMappingKind::*;
+    let (mapping_a, mapping_b) = (mapping_a.coarse(), mapping_b.coarse());
     if mapping_a == EdmDifferentIp || mapping_b == EdmDifferentIp {
         return CollisionAction::StopRecommendIpv6;
     }
@@ -87,7 +184,7 @@ pub fn negotiate_collision(
                 CollisionRound { sprayer: second, opener: first },
             ])
         }
-        (EdmDifferentIp, _) | (_, EdmDifferentIp) => unreachable!(),
+        _ => unreachable!("only coarse mapping kinds are used for role negotiation"),
     }
 }
 
@@ -119,39 +216,106 @@ impl SplitMix64 {
 }
 
 pub fn stratified_grid_ports(seed: u64) -> Vec<u16> {
-    debug_assert_eq!(STRATA_COUNT * STRATUM_WIDTH, PORT_DOMAIN_LEN);
+    stratified_grid_ports_with_hint(seed, STRATA_COUNT, None)
+}
+
+pub fn stratified_grid_ports_with_hint(seed: u64, count: usize, hint: Option<&PortHint>) -> Vec<u16> {
+    let count = count.min(STRATA_COUNT);
     let mut rng = SplitMix64::new(seed);
-    let mut ports = Vec::with_capacity(STRATA_COUNT);
-    for stratum in 0..STRATA_COUNT {
-        let base = PORT_MIN as usize + stratum * STRATUM_WIDTH;
-        let offset = rng.next_bounded(STRATUM_WIDTH as u64) as usize;
-        ports.push((base + offset) as u16);
+    let mut ports = Vec::with_capacity(count);
+    let mut chosen = HashSet::new();
+    if let Some(block) = hint.and_then(PortHint::block) {
+        let neighbor = (block.start.saturating_sub(512).max(usize::from(PORT_MIN)))
+            ..(block.end + 512).min(usize::from(PORT_MAX) + 1);
+        for index in 0..count / 5 {
+            let range = if index % 5 == 4 { &neighbor } else { &block };
+            let port = draw(&mut rng, range.clone(), &chosen);
+            chosen.insert(port);
+            ports.push(port);
+        }
     }
-    for i in (1..ports.len()).rev() {
-        let j = rng.next_bounded((i + 1) as u64) as usize;
+    let prefix = ports.len();
+    let remaining = count - prefix;
+    for stratum in 0..remaining {
+        let low = usize::from(PORT_MIN) + stratum * PORT_DOMAIN_LEN / remaining;
+        let high = usize::from(PORT_MIN) + (stratum + 1) * PORT_DOMAIN_LEN / remaining;
+        ports.push(draw(&mut rng, low..high, &chosen));
+    }
+    for i in (prefix + 1..ports.len()).rev() {
+        let j = prefix + rng.next_bounded((i - prefix + 1) as u64) as usize;
         ports.swap(i, j);
     }
     ports
 }
 
+fn draw(rng: &mut SplitMix64, range: Range<usize>, chosen: &HashSet<u16>) -> u16 {
+    loop {
+        let port = (range.start + rng.next_bounded(range.len() as u64) as usize) as u16;
+        if !chosen.contains(&port) { return port; }
+    }
+}
+
 pub fn opener_local_ports(seed: u64, excluded: u16) -> Vec<u16> {
+    opener_local_ports_count(seed, excluded, EDM_OPEN_PORTS)
+}
+
+pub fn opener_local_ports_count(seed: u64, excluded: u16, count: usize) -> Vec<u16> {
     let mut rng = SplitMix64::new(seed ^ 0x517c_c1b7_2722_0a95);
     let base = 24000u16 + rng.next_bounded(28000) as u16;
-    let mut ports = Vec::with_capacity(EDM_OPEN_PORTS);
-    let mut candidate = base;
-    while ports.len() < EDM_OPEN_PORTS {
-        if candidate >= PORT_MIN && candidate != excluded {
-            ports.push(candidate);
-        }
-        candidate = if candidate == PORT_MAX { 24000 } else { candidate + 1 };
-    }
-    ports
+    (base..).filter(|&port| port != excluded).take(count.min(EDM_OPEN_PORTS)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn biased_prefix_uses_measured_blocks_and_the_rest_spans_the_domain() {
+        for center in [1024, 23801, 65024] {
+            let hint = PortHint {
+                public_ip: Ipv4Addr::new(198, 51, 100, 10),
+                kind: NatMappingKind::EdmSameIp,
+                ports: vec![center, center + 8],
+            };
+            let block = hint.block().unwrap();
+            for seed in 0..12 {
+                let ports = stratified_grid_ports_with_hint(seed, STRATA_COUNT, Some(&hint));
+                assert_eq!(ports.len(), STRATA_COUNT);
+                assert_eq!(ports.iter().collect::<HashSet<_>>().len(), STRATA_COUNT);
+                let prefix = STRATA_COUNT / 5;
+                assert!(ports[..prefix].iter().enumerate().all(|(i, &port)| {
+                    i % 5 == 4 || block.contains(&usize::from(port))
+                }));
+                let rest = &ports[prefix..];
+                let span = PORT_DOMAIN_LEN / rest.len() + 1;
+                assert!(usize::from(*rest.iter().min().unwrap() - PORT_MIN) < span);
+                assert!(usize::from(PORT_MAX - *rest.iter().max().unwrap()) < span);
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_profiles_require_sufficient_consistent_samples() {
+        use NatMappingKind::*;
+        assert_eq!(classify_port_samples(&[1024, 1026, 1028, 1030, 1032, 1034]), EdmIncremental);
+        assert_eq!(classify_port_samples(&[1034, 1032, 1030, 1028, 1026, 1024]), EdmIncremental);
+        let bounded = vec![25000, 25030, 24700, 25462, 25008, 24991];
+        assert_eq!(classify_port_samples(&bounded), EdmBoundedPool);
+        let hint = PortHint { public_ip: Ipv4Addr::LOCALHOST, kind: EdmBoundedPool, ports: bounded };
+        let mut candidates = [39000, 25007, 10240, 25464];
+        hint.rank_prediction(&mut candidates);
+        assert_eq!(&candidates[..2], &[25007, 25464]);
+        let scattered = vec![42000, 25000, 43100, 26000, 31000, 34000, 61000, 56000];
+        assert_eq!(classify_port_samples(&scattered), EdmRandom);
+        assert_eq!(classify_port_samples(&scattered[..4]), EdmSameIp);
+        assert_eq!(classify_port_samples(&[4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768]), EdmSameIp);
+        let random = PortHint { public_ip: Ipv4Addr::LOCALHOST, kind: EdmRandom, ports: scattered };
+        assert_eq!(
+            stratified_grid_ports_with_hint(99, STRATA_COUNT, Some(&random)),
+            stratified_grid_ports(99),
+        );
+    }
 
     #[test]
     fn stratified_grid_covers_all_384_buckets_without_duplicates_or_mod_resonance() {

@@ -80,6 +80,7 @@ pub(super) struct PeerPresence {
     endpoints: Vec<SocketAddr>,
     paused: bool,
     direct_paths: Option<DirectPaths>,
+    gateway: Option<SocketAddr>,
     expires: i64,
 }
 
@@ -100,8 +101,10 @@ impl PeerPresence {
                 paths.lan.dedup();
                 paths
             });
+        let gateway = announcement.gateway_endpoint.and_then(|text| text.parse::<SocketAddr>().ok())
+            .filter(|endpoint| endpoint.is_ipv4() && crate::discovery::public(endpoint.ip()));
         Some(Self { revision: envelope.revision, device: peer.device, boot: announcement.boot_id,
-            endpoints, paused: announcement.connection_paused, direct_paths, expires: announcement.expires })
+            endpoints, paused: announcement.connection_paused, direct_paths, gateway, expires: announcement.expires })
     }
 }
 
@@ -178,7 +181,8 @@ impl Reconnect {
         let restarted = self.peer.as_ref().is_some_and(|peer| peer.device == next.device
             && peer.boot.is_some() && next.boot.is_some() && peer.boot != next.boot);
         let changed = self.peer.as_ref().is_none_or(|peer| peer.device != next.device || peer.boot != next.boot
-            || peer.endpoints != next.endpoints || peer.paused != next.paused || peer.direct_paths != next.direct_paths);
+            || peer.endpoints != next.endpoints || peer.paused != next.paused
+            || peer.direct_paths != next.direct_paths || peer.gateway != next.gateway);
         // Announcements refresh the primary STUN port independently of
         // an active collision's signed endpoints and temporary opener ports.
         let preserve = self.collision_peer_boot.is_some() && self.collision_peer_boot == next.boot
@@ -247,6 +251,11 @@ impl Reconnect {
     pub(super) fn direct_paths(&self) -> Option<DirectPaths> {
         self.peer.as_ref().filter(|peer| !peer.paused && peer.expires > conwu_core::unix_seconds())?
             .direct_paths.clone().filter(|paths| !paths.is_empty())
+    }
+
+    pub(super) fn gateway_endpoint(&self) -> Option<SocketAddr> {
+        let peer = self.peer.as_ref().filter(|peer| !peer.paused && peer.expires > conwu_core::unix_seconds())?;
+        peer.gateway
     }
 
     pub(super) fn untried_direct_paths(&self) -> Option<DirectPaths> {
@@ -384,7 +393,7 @@ mod tests {
     fn presence(revision: i64, boot: Uuid, port: u16) -> PeerPresence {
         PeerPresence { revision, device: "peer".into(), boot: Some(boot),
             endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false,
-            direct_paths: None, expires: conwu_core::unix_seconds() + 120 }
+            direct_paths: None, gateway: None, expires: conwu_core::unix_seconds() + 120 }
     }
 
     #[test]

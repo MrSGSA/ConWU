@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     assistance::{RawRoundExpired, raw_collision},
     native_map::ReflexiveSyns,
-    raw::{CandidateReceiver, ClientObservation, Firewall, PhantunPunchOptions},
+    raw::{CandidateReceiver, ClientObservation, Firewall},
     runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, pair_delivery::{CollisionListener, CollisionPath}, rpc, validate_pair_ticket},
     transport::{PINNED_HTTP_TIMEOUT, Pipe},
 };
@@ -90,6 +90,15 @@ impl Engine {
         let SocketAddr::V4(target) = peer else { anyhow::bail!("首配角色协商需要 IPv4 对端"); };
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
         let id = match side { Participant::Host(id) | Participant::Guest(id, ..) => id };
+        let (locally_disabled, backoff) = if guest {
+            self.guests.lock().unwrap().get(id)
+                .map(|attempt| (attempt.disable_collision, attempt.collision_backoff.clone()))
+                .unwrap_or_default()
+        } else {
+            self.current(id).map(|running| {
+                (running.config.read().unwrap().settings.disable_symmetric_collision, running.collision_backoff.clone())
+            }).unwrap_or_default()
+        };
         let trace = Trace::new(round, "first_pair", if guest { "guest" } else { "host" }, mode).for_network(id);
         trace.paths(state.get("LocalPathSummary"));
         let mut log = RoundLog::new(trace.clone(), &self.events);
@@ -97,13 +106,15 @@ impl Engine {
         let session = Session {
             trace: trace.clone(), components: &self.components, client,
             signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
-            plan_hash: Some(plan.hash()?), mapping_kind: None, path, observation, target, stop,
+            plan_hash: Some(plan.hash()?), mapping_kind: None, local_port_hint: None, path, observation, target, stop,
         };
         let window = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
             .filter(|window| !window.is_zero() && *window <= crate::assistance::prediction_window_limit(state))
             .context(RawRoundExpired)?;
         let round_deadline = time::Instant::now() + window;
-        let collision_sync = raw_collision::enabled(state);
+        let collision_capable = raw_collision::supported(mode) && !locally_disabled && state[raw_collision::DISABLED] != true;
+        let collision_sync = collision_capable && raw_collision::enabled(state);
+        if raw_collision::supported(mode) && !collision_capable { trace.stage("collision_disabled"); }
         let prediction_deadline = if collision_sync {
             round_deadline - raw_collision::reserve(state).min(window)
         } else { round_deadline };
@@ -134,18 +145,27 @@ impl Engine {
                     Participant::Host(_) => None,
                 };
                 trace.stage("warmup");
-                let collision_capable = raw_collision::supported(mode);
-                let local_mapping = if collision_capable {
-                    entry.triage_mapping(path, stun_servers, stop, &trace).await
+                let (local_mapping, local_hint) = if collision_capable {
+                    entry.triage_profile(path, stun_servers, stop, &trace,
+                        state[raw_collision::PORT_HINT_CAPABILITY] == 1).await
                 } else {
-                    NatMappingKind::Unknown
+                    (NatMappingKind::Unknown, None)
                 };
                 if collision_capable && local_mapping == NatMappingKind::EdmDifferentIp {
                     trace.block_prediction("observer_public_ip_changed", 2);
                     anyhow::bail!("双 IP STUN 检测到跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
                 }
-                let skip_warmup = collision_capable && matches!(local_mapping, NatMappingKind::Eim | NatMappingKind::EdmSameIp);
-                let estimate = if skip_warmup {
+                let skip_warmup = collision_capable && matches!(local_mapping.coarse(), NatMappingKind::Eim | NatMappingKind::EdmSameIp);
+                let estimate = if local_mapping.weak_symmetric() {
+                    match time::timeout(SYMMETRIC_SAMPLE_WAIT,
+                        entry.estimate(path, stop, Some(&trace), stun_servers, Some(target))).await
+                    {
+                        Ok(Ok(estimate)) => estimate,
+                        Ok(Err(error)) if error.is::<ExitChanged>() => return Err(error),
+                        Ok(Err(error)) => { trace.error(&error); None }
+                        Err(_) => None,
+                    }
+                } else if skip_warmup {
                     None
                 } else {
                     entry.estimate(path, stop, Some(&trace), stun_servers, Some(target)).await?
@@ -173,18 +193,21 @@ impl Engine {
                 let prediction = estimate.as_ref().filter(|_| sender_ready);
                 let session = Session {
                     mapping_kind: collision_capable.then_some(local_mapping),
+                    local_port_hint: local_hint.filter(|_| state[raw_collision::PORT_HINT_CAPABILITY] == 1),
                     ..session.enable_dual(prediction)
                 };
                 let remaining = prediction_deadline.saturating_duration_since(time::Instant::now());
                 let selection = session.plan_with_mapping(prediction, role_wait(remaining)).await?;
-                let collision_plan = if collision_capable && let Some(pm) = selection.as_ref().and_then(|(_, pm)| *pm) {
+                let peer_hint = selection.as_ref().and_then(|(_, _, hint)| hint.clone());
+                let collision_plan = if collision_capable && let Some(pm) = selection.as_ref().and_then(|(_, pm, _)| *pm) {
                     let Some(plan) = raw_collision::Plan::first_pair(u8::from(guest), local_mapping, pm) else {
                         trace.stage("collision_stopped_different_ip");
                         anyhow::bail!("对端或本端跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
                     };
                     if plan.directed {
                         trace.stage("collision_direct_eim_edm");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan, &collision_lease, round_deadline).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan,
+                            peer_hint.as_ref(), &backoff, &collision_lease, round_deadline).await;
                     }
                     if plan.dual_edm {
                         trace.stage("collision_dual_edm_fallback");
@@ -195,7 +218,7 @@ impl Engine {
                     }
                     Some(plan)
                 } else { None };
-                let Some((plan, _)) = selection.filter(|(plan, _)| !plan.senders.is_empty()) else {
+                let Some((plan, _, _)) = selection.filter(|(plan, _, _)| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
                     let registered = async { match (side, receiver.as_mut()) {
@@ -213,7 +236,8 @@ impl Engine {
                     let fallback = registered.is_err() || collision_sync && matches!(&registered, Ok(None));
                     if fallback && let Some(plan) = &collision_plan && !stop.is_cancelled() {
                         trace.stage("collision_fallback_after_registered");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease, round_deadline).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan,
+                            peer_hint.as_ref(), &backoff, &collision_lease, round_deadline).await;
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
@@ -265,7 +289,8 @@ impl Engine {
                 }
                 if let Some(plan) = &collision_plan && !stop.is_cancelled() {
                     trace.stage("collision_fallback_after_prediction");
-                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease, round_deadline).await;
+                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan,
+                        peer_hint.as_ref(), &backoff, &collision_lease, round_deadline).await;
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
                     trace.stop_dual_prediction();
@@ -321,6 +346,8 @@ impl Engine {
         session: &Session<'_>,
         mut receiver: Option<&mut CandidateReceiver>,
         plan: &raw_collision::Plan,
+        peer_hint: Option<&PortHint>,
+        backoff: &Arc<crate::collision_feedback::Backoff>,
         lease: &CollisionLease,
         round_deadline: time::Instant,
     ) -> Result<Option<Selected>> {
@@ -338,6 +365,8 @@ impl Engine {
         let synchronized = raw_collision::enabled(state);
         let recovering = raw_collision::recovery_enabled(state);
         let channel = raw_collision::Channel::Room(state);
+        let feedback = backoff.begin();
+        trace.collision_backoff(feedback.level);
         let mut tried_bridges = std::collections::HashSet::<SocketAddr>::new();
         let mut idx = 0;
         let mut host_opens_second = false;
@@ -379,7 +408,6 @@ impl Engine {
             let collision = CollisionPath { round: session.round, subround: sub_round, index: idx };
             let subround_end = || if synchronized { start + raw_collision::ACTIVE_WINDOW }
                 else { time::Instant::now() + collision::COLLISION_ROUND_WINDOW };
-            let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
             trace.stage(if is_sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
             trace.stage(if idx == 0 { "collision_subround_1" } else { "collision_subround_2" });
             let _ = self.events.try_send(crate::runtime::Event::Log {
@@ -392,13 +420,9 @@ impl Engine {
                     _ = stop.cancelled() => return Ok(None),
                     _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
                 }
-                let ports = collision::stratified_grid_ports(seed);
-                let options = PhantunPunchOptions::collision(true, 2);
-                for port in ports {
-                    if stop.is_cancelled() { return Ok(None); }
-                    let dst = SocketAddr::V4(SocketAddrV4::new(*target.ip(), port));
-                    let _ = control.round_punch_with_options(dst, sub_round, options).await;
-                }
+                control.track_collision(session.round, idx, sub_round, true, "first_pair", &feedback);
+                let queued = feedback.queue(&control, target, path.local.port(), sub_round, true, 2, peer_hint, stop).await?;
+                trace.collision_worker(idx, sub_round, true, queued);
                 match side {
                     Participant::Host(_) => tokio::select! {
                         _ = stop.cancelled() => return Ok(None),
@@ -408,6 +432,7 @@ impl Engine {
                         let prepared = receiver.as_deref_mut().context("从机缺少同源碰撞接收器")?;
                         let deadline = subround_end();
                         if let Some(joined) = self.await_collision_guest_bridge(prepared, *target.ip(), state, request, &mut tried_bridges, deadline, stop).await? {
+                            feedback.connected();
                             trace.stage("collision_ticket_handoff");
                             trace.close("ticket_handoff");
                             return Ok(Some((joined, Some(collision))));
@@ -415,39 +440,35 @@ impl Engine {
                     }
                 }
             } else if let Carrier::Opener(mut opener) = carrier {
-                let local_ports = collision::opener_local_ports(seed, path.local.port());
-                let base_options = PhantunPunchOptions::collision(false, 2);
                 match side {
                     Participant::Host(id) => {
                         let running = self.current(id).context("网络已删除")?;
                         let listener = Arc::new(CollisionListener::new(id, collision));
                         let member_rx = opener.serve_first_pair(self, mode, &running.cancel, &running.raw_reconnect_workers, listener.clone());
-                        for port in local_ports {
-                            if stop.is_cancelled() { break; }
-                            let opts = PhantunPunchOptions { local_port: Some(port), ..base_options };
-                            let _ = member_rx.control.round_punch_with_options(target.into(), sub_round, opts).await;
-                        }
+                        member_rx.control.track_collision(session.round, idx, sub_round, false, "first_pair", &feedback);
+                        let queued = feedback.queue(&member_rx.control, target, path.local.port(), sub_round, false, 2, None, stop).await?;
+                        trace.collision_worker(idx, sub_round, false, queued);
                         tokio::select! {
                             _ = stop.cancelled() => {}
                             _ = time::sleep_until(subround_end()) => {}
                             _ = listener.claimed() => {}
                         }
                         if member_rx.finish_collision().await {
+                            feedback.connected();
                             trace.stage("collision_host_opener_retained");
                             trace.close("listener_handoff");
                             return Ok(None);
                         }
                     }
                     Participant::Guest(_, _, request) => {
-                        for port in local_ports {
-                            if stop.is_cancelled() { break; }
-                            let opts = PhantunPunchOptions { local_port: Some(port), ..base_options };
-                            let _ = opener.control.round_punch_with_options(target.into(), sub_round, opts).await;
-                        }
+                        opener.control.track_collision(session.round, idx, sub_round, false, "first_pair", &feedback);
+                        let queued = feedback.queue(&opener.control, target, path.local.port(), sub_round, false, 2, None, stop).await?;
+                        trace.collision_worker(idx, sub_round, false, queued);
                         let deadline = subround_end();
                         let mut opener_tried = std::collections::HashSet::new();
                         let found = self.await_collision_guest_bridge(&mut opener, *target.ip(), state, request, &mut opener_tried, deadline, stop).await?;
                         if let Some(joined) = found {
+                            feedback.connected();
                             trace.stage("collision_ticket_handoff");
                             trace.close("ticket_handoff");
                             return Ok(Some((joined, Some(collision))));
@@ -485,6 +506,7 @@ impl Engine {
             }
         }
         if !stop.is_cancelled() {
+            feedback.exhausted();
             trace.close("collision_exhausted");
             if plan.dual_edm && matches!(side, Participant::Guest(..)) {
                 return Err(DualEdmCollisionExhausted.into());
@@ -620,7 +642,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
         let probe_stop = CancellationToken::new();
         let guest_finished = CancellationToken::new();
         guest.engine.guests.lock().unwrap().insert(guest_id.clone(), GuestAttempt {
-            stop: probe_stop.clone(), finished: guest_finished.clone(),
+            stop: probe_stop.clone(), finished: guest_finished.clone(), disable_collision: false, collision_backoff: Arc::default(),
         });
         let deadline = time::Instant::now() + raw_collision::ACTIVE_WINDOW;
         let (pipe, ticket, peer) = guest.engine.await_collision_guest_bridge(&mut sprayer, Ipv4Addr::new(198, 51, 100, 1),
@@ -860,7 +882,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         let session = Session {
             trace: Trace::new(round, "first_pair", "guest", "faketcp"), components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state: &state, slot: 1, supports_dual: false },
-            round, plan_hash: Some(hash), mapping_kind: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
+            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
             observation: &observation, target: "127.0.0.1:43000".parse()?, stop: &stop,
         };
         let plan = SenderPlan { senders: vec![0], local_slot: 1, can_burst: false, role_hint: None, dual: false };
@@ -937,7 +959,7 @@ async fn late_forecast_decline_keeps_the_mapping_declaration_through_candidate_p
             trace: Trace::new(round, "first_pair", "test", "phantun"),
             components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state, slot, supports_dual: true },
-            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown),
+            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None,
             path: ObservedPath::new(local, local, observation_endpoint).unwrap(),
             observation: &observation, target: peer, stop: &stop,
         };
@@ -954,8 +976,8 @@ async fn late_forecast_decline_keeps_the_mapping_declaration_through_candidate_p
             left.plan_with_mapping(Some(&estimate), wait),
             right.plan_with_mapping(Some(&estimate), wait),
         )?;
-        let (first, right_mapping) = first.context("主机角色未确认")?;
-        let (second, left_mapping) = second.context("从机角色未确认")?;
+        let (first, right_mapping, _) = first.context("主机角色未确认")?;
+        let (second, left_mapping, _) = second.context("从机角色未确认")?;
         assert_eq!([left_mapping, right_mapping], [Some(NatMappingKind::Unknown); 2]);
         assert!(first.dual && second.dual);
         let start = time::Instant::now();

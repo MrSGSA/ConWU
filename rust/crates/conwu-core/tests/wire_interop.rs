@@ -148,6 +148,7 @@ fn legacy_crypto_and_wire_compatibility() {
         direct_paths: None,
         pkarr_source: None,
         existing_endpoints: Some(vec!["203.0.113.10:44680".into()]),
+        gateway_endpoint: None,
         existing_entry_only: true,
         connection_paused: true,
     };

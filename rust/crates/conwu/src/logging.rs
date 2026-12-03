@@ -96,6 +96,12 @@ impl Journal {
         self.append(json!({"id":conwu_core::id(), "timestamp":conwu_core::unix_seconds()*1000,
             "text":text, "collision_worker":fields}));
     }
+    pub(crate) fn gateway_mapping(&self, level: &str, fields: Value) {
+        let status = fields["status"].as_str().unwrap_or_default();
+        let text = format!("[{level}] 网关映射 {status}");
+        self.append(json!({"id":conwu_core::id(), "timestamp":conwu_core::unix_seconds()*1000,
+            "text":text, "gateway_mapping":fields}));
+    }
     fn append(&self, row: Value) {
         let mut inner = self.inner.lock().unwrap();
         inner.0.push_back(row.clone());
