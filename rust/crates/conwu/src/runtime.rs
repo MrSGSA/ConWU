@@ -1268,11 +1268,18 @@ impl Engine {
             };
             tokio::select! {_=running.cancel.cancelled()=>anyhow::bail!("network stopped"),r=transport::connect_role_from(mode,endpoint,profile.pair.transport_key_pin.as_deref().unwrap_or(""),local,!config.created_here,&self.identity,&running.cancel)=>r?}
         } else {
+            let source_port = running.reconnect.lock().unwrap().raw_source_port(&config.settings, mode, endpoint)?;
+            if source_port != config.settings.source_port {
+                let _ = self.events.try_send(Event::Log {
+                    level: "INFO".into(),
+                    text: format!("网络 {}：Phantun 现有入口使用新源端口 {} 重连", config.name, source_port),
+                });
+            }
             let (pipe, released) = crate::raw::connect(
                 self,
                 mode,
                 endpoint,
-                config.settings.source_port,
+                source_port,
                 &running.cancel,
             )
             .await?;

@@ -13,6 +13,8 @@ const ABSENT_PEER_SLOWDOWN: Duration = Duration::from_secs(60);
 const LONG_OUTAGE: Duration = Duration::from_secs(300);
 const LONG_RETRY_DELAY: Duration = Duration::from_secs(60);
 const PRESENCE_POLL: Duration = Duration::from_secs(5);
+const RECENT_PHANTUN_SOURCE_PORTS: usize = 8;
+const FRESH_PHANTUN_ATTEMPTS: u8 = 3;
 
 pub(super) fn worker_retry_delay(failures: &mut usize) -> Duration {
     let delay = RETRY_DELAYS.get(*failures).map_or(LONG_RETRY_DELAY, |&seconds| Duration::from_secs(seconds));
@@ -111,6 +113,12 @@ fn effective_endpoints(endpoints: impl IntoIterator<Item = SocketAddr>) -> Vec<S
     endpoints
 }
 
+struct PhantunEntrySources {
+    configured: u16,
+    recent: Vec<u16>,
+    fresh_attempts: u8,
+}
+
 pub(super) struct Reconnect {
     peer: Option<PeerPresence>,
     fallback_endpoints: Vec<SocketAddr>,
@@ -128,6 +136,7 @@ pub(super) struct Reconnect {
     direct_paths_exhausted: bool,
     private_raw: bool,
     retire_raw_listener: bool,
+    phantun_entry_sources: Option<PhantunEntrySources>,
 }
 
 impl Default for Reconnect {
@@ -137,7 +146,8 @@ impl Default for Reconnect {
             epoch: CancellationToken::new(), failures: 0,
             due: now, peer_ready: now, failure_started: None, presence_only: false,
             round: None, finished: None, native_resamples: 0,
-            fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false }
+            fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false,
+            phantun_entry_sources: None }
     }
 }
 
@@ -190,6 +200,41 @@ impl Reconnect {
         if request.is_cancelled() { return; }
         let delay = worker_retry_delay(&mut self.failures);
         self.schedule(delay, false);
+    }
+
+    pub(super) fn raw_source_port(
+        &mut self,
+        settings: &Settings,
+        mode: &str,
+        endpoint: SocketAddr,
+    ) -> anyhow::Result<u16> {
+        let configured = settings.source_port;
+        if mode != "phantun" || !settings.existing_only() || !endpoint.is_ipv4()
+            || !crate::discovery::public(endpoint.ip())
+        {
+            return Ok(configured);
+        }
+
+        // The public receiver can accept a fresh tuple while the old one is
+        // still active and the NAT is no longer returning its traffic.
+        let Some(sources) = self.phantun_entry_sources.as_mut().filter(|sources| sources.configured == configured) else {
+            self.phantun_entry_sources = Some(PhantunEntrySources { configured, recent: Vec::new(), fresh_attempts: 0 });
+            return Ok(configured);
+        };
+        if sources.fresh_attempts == FRESH_PHANTUN_ATTEMPTS {
+            // Keep retrying entries that require the configured source port.
+            sources.fresh_attempts = 0;
+            return Ok(configured);
+        }
+        let mut excluded = vec![configured, settings.listen_port];
+        excluded.extend_from_slice(&sources.recent);
+        let port = crate::raw::free_tcp_excluding(&excluded)?;
+        if sources.recent.len() == RECENT_PHANTUN_SOURCE_PORTS {
+            sources.recent.remove(0);
+        }
+        sources.recent.push(port);
+        sources.fresh_attempts += 1;
+        Ok(port)
     }
 
     pub(super) fn direct_paths(&self) -> Option<DirectPaths> {
@@ -298,6 +343,9 @@ impl Reconnect {
 
     pub(super) fn connected(&mut self) {
         self.failures = 0;
+        if let Some(sources) = &mut self.phantun_entry_sources {
+            sources.fresh_attempts = 0;
+        }
         self.native_resamples = 0;
         self.fast_native_poll = false;
         self.private_raw = false;
@@ -341,6 +389,58 @@ mod tests {
         assert!(state.untried_direct_paths().is_none());
         state.disconnected();
         assert!(state.untried_direct_paths().is_some());
+    }
+
+    #[test]
+    fn existing_public_phantun_reconnect_avoids_the_established_and_failed_tuples() -> anyhow::Result<()> {
+        let mut state = Reconnect::default();
+        let mut settings = Settings::new_network();
+        settings.connection_source = "existing".into();
+        let endpoint = "192.0.2.1:23924".parse()?;
+
+        let fixed = state.raw_source_port(&settings, "phantun", endpoint)?;
+        assert_eq!(fixed, settings.source_port);
+        state.connected();
+        state.disconnected();
+
+        let fresh = state.raw_source_port(&settings, "phantun", endpoint)?;
+        assert_ne!(fresh, fixed);
+        assert_ne!(fresh, settings.listen_port);
+        let (request, _) = state.report();
+        state.worker_failed(&request);
+        // Re-resolving an entry resets retry timing while the old tuples can still be occupied.
+        state.reset();
+        let retry = state.raw_source_port(&settings, "phantun", endpoint)?;
+        assert!(![fixed, fresh, settings.listen_port].contains(&retry));
+        let third = state.raw_source_port(&settings, "phantun", endpoint)?;
+        assert!(![fixed, fresh, retry, settings.listen_port].contains(&third));
+        assert_eq!(state.raw_source_port(&settings, "phantun", endpoint)?, fixed);
+        assert!(![fixed, fresh, retry, third].contains(&state.raw_source_port(&settings, "phantun", endpoint)?));
+
+        settings.source_port = 41956;
+        assert_eq!(state.raw_source_port(&settings, "phantun", endpoint)?, 41956);
+        Ok(())
+    }
+
+    #[test]
+    fn phantun_port_rotation_only_applies_to_public_ipv4_existing_entries() -> anyhow::Result<()> {
+        let mut state = Reconnect::default();
+        let mut settings = Settings::new_network();
+        let public = "192.0.2.1:23924".parse()?;
+        assert_eq!(state.raw_source_port(&settings, "phantun", public)?, settings.source_port);
+        settings.connection_source = "existing".into();
+        for endpoint in ["192.168.5.3:44680", "[2001:470::2]:44680"] {
+            for _ in 0..2 {
+                assert_eq!(state.raw_source_port(&settings, "phantun", endpoint.parse()?)?, settings.source_port);
+            }
+        }
+        for mode in ["mimic", "faketcp", "tcpraw"] {
+            for _ in 0..2 {
+                assert_eq!(state.raw_source_port(&settings, mode, public)?, settings.source_port);
+            }
+        }
+        assert!(state.phantun_entry_sources.is_none());
+        Ok(())
     }
 
     #[test]

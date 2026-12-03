@@ -1593,9 +1593,20 @@ pub(crate) async fn open_collision_opener(
 }
 
 pub(crate) fn free_tcp() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("0.0.0.0:0")?
-        .local_addr()?
-        .port())
+    free_tcp_excluding(&[])
+}
+
+pub(crate) fn free_tcp_excluding(excluded: &[u16]) -> Result<u16> {
+    let mut reserved = Vec::new();
+    loop {
+        let socket = std::net::TcpListener::bind("0.0.0.0:0")?;
+        let port = socket.local_addr()?.port();
+        if !excluded.contains(&port) {
+            return Ok(port);
+        }
+        // Hold any excluded port returned by the allocator until we get another.
+        reserved.push(socket);
+    }
 }
 fn free_udp() -> Result<u16> {
     Ok(std::net::UdpSocket::bind("127.0.0.1:0")?
