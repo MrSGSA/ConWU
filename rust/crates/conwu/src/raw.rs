@@ -1,6 +1,6 @@
 //! Existing audited packet carriers remain independent processes with their
 //! upstream licenses. No CLR process participates in this adapter.
-use crate::{runtime::Engine, transport::Pipe};
+use crate::{runtime::{Engine, pair_delivery::CollisionListener}, transport::Pipe};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -893,7 +893,7 @@ impl Ipv6Listener {
             Ipv6Backend::Worker { child, control, firewall: _firewall, reservation: _reservation } => {
                 let mut child = Some(child);
                 serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
-                    &CancellationToken::new(), &engine.tracker).await;
+                    &CancellationToken::new(), &engine.tracker, None).await;
                 stop.cancel();
                 if let Some(child) = child {
                     child.finish().await;
@@ -901,7 +901,7 @@ impl Ipv6Listener {
             }
             Ipv6Backend::FakeTcp(mapping) => {
                 serve_listener(engine, mode, socket, &mut None, Some(&mapping.peers), stop,
-                    &mapping.cancel, &engine.tracker).await;
+                    &mapping.cancel, &engine.tracker, None).await;
                 stop.cancel();
                 mapping.finish().await;
             }
@@ -930,6 +930,7 @@ pub(crate) struct MemberReceiver {
     pub(crate) control: Control,
     stop: CancellationToken,
     finished: CancellationToken,
+    collision: Option<Arc<CollisionListener>>,
 }
 
 impl MemberReceiver {
@@ -940,6 +941,12 @@ impl MemberReceiver {
 
     pub(crate) fn owns_peer(&self, peer: SocketAddr) -> bool {
         self.control.peers.lock().unwrap().values().any(|address| *address == peer)
+    }
+
+    pub(crate) async fn finish_collision(self) -> bool {
+        if self.collision.as_ref().unwrap().stop_unless_claimed(&self.stop) { return true; }
+        self.finished.cancelled().await;
+        false
     }
 
     pub(crate) fn retain(self, tracker: &TaskTracker, route: CancellationToken) {
@@ -955,7 +962,11 @@ impl MemberReceiver {
 
 impl Drop for MemberReceiver {
     fn drop(&mut self) {
-        self.stop.cancel();
+        if let Some(collision) = &self.collision {
+            collision.stop_unless_claimed(&self.stop);
+        } else {
+            self.stop.cancel();
+        }
     }
 }
 
@@ -1004,7 +1015,21 @@ impl CandidateReceiver {
     }
 
     pub(crate) fn serve_member(
+        self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker,
+    ) -> MemberReceiver {
+        self.serve_receiver(engine, mode, parent, lifetime, None)
+    }
+
+    pub(crate) fn serve_first_pair(
+        self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker,
+        collision: Arc<CollisionListener>,
+    ) -> MemberReceiver {
+        self.serve_receiver(engine, mode, parent, lifetime, Some(collision))
+    }
+
+    fn serve_receiver(
         mut self, engine: &Arc<Engine>, mode: &str, parent: &CancellationToken, lifetime: &TaskTracker,
+        collision: Option<Arc<CollisionListener>>,
     ) -> MemberReceiver {
         let stop = parent.child_token();
         let finished = CancellationToken::new();
@@ -1017,13 +1042,23 @@ impl CandidateReceiver {
         let server = engine.clone();
         let mode = mode.to_owned();
         let lifetime = lifetime.token();
+        let collision_listener = collision.clone();
         engine.tracker.spawn(async move {
             let _lifetime = lifetime;
             let _finished = worker_finished.drop_guard();
             let _firewall = firewall;
             let bridges = TaskTracker::new();
-            serve_listener(&server, &mode, socket, &mut child, Some(&peers), &worker_stop,
-                &CancellationToken::new(), &bridges).await;
+            let mapping_failed = CancellationToken::new();
+            let listen = serve_listener(&server, &mode, socket, &mut child, Some(&peers), &worker_stop,
+                &mapping_failed, &bridges, collision_listener.as_ref());
+            let winner_closed = async {
+                if let Some(collision) = &collision_listener {
+                    collision.claimed().await.cancelled().await;
+                } else {
+                    std::future::pending().await
+                }
+            };
+            tokio::select! { _ = listen => {}, _ = winner_closed => {} }
             worker_stop.cancel();
             if let Some(child) = child {
                 child.finish().await;
@@ -1031,7 +1066,7 @@ impl CandidateReceiver {
             bridges.close();
             bridges.wait().await;
         });
-        MemberReceiver { control: self.control.clone(), stop, finished }
+        MemberReceiver { control: self.control.clone(), stop, finished, collision }
     }
 }
 
@@ -1467,7 +1502,7 @@ pub async fn listen(
         let _finished = finished.drop_guard();
         let guard = guard;
         serve_listener(&engine, &key.0, socket, &mut child, peer_addresses.as_ref(), &stop,
-            &mapping_failed, &engine.tracker).await;
+            &mapping_failed, &engine.tracker, None).await;
         stop.cancel();
         if let Some(child) = child {
             child.finish().await;
@@ -1496,6 +1531,7 @@ async fn serve_listener(
     stop: &CancellationToken,
     mapping_failed: &CancellationToken,
     tracker: &TaskTracker,
+    collision: Option<&Arc<CollisionListener>>,
 ) {
     let mut peers = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
     let mut buffer = [0; MAX_DATAGRAM + 1];
@@ -1549,6 +1585,7 @@ async fn serve_listener(
         let server = engine.clone();
         let mode = mode.to_owned();
         let addresses = peer_addresses.cloned();
+        let collision = collision.cloned();
         tracker.spawn(async move {
             let mut endpoint = SocketAddr::from(([0, 0, 0, 0], 0));
             if let Some(addresses) = addresses {
@@ -1563,7 +1600,11 @@ async fn serve_listener(
                     }
                 }
             }
-            server.serve(pipe, mode, endpoint, None).await;
+            if let Some(collision) = collision {
+                server.serve_collision(pipe, mode, endpoint, collision).await;
+            } else {
+                server.serve(pipe, mode, endpoint, None).await;
+            }
         });
     }
 }

@@ -2373,7 +2373,7 @@ impl Engine {
         let engine = self.clone();
         let id = current.id.clone();
         if let Some(l) = &log { l.trace.stage("mesh_handoff"); l.trace.close("closed_before_mesh_auth"); }
-        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(id), None, log).await });
+        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(id), None, log, None).await });
         Ok(())
     }
 }

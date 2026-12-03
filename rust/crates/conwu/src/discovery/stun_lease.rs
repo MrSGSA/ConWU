@@ -264,6 +264,21 @@ impl StunLease {
     where
         Run: Future<Output = anyhow::Result<T>>,
     {
+        Self::during_with_port_change(observations, expected, ready_by, report, || false, ready, operation).await
+    }
+
+    pub(crate) async fn during_with_port_change<T, Ready, Run>(
+        observations: &Mutex<Option<TcpObservation>>,
+        expected: TcpAddresses,
+        ready_by: time::Instant,
+        report: impl Fn(StunLeaseStatus),
+        allow_port_change: impl FnOnce() -> bool,
+        ready: impl Future<Output = anyhow::Result<Ready>>,
+        operation: impl FnOnce(Ready) -> Run,
+    ) -> anyhow::Result<T>
+    where
+        Run: Future<Output = anyhow::Result<T>>,
+    {
         let check = async {
             let mut state = StunLeaseStatus::new(expected);
             report(state);
@@ -307,7 +322,9 @@ impl StunLease {
         tokio::select! {
             biased;
             error = keepalive(&mut observed, state, |status| report(status.for_native_dial())) => {
-                if error.observed_mapping.is_some() {
+                if error.observed_mapping.is_some_and(|mapped| {
+                    mapped.ip() != expected.mapped.ip() || !allow_port_change()
+                }) {
                     return Err(error.into());
                 }
                 drop(observed);
@@ -474,6 +491,32 @@ mod tests {
         assert_eq!(status.borrow().state, "mapping_changed");
         assert_eq!(status.borrow().successful_checks, 2);
         assert_eq!(status.borrow().mapped.port(), 42000);
+        task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn active_opener_can_finish_after_its_previous_stun_port_changes() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let server = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            for port in [42000, 42000, 42001] { reflect(&mut stream, port).await?; }
+            Ok::<_, io::Error>(())
+        });
+        let observed = observe_tcp_before("127.0.0.1:0".parse()?, server, None).await?;
+        let expected = observed.addresses();
+        let slot = Mutex::new(Some(observed));
+        let (updates, mut status) = watch::channel(StunLeaseStatus::new(expected));
+        time::timeout(Duration::from_secs(10), StunLease::during_with_port_change(
+            &slot, expected, time::Instant::now() + BINDING_TIMEOUT,
+            |state| { updates.send_replace(state); }, || true, async { Ok(()) }, |()| async {
+                status.wait_for(|state| state.state == "mapping_changed").await?;
+                // The refreshed observation is available to discovery after handoff.
+                assert_eq!(slot.lock().await.as_ref().unwrap().mapped.port(), 42001);
+                Ok(())
+            },
+        )).await??;
         task.await??;
         Ok(())
     }

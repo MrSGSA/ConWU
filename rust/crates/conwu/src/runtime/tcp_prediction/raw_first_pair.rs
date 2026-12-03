@@ -3,12 +3,13 @@ use crate::{
     assistance::{RawRoundExpired, raw_collision},
     native_map::ReflexiveSyns,
     raw::{CandidateReceiver, ClientObservation, Firewall, PhantunPunchOptions},
-    runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, rpc, validate_pair_ticket},
+    runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, pair_delivery::{CollisionListener, CollisionPath}, rpc, validate_pair_ticket},
     transport::{PINNED_HTTP_TIMEOUT, Pipe},
 };
 use conwu_core::pairing::{Request, Ticket};
 use futures_util::FutureExt;
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy)]
 enum Participant<'a> {
@@ -17,6 +18,13 @@ enum Participant<'a> {
 }
 
 type Joined = (Pipe, Ticket, SocketAddr);
+type Selected = (Joined, Option<CollisionPath>);
+
+#[derive(Default)]
+struct CollisionLease {
+    host_opener: AtomicBool,
+    port_changed: AtomicBool,
+}
 
 const FINAL_OFFER_WAIT: Duration = PINNED_HTTP_TIMEOUT.saturating_add(Duration::from_secs(4));
 const FINAL_ATTEMPT_WINDOW: Duration = FINAL_OFFER_WAIT.saturating_add(Duration::from_secs(6));
@@ -48,7 +56,7 @@ impl Engine {
     pub(in crate::runtime) async fn raw_first_pair_guest(
         self: &Arc<Self>, id: &str, observed: &ClientObservation, request: &Request, client: &Client,
         state: &Value, round: Uuid, peer: SocketAddr, stop: &CancellationToken,
-    ) -> Result<Joined> {
+    ) -> Result<Selected> {
         let mode = state["Mode"].as_str().context("配对承载缺失")?;
         let path = ObservedPath::new(observed.local, observed.mapped, observed.observer)
             .context("原始承载首配缺少 IPv4 同源观察")?;
@@ -60,7 +68,7 @@ impl Engine {
         self: &Arc<Self>, side: Participant<'_>, mode: &str, path: ObservedPath,
         observation: &tokio::sync::Mutex<Option<TcpObservation>>, client: &Client,
         state: &Value, round: Uuid, peer: SocketAddr, stop: &CancellationToken,
-    ) -> Result<Option<Joined>> {
+    ) -> Result<Option<Selected>> {
         let guest = matches!(side, Participant::Guest(..));
         let (local_key, peer_key) = if guest { ("GuestEndpoint", "HostEndpoint") } else { ("HostEndpoint", "GuestEndpoint") };
         let plan = ProbePlan::read(state, mode)?.context("首配角色协商缺少探测计划")?;
@@ -92,8 +100,14 @@ impl Engine {
         } else { round_deadline };
         let entry = self.tcp_prediction.entry(Egress::read(path).await?);
         let mut receiver = None;
-        let operation = StunLease::during(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
-            |status| trace.stun_lease(status), async { Ok(()) }, |_| async {
+        let collision_lease = CollisionLease::default();
+        let operation = StunLease::during_with_port_change(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
+            |status| trace.stun_lease(status), || {
+                if !collision_lease.host_opener.load(Ordering::Relaxed) { return false; }
+                collision_lease.port_changed.store(true, Ordering::Relaxed);
+                trace.stage("collision_old_lease_drift_ignored");
+                true
+            }, async { Ok(()) }, |_| async {
                 let mut reflexive = match side {
                     Participant::Guest(_, observed, _) => observed.native_mapping().and_then(|mapping| {
                         match mapping.reflexive_syns(peer) {
@@ -170,7 +184,7 @@ impl Engine {
                         }
                         CollisionAction::Run(rounds) if matches!((local_mapping, pm), (NatMappingKind::Eim, NatMappingKind::EdmSameIp) | (NatMappingKind::EdmSameIp, NatMappingKind::Eim)) => {
                             trace.stage("collision_direct_eim_edm");
-                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds).await;
+                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds, &collision_lease).await;
                         }
                         CollisionAction::Run(_) => {}
                     }
@@ -194,14 +208,14 @@ impl Engine {
                     if fallback && collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
                         if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
                             trace.stage("collision_fallback_after_registered");
-                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds).await;
+                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds, &collision_lease).await;
                         }
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
                         anyhow::bail!("登记端点未完成配对，重复观测也未得到可用的 IPv4 预测候选。可启用双方公网 IPv6 或在一端配置端口转发");
                     }
-                    return registered;
+                    return registered.map(|joined| joined.map(|joined| (joined, None)));
                 };
                 let mut deferred = 0;
                 for (attempt, &sender) in plan.senders.iter().enumerate() {
@@ -235,7 +249,7 @@ impl Engine {
                             attempt, receiver.as_mut(), reflexive.as_mut()).await
                     };
                     match time::timeout_at(deadline, step).await {
-                        Ok(Ok(joined @ Some(_))) => return Ok(joined),
+                        Ok(Ok(Some(joined))) => return Ok(Some((joined, None))),
                         Ok(Ok(None)) => {}
                         Ok(Err(error)) if error.is::<FirstContact>() => trace.close("no_valid_ticket"),
                         Ok(Err(error)) => return Err(error),
@@ -248,7 +262,7 @@ impl Engine {
                 if collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
                     if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
                         trace.stage("collision_fallback_after_prediction");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds, &collision_lease).await;
                     }
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
@@ -297,7 +311,8 @@ impl Engine {
         session: &Session<'_>,
         mut receiver: Option<&mut CandidateReceiver>,
         rounds: &[CollisionRound],
-    ) -> Result<Option<Joined>> {
+        lease: &CollisionLease,
+    ) -> Result<Option<Selected>> {
         enum Carrier {
             Sprayer(crate::raw::Control),
             Opener(CandidateReceiver),
@@ -311,6 +326,8 @@ impl Engine {
         for (idx, round_plan) in rounds.iter().enumerate() {
             if stop.is_cancelled() { return Ok(None); }
             let is_sprayer = round_plan.sprayer == slot;
+            lease.host_opener.store(!is_sprayer && matches!(side, Participant::Host(_)), Ordering::Relaxed);
+            ensure!(!is_sprayer || !lease.port_changed.load(Ordering::Relaxed), raw_collision::Reason::EndpointChanging.expired());
             // Start the potentially slow helper before advertising readiness.
             let carrier = if is_sprayer {
                 let control = match side {
@@ -330,6 +347,7 @@ impl Engine {
                 session.client.wait_raw_collision(state, session.round, idx,
                     |timing| trace.collision_timing(timing)).await?
             } else { (Uuid::new_v4(), time::Instant::now()) };
+            let collision = CollisionPath { round: session.round, subround: sub_round, index: idx };
             let subround_end = || if synchronized { start + raw_collision::ACTIVE_WINDOW }
                 else { time::Instant::now() + collision::COLLISION_ROUND_WINDOW };
             let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
@@ -371,7 +389,7 @@ impl Engine {
                         if let Some(joined) = self.await_collision_guest_bridge(prepared, *target.ip(), state, request, &mut tried_bridges, deadline, stop).await? {
                             trace.stage("collision_ticket_handoff");
                             trace.close("ticket_handoff");
-                            return Ok(Some(joined));
+                            return Ok(Some((joined, Some(collision))));
                         }
                     }
                 }
@@ -389,7 +407,8 @@ impl Engine {
                 match side {
                     Participant::Host(id) => {
                         let running = self.current(id).context("网络已删除")?;
-                        let member_rx = opener.serve_member(self, mode, &running.cancel, &running.raw_reconnect_workers);
+                        let listener = Arc::new(CollisionListener::new(id, collision));
+                        let member_rx = opener.serve_first_pair(self, mode, &running.cancel, &running.raw_reconnect_workers, listener.clone());
                         for port in local_ports {
                             if stop.is_cancelled() { break; }
                             let opts = PhantunPunchOptions { local_port: Some(port), ..base_options };
@@ -398,14 +417,13 @@ impl Engine {
                         tokio::select! {
                             _ = stop.cancelled() => {}
                             _ = time::sleep_until(subround_end()) => {}
+                            _ = listener.claimed() => {}
                         }
-                        if member_rx.owns_peer(target.into()) {
-                            member_rx.retain(&self.tracker, running.cancel.clone());
+                        if member_rx.finish_collision().await {
                             trace.stage("collision_host_opener_retained");
                             trace.close("listener_handoff");
                             return Ok(None);
                         }
-                        member_rx.finish().await;
                     }
                     Participant::Guest(_, _, request) => {
                         for port in local_ports {
@@ -419,7 +437,7 @@ impl Engine {
                         if let Some(joined) = found {
                             trace.stage("collision_ticket_handoff");
                             trace.close("ticket_handoff");
-                            return Ok(Some(joined));
+                            return Ok(Some((joined, Some(collision))));
                         }
                         opener.finish().await;
                     }
@@ -486,6 +504,150 @@ fn role_wait_accepts_late_participants_and_preserves_the_attempt_window() {
     assert_eq!(remaining - role_wait(remaining), STANDARD_ATTEMPT_WINDOW);
     assert_eq!(role_wait(Duration::from_secs(6)), Duration::from_secs(3));
     assert_eq!(role_wait(Duration::ZERO), Duration::ZERO);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_poll_replies() -> Result<()> {
+    use crate::{backend::App, runtime::{Event, GuestPair}, store::Store};
+    use conwu_core::{code::DirectCode, pairing::{self, Host, KeyExchange, Reply}};
+    use std::sync::atomic::AtomicUsize;
+
+    let mode = "phantun";
+    let CollisionAction::Run(rounds) = collision::negotiate_collision(0, NatMappingKind::Unknown, 1, NatMappingKind::Unknown) else {
+        unreachable!();
+    };
+    assert_eq!((rounds[1].opener, rounds[1].sprayer), (0, 1));
+    let path = CollisionPath { round: Uuid::new_v4(), subround: Uuid::new_v4(), index: 1 };
+    let host = crate::tests::app().await?;
+    let guest_root = host.store.root.join("guest");
+    let (guest, mut events) = App::open(Arc::new(Store::open(&guest_root)?), guest_root.join("components"), true)?;
+    let guest_id = conwu_core::id();
+    let guest_private = guest.db.read().unwrap().node_private.clone();
+    let key = KeyExchange::new(Some(&guest_private))?;
+    let profile = Profile::create(mode)?;
+    let running = super::tests::install_peer_with_listener(&host, profile, true, "tcp").await?;
+    let id = running.config.read().unwrap().id.clone();
+    let room = Host::new("建网端", None)?;
+    let host_endpoint: SocketAddr = "198.51.100.1:45000".parse()?;
+    let guest_endpoint: SocketAddr = "192.0.2.1:45001".parse()?;
+    let target = DirectCode { endpoint: host_endpoint, mode: mode.into(), room: room.ticket.code.clone(), punch: true, coordinator: true };
+    let state = serde_json::json!({"Commitment":room.key.commitment});
+    host.engine.rooms.lock().unwrap().insert(id.clone(), (room, String::new()));
+    let request = Request {
+        method: "join".into(), code: target.room.clone(), commitment: key.commitment.clone(), name: "加入端".into(),
+        identity: key.identity.clone(), network_settings_version: 1, ..Default::default()
+    };
+
+    // Use the real loopback bridges and enrollment protocol with a synthetic raw link.
+    let (opener, host_io) = CandidateReceiver::test_member_bridge((Ipv4Addr::LOCALHOST, 45000).into(), guest_endpoint).await?;
+    let (mut sprayer, guest_io) = CandidateReceiver::test_member_bridge((Ipv4Addr::LOCALHOST, 45001).into(), host_endpoint).await?;
+    let (host_udp, guest_udp) = (opener.socket.local_addr()?, sprayer.socket.local_addr()?);
+    let listener = Arc::new(CollisionListener::new(&id, path));
+    let worker = opener.serve_first_pair(&host.engine, mode, &running.cancel, &running.raw_reconnect_workers, listener.clone());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let relay_polls = polls.clone();
+    let relay = tokio::spawn(async move {
+        let mut from_host = [0; 2048];
+        let mut from_guest = [0; 2048];
+        let mut revealed = false;
+        let mut latest_poll = String::new();
+        let mut losses = 2;
+        loop {
+            tokio::select! {
+                packet = host_io.recv_from(&mut from_host) => {
+                    let (size, _) = packet?;
+                    let frame = &from_host[..size];
+                    if losses > 0 && !latest_poll.is_empty() && pairing::decode::<Reply>(frame).is_ok_and(|reply| reply.id == latest_poll) {
+                        losses -= 1;
+                        continue;
+                    }
+                    guest_io.send_to(frame, guest_udp).await?;
+                }
+                packet = guest_io.recv_from(&mut from_guest) => {
+                    let (size, _) = packet?;
+                    let frame = &from_guest[..size];
+                    if let Ok(request) = pairing::decode::<Request>(frame) {
+                        if request.method == "reveal" { revealed = true; }
+                        if revealed && request.method == "poll" {
+                            latest_poll = request.id;
+                            relay_polls.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    host_io.send_to(frame, host_udp).await?;
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, std::io::Error>(())
+    });
+
+    let result = time::timeout(Duration::from_secs(25), async {
+        let probe_stop = CancellationToken::new();
+        let deadline = time::Instant::now() + raw_collision::ACTIVE_WINDOW;
+        let (pipe, ticket, peer) = guest.engine.await_collision_guest_bridge(&mut sprayer, Ipv4Addr::new(198, 51, 100, 1),
+            &state, &request, &mut Default::default(), deadline, &probe_stop).await?.context("碰撞未交接票据")?;
+        assert_eq!(peer, host_endpoint);
+        let winner = listener.claimed().await;
+        // The host coordinator probe can end as soon as the ticket is in place.
+        drop(worker);
+        assert!(!winner.is_cancelled());
+
+        let approve = async {
+            let verification = loop {
+                if let Ok(sas) = host.engine.rooms.lock().unwrap()[&id].0.sas() { break sas; }
+                time::sleep(Duration::from_millis(20)).await;
+            };
+            time::sleep(Duration::from_secs(10)).await;
+            assert!(polls.load(Ordering::Relaxed) >= 8);
+            assert!(running.pair_delivery_pending() && !winner.is_cancelled());
+            let mut config = running.config.read().unwrap().as_ref().clone();
+            let profile = config.profile.as_mut().unwrap();
+            let mut settings = config.settings.clone();
+            settings.path_selection = format!("{mode}-only");
+            let approved = settings.approved(profile, &config.name, &[]);
+            host.engine.rooms.lock().unwrap().get_mut(&id).unwrap().0.approve(profile, &verification, &[], Some(approved))?;
+            host.engine.install(config).await?;
+            Arc::make_mut(&mut running.config.write().unwrap()).settings.path_selection = format!("{mode}-only");
+            Ok::<_, anyhow::Error>(())
+        };
+        let install = async {
+            loop {
+                let Some(event) = events.recv().await else { anyhow::bail!("加入端未交付网络配置"); };
+                let Event::Joined { id, profile, settings, installed, reply, .. } = event else { continue; };
+                assert_eq!(id, guest_id);
+                assert_eq!(profile.pair.mode, mode);
+                assert_eq!(settings.path_selection, format!("{mode}-only"));
+                let mut config = running.config.read().unwrap().as_ref().clone();
+                config.id = id.clone();
+                config.created_here = false;
+                config.profile = Some(profile);
+                config.settings.listen_port = crate::raw::free_tcp()?;
+                config.settings.path_selection = "tcp-only".into();
+                guest.engine.install(config).await?;
+                let installed_network = guest.engine.current(&id).unwrap();
+                Arc::make_mut(&mut installed_network.config.write().unwrap()).settings.path_selection = format!("{mode}-only");
+                installed.context("首配应复用胜出承载")?.send(()).unwrap();
+                reply.send(Ok(())).unwrap();
+                return Ok::<_, anyhow::Error>(installed_network);
+            }
+        };
+        let finish = guest.engine.finish_guest_pair(GuestPair {
+            id: &guest_id, target: &target, key: &key, node_private: &guest_private, rejoin_digest: None,
+            coordinated: true, collision: Some(path), stream_peer: None, observation: None, stop: &probe_stop,
+        }, pipe, ticket);
+        let (_, peer, ()) = tokio::try_join!(approve, install, finish)?;
+        assert!(host.engine.rooms.lock().unwrap()[&id].0.delivered && !running.pair_delivery_pending());
+        while !running.metrics.read().unwrap().connected || !peer.metrics.read().unwrap().connected {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!winner.is_cancelled());
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    relay.abort();
+    let _ = relay.await;
+    tokio::try_join!(host.engine.shutdown(), guest.engine.shutdown())?;
+    result?
 }
 
 impl Session<'_> {

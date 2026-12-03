@@ -893,11 +893,13 @@ impl Assist {
                     && r.probe_hash.as_ref().is_some_and(|hash| input["ProbeHash"] == *hash),
                     Reason::ContextMismatch.expired());
                 ensure!(r.round == request.round, Reason::RoundChanged.expired());
-                ensure!(r.next_host_endpoint.is_none(), Reason::EndpointChanging.expired());
                 let end = r.round_deadline().filter(|end| *end > now)
                     .ok_or_else(|| Reason::RoundDeadline.expired())?;
-                ensure!(r.prediction.as_ref().is_some_and(port_prediction::RoomPrediction::collision_allowed),
-                    Reason::RolesPending.expired());
+                let plan = r.prediction.as_ref().and_then(port_prediction::RoomPrediction::collision_plan)
+                    .ok_or_else(|| Reason::RolesPending.expired())?;
+                let subround = plan.get(request.index).ok_or_else(|| Reason::InvalidIndex.expired())?;
+                // The host's opener uses temporary ports and only needs its peer's registered endpoint.
+                ensure!(r.next_host_endpoint.is_none() || subround.opener == 0, Reason::EndpointChanging.expired());
                 let extended = r.raw_collision_extended();
                 r.collision.update_with_timing(slot, request, now, end, extended)
             })();

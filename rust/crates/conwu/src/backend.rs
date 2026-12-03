@@ -611,6 +611,11 @@ impl App {
                         self.logs.punch_summary(summary);
                     }
                 }
+                Event::PairRpc(fields) => {
+                    if Self::log_enabled("INFO", &self.db.read().unwrap().log_level) {
+                        self.logs.pair_rpc(fields);
+                    }
+                }
                 Event::Log { level, text } => {
                     if ["监听端", "主动连接端"].iter().any(|role| text.contains(*role)) {
                         use std::time::{Duration, Instant};

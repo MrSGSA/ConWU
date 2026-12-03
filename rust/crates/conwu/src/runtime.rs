@@ -30,6 +30,9 @@ mod candidates;
 mod tcp_prediction;
 mod reconnect;
 mod direct_paths;
+pub(crate) mod pair_delivery;
+
+use pair_delivery::{CollisionListener, CollisionPath, PendingDelivery, RpcLog, reply_status};
 use candidates::CandidateAttempts;
 use reconnect::RoundOutcome;
 
@@ -44,6 +47,10 @@ const FAKETCP_OBSERVATION_RETRY: Duration = Duration::from_secs(4);
 const PAIR_RPC_WAIT: Duration = Duration::from_secs(3);
 const PAIR_RPC_ATTEMPTS: u8 = 3;
 const RAW_APPROVAL_RPC_ATTEMPTS: u8 = 5;
+const COLLISION_RPC_WAIT: Duration = Duration::from_millis(900);
+const COLLISION_RPC_ATTEMPTS: u8 = 35;
+const COLLISION_APPROVAL_POLL: Duration = Duration::from_millis(750);
+const PAIR_DELIVERY_IDLE: Duration = Duration::from_secs(40);
 
 fn raw_candidate_attempts<C, T, F>(targets: impl futures_util::Stream<Item = C>, run: impl Fn(usize, C) -> F)
     -> impl futures_util::Stream<Item = T>
@@ -161,6 +168,19 @@ fn coordinated_first_contact(state: &Value) -> Duration {
 struct GuestExchange {
     key: KeyExchange,
     rejoin: Option<(String, conwu_core::rejoin::Proof)>,
+}
+
+struct GuestPair<'a> {
+    id: &'a str,
+    target: &'a DirectCode,
+    key: &'a KeyExchange,
+    node_private: &'a str,
+    rejoin_digest: Option<String>,
+    coordinated: bool,
+    collision: Option<CollisionPath>,
+    stream_peer: Option<SocketAddr>,
+    observation: Option<crate::raw::ClientObservation>,
+    stop: &'a CancellationToken,
 }
 
 #[derive(Debug)]
@@ -287,6 +307,7 @@ pub enum Event {
         snapshot: conwu_core::metadata::Snapshot,
     },
     PunchSummary(Value),
+    PairRpc(Value),
     Log {
         level: String,
         text: String,
@@ -416,6 +437,7 @@ pub struct Running {
     tcp_observation: tokio::sync::Mutex<Option<discovery::TcpObservation>>,
     reconnect: Mutex<reconnect::Reconnect>,
     raw_reconnect_workers: TaskTracker,
+    pair_delivery: Mutex<Option<PendingDelivery>>,
     // Scoped to this running network, including successive coordinator rounds.
     raw_sender_recovery: tcp_prediction::SenderRecovery,
     pub config: RwLock<Arc<Network>>,
@@ -427,6 +449,12 @@ pub struct Running {
     pub projection_listener: Mutex<crate::projection::Listener>,
     pub projection_sunshine: Mutex<crate::projection::Listener>,
     pub projection_companion: Mutex<crate::projection::Listener>,
+}
+
+impl Running {
+    pub(crate) fn pair_delivery_pending(&self) -> bool {
+        self.pair_delivery.lock().unwrap().as_ref().is_some_and(PendingDelivery::active)
+    }
 }
 #[derive(PartialEq, Eq)]
 struct ListenerPolicy {
@@ -763,6 +791,7 @@ impl Engine {
             tcp_observation: tokio::sync::Mutex::new(None),
             reconnect: Mutex::default(),
             raw_reconnect_workers: TaskTracker::new(),
+            pair_delivery: Mutex::default(),
             raw_sender_recovery: Default::default(),
             config: RwLock::new(Arc::new(network)),
             metrics: RwLock::new(metrics),
@@ -977,7 +1006,8 @@ impl Engine {
         let retry_observation = observation_retry_due && !self.networks.read().unwrap().values().any(|running| {
             let network = running.config.read().unwrap();
             network.settings.mode().ok() == Some(mode)
-                && network.settings.listen_port == port && running.metrics.read().unwrap().connected
+                && network.settings.listen_port == port
+                && (running.metrics.read().unwrap().connected || running.pair_delivery_pending())
         });
         if unchanged && !retry_observation && (!require_observation || self.faketcp_receiver(port).is_ok()) {
             return Ok(());
@@ -1303,7 +1333,12 @@ impl Engine {
         endpoint: SocketAddr,
         outbound: Option<String>,
     ) {
-        self.serve_inner(pipe, mode, endpoint, outbound, None, None).await;
+        self.serve_inner(pipe, mode, endpoint, outbound, None, None, None).await;
+    }
+    pub(crate) async fn serve_collision(
+        self: Arc<Self>, pipe: Pipe, mode: String, endpoint: SocketAddr, listener: Arc<CollisionListener>,
+    ) {
+        self.serve_inner(pipe, mode, endpoint, None, None, None, Some(listener)).await;
     }
     pub(crate) async fn serve_managed(
         self: Arc<Self>,
@@ -1321,6 +1356,7 @@ impl Engine {
             Some(id),
             Some((context, revision, remaining)),
             None,
+            None,
         )
         .await;
     }
@@ -1332,8 +1368,12 @@ impl Engine {
         outbound: Option<String>,
         nomination: Option<(conwu_core::path::Context, i64, Duration)>,
         mut punch_log: Option<tcp_prediction::diagnostics::RoundLog>,
+        collision: Option<Arc<CollisionListener>>,
     ) {
         let route = conwu_core::id();
+        let pair_log = RpcLog { events: &self.events, mode: &mode, carrier: &route, side: "host",
+            collision: collision.as_ref().map(|listener| listener.path) };
+        let mut delivery: Option<Arc<Running>> = None;
         let mut accepted = std::collections::HashSet::<String>::new();
         let mut last_valid = Instant::now();
         let mut last_route_check = Instant::now();
@@ -1370,10 +1410,15 @@ impl Engine {
         loop {
             if last_route_check.elapsed() >= Duration::from_secs(1) {
                 last_route_check = Instant::now();
-                if last_valid.elapsed() >= Duration::from_secs(18) {
+                let pending_delivery = delivery.as_ref().is_some_and(|running| {
+                    running.pair_delivery.lock().unwrap().as_ref()
+                        .is_some_and(|pending| pending.carrier == route && pending.active())
+                });
+                let idle_limit = if pending_delivery { PAIR_DELIVERY_IDLE } else { Duration::from_secs(18) };
+                if last_valid.elapsed() >= idle_limit {
                     break;
                 }
-                if !accepted.is_empty()
+                if !pending_delivery && !accepted.is_empty()
                     && accepted.iter().all(|id| {
                         self.current(id).is_none_or(|r| {
                             r.peer.lock().unwrap().as_ref().is_none_or(|p| {
@@ -1429,7 +1474,7 @@ impl Engine {
                 continue;
             }
             if frame.starts_with(b"SLP1") {
-                if self.pair_request(&frame, &pipe.tx, &mode, endpoint).await {
+                if self.pair_request(&frame, &pipe, &pair_log, endpoint, collision.as_deref(), &mut delivery).await {
                     last_valid = Instant::now();
                 }
                 continue;
@@ -1456,6 +1501,9 @@ impl Engine {
                 }
                 n.id.clone()
             };
+            if collision.as_ref().is_some_and(|listener| listener.network != id) {
+                continue;
+            }
             if !accepted.contains(&id) {
                 if !self.attach(&running, &route, &mode, &pipe, endpoint, flow.clone(), None) {
                     continue;
@@ -1540,13 +1588,18 @@ impl Engine {
         peer.routes.insert(id.into(), route);
         true
     }
-    async fn pair_request(&self, frame: &[u8], tx: &mpsc::Sender<Vec<u8>>, mode: &str, endpoint: SocketAddr) -> bool {
+    async fn pair_request(
+        &self, frame: &[u8], pipe: &Pipe, log: &RpcLog<'_>, endpoint: SocketAddr, collision: Option<&CollisionListener>,
+        delivery: &mut Option<Arc<Running>>,
+    ) -> bool {
         let Ok(request) = pairing::decode::<Request>(frame) else {
             return false;
         };
         if !conwu_core::valid_id(&request.id) {
             return false;
         }
+        let started = tokio::time::Instant::now();
+        let tx = &pipe.tx;
         if request.method == "member-leave" {
             if let Some(notice) = request.departure {
                 let network = notice["n"].as_str().unwrap_or("").to_string();
@@ -1657,7 +1710,11 @@ impl Engine {
                 return false;
             }
         }
+        let mut ignored = "room_not_found";
         for (network, (host, _)) in rooms.iter_mut() {
+            if collision.is_some_and(|listener| listener.network != *network) {
+                continue;
+            }
             if admission_target.as_ref().is_some_and(|id| id != network) {
                 continue;
             }
@@ -1675,8 +1732,9 @@ impl Engine {
             if !matches {
                 continue;
             }
-            let wire = self
-                .current(network)
+            let running = self.current(network);
+            let wire = running
+                .as_ref()
                 .and_then(|r| {
                     r.config
                         .read()
@@ -1686,18 +1744,63 @@ impl Engine {
                         .map(|p| p.pair.network.clone())
                 })
                 .unwrap_or_default();
-            if let Some(reply) = host.handle(frame, &wire) {
-                let ticket = mode == "mimic" && request.method == "join"
-                    && pairing::decode::<pairing::Reply>(&reply).is_ok_and(|r| r.ticket.is_some());
-                if tx.try_send(reply).is_ok() && ticket && let Some(running) = self.current(network) {
-                    let port = running.config.read().unwrap().settings.listen_port;
-                    if let Some(control) = self.raw_controls.lock().unwrap().get(&(mode.to_owned(), port)) {
-                        control.ticket_queued(endpoint);
+            // A lost reveal reply can be retried after the operator has approved it.
+            let raw_pair = crate::assistance::raw_collision::supported(log.mode) && !request.entry_admission;
+            let replay = if raw_pair && request.method == "reveal" && host.state.approved
+                && !request.public_key.is_empty() && request.public_key == host.state.guest_public
+            {
+                pairing::encode(&Request { method: "poll".into(), public_key: String::new(), ..request.clone() }).ok()
+            } else { None };
+            let Some(reply) = host.handle(replay.as_deref().unwrap_or(frame), &wire) else {
+                ignored = if host.ticket.expires <= unix_seconds() { "room_expired" } else { "host_reply_unavailable" };
+                continue;
+            };
+            let decoded = pairing::decode::<Reply>(&reply).expect("host returned an encoded pairing reply");
+            let first_ticket = collision.is_some() && decoded.ticket.is_some();
+            if first_ticket && collision.is_some_and(|listener| !listener.claim(log.carrier, &pipe.cancel)) {
+                log.record(&request, started, None, "ignored", Some("collision_carrier_unavailable"));
+                return false;
+            }
+            let valid_reveal = raw_pair && request.method == "reveal" && decoded.error.is_empty() && !host.delivered;
+            if (first_ticket || valid_reveal) && let Some(running) = &running {
+                let mut pending = running.pair_delivery.lock().unwrap();
+                if pending.as_ref().is_none_or(|pending| pending.carrier == log.carrier || !pending.active()) {
+                    *pending = Some(PendingDelivery {
+                        carrier: log.carrier.into(), expires: host.ticket.expires, closed: pipe.cancel.clone(),
+                    });
+                    *delivery = Some(running.clone());
+                }
+            }
+            match tx.try_send(reply) {
+                Ok(()) => {
+                    let (status, reason) = reply_status(&request, &decoded);
+                    log.record(&request, started, None, status, reason);
+                    if matches!(status, "received" | "terminal") && let Some(running) = &running
+                    {
+                        let mut delivery = running.pair_delivery.lock().unwrap();
+                        if delivery.as_ref().is_some_and(|delivery| delivery.carrier == log.carrier) {
+                            delivery.take();
+                            running.refresh.notify_one();
+                        }
+                    }
+                    if log.mode == "mimic" && decoded.ticket.is_some() && let Some(running) = &running {
+                        let port = running.config.read().unwrap().settings.listen_port;
+                        if let Some(control) = self.raw_controls.lock().unwrap().get(&(log.mode.to_owned(), port)) {
+                            control.ticket_queued(endpoint);
+                        }
                     }
                 }
-                return true;
+                Err(error) => {
+                    let reason = match error {
+                        mpsc::error::TrySendError::Full(_) => "reply_queue_full",
+                        mpsc::error::TrySendError::Closed(_) => "carrier_closed",
+                    };
+                    log.record(&request, started, None, "send_failed", Some(reason));
+                }
             }
+            return true;
         }
+        log.record(&request, started, None, "ignored", Some(ignored));
         false
     }
     pub fn pairing(&self, id: &str) -> Value {
@@ -2000,8 +2103,8 @@ impl Engine {
                     engine.pair_log("INFO", "首配主机结束 reason=invitation_expired".into());
                     break;
                 }
-                // Once the direct pairing has reached the commitment reveal,
-                // further coordinator hints cannot improve that connection.
+                // Retire only the coordinator probe. The selected collision listener
+                // owns its bridge through the approval and credential exchange.
                 if engine.rooms.lock().unwrap().get(&id)
                     .is_none_or(|(host, _)| !host.state.guest_public.is_empty())
                 {
@@ -2875,6 +2978,14 @@ impl Engine {
         let mut candidate_route = None;
         let mut prior_route = None;
         loop {
+            if running.pair_delivery_pending() {
+                tokio::select! {
+                    _ = running.cancel.cancelled() => break,
+                    _ = running.refresh.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => {},
+                }
+                continue;
+            }
             let n = running.config.read().unwrap().clone();
             let Some(profile) = n.profile.as_ref() else {
                 break;
@@ -2940,7 +3051,7 @@ impl Engine {
                     let network = n.clone();
                     let tracker = running.raw_reconnect_workers.clone();
                     tracker.spawn(async move {
-                        if !running.cancel.is_cancelled()
+                        if !running.cancel.is_cancelled() && !running.pair_delivery_pending()
                             && Arc::ptr_eq(&network, &running.config.read().unwrap())
                         {
                             let mode = network.settings.mode().unwrap();
@@ -3898,7 +4009,8 @@ impl Engine {
         let mut observation: Option<crate::raw::ClientObservation>;
         let mut stun_lease = None;
         let mut stream_peer = None;
-        let (mut pipe, ticket) = match initial {
+        let mut collision = None;
+        let (pipe, ticket) = match initial {
             Some(Ok(Ok(connected))) => {
                 observation = None;
                 connected
@@ -4118,10 +4230,11 @@ impl Engine {
                 if raw_roles {
                     let (client, _) = assistance.context("原始承载首配缺少协调服务")?;
                     let (round, state) = scheduled.as_ref().context("原始承载首配缺少协调轮次")?;
-                    let (selected_pipe, ticket, peer) = self.raw_first_pair_guest(
+                    let ((selected_pipe, ticket, peer), handoff) = self.raw_first_pair_guest(
                         id, observed, &request, client, state, *round, target.endpoint, stop,
                     ).await?;
                     target.endpoint = peer;
+                    collision = handoff;
                     break 'coordinated (selected_pipe, ticket);
                 }
                 if raw_prediction
@@ -4307,6 +4420,22 @@ impl Engine {
             }
         };
         validate_pair_ticket(&ticket, assistance.map(|(_, state)| state))?;
+        self.finish_guest_pair(GuestPair {
+            id, target: &target, key, node_private, rejoin_digest, coordinated: assistance.is_some(),
+            collision, stream_peer, observation, stop,
+        }, pipe, ticket).await
+    }
+
+    async fn finish_guest_pair(
+        self: &Arc<Self>, pair: GuestPair<'_>, mut pipe: Pipe, ticket: pairing::Ticket,
+    ) -> Result<()> {
+        let GuestPair { id, target, key, node_private, rejoin_digest, coordinated, collision, stream_peer, observation, stop } = pair;
+        let mode = &target.mode;
+        let stream_pair = stream_mode(mode);
+        let carrier = conwu_core::id();
+        let log = RpcLog { events: &self.events, mode, carrier: &carrier, side: "guest", collision };
+        let rpc_wait = if collision.is_some() { COLLISION_RPC_WAIT } else { PAIR_RPC_WAIT };
+        let handshake_attempts = if collision.is_some() { COLLISION_RPC_ATTEMPTS } else { PAIR_RPC_ATTEMPTS };
         let mut request = Request {
             method: "poll".into(),
             entry_admission: target.room == pairing::ENTRY_LOCATOR,
@@ -4314,7 +4443,7 @@ impl Engine {
             token: ticket.token.clone(),
             ..Default::default()
         };
-        let initial = rpc(&mut pipe, &mut request, stop)
+        let initial = rpc_with_attempts(&mut pipe, &mut request, stop, rpc_wait, handshake_attempts, Some(&log))
             .await?
             .state
             .context("主机配对状态缺失")?;
@@ -4331,12 +4460,14 @@ impl Engine {
         )?;
         request.method = "reveal".into();
         request.public_key = key.public.clone();
-        let _ = rpc(&mut pipe, &mut request, stop).await?;
+        rpc_with_attempts(&mut pipe, &mut request, stop, rpc_wait, handshake_attempts, Some(&log)).await?;
         request.public_key.clear();
         request.method = "poll".into();
         let verification = KeyExchange::sas(&shared);
         self.guest_state(id,json!({"active":true,"owner":false,"code":"","verification":verification,"candidate":ticket.candidate,"peerName":ticket.host_name,"expires":ticket.expires,"state":"等待目标主机核对校验码并批准","format":"compact","method":"direct","direct":true})).await;
-        let approval_attempts = if assistance.is_some() && raw_tcp_mode(&code.mode) {
+        let approval_attempts = if collision.is_some() {
+            COLLISION_RPC_ATTEMPTS
+        } else if coordinated && raw_tcp_mode(mode) {
             RAW_APPROVAL_RPC_ATTEMPTS
         } else {
             PAIR_RPC_ATTEMPTS
@@ -4346,7 +4477,7 @@ impl Engine {
                 ticket.expires > unix_seconds(),
                 "本次直连码已过期，请主机重新生成"
             );
-            let reply = rpc_with_attempts(&mut pipe, &mut request, stop, PAIR_RPC_WAIT, approval_attempts).await?;
+            let reply = rpc_with_attempts(&mut pipe, &mut request, stop, rpc_wait, approval_attempts, Some(&log)).await?;
             let state = reply.state.context("缺少配对状态")?;
             ensure!(
                 state.rejoin_digest == rejoin_digest,
@@ -4368,9 +4499,10 @@ impl Engine {
                 let total = reply.total;
                 let mut ciphertext = String::with_capacity(total);
                 while ciphertext.len() < total {
+                    ensure!(ticket.expires > unix_seconds(), "本次直连码已过期，请主机重新生成");
                     request.method = "chunk".into();
                     request.offset = ciphertext.len();
-                    let part = rpc_with_attempts(&mut pipe, &mut request, stop, PAIR_RPC_WAIT, approval_attempts).await?;
+                    let part = rpc_with_attempts(&mut pipe, &mut request, stop, rpc_wait, approval_attempts, Some(&log)).await?;
                     ensure!(
                         part.total == total
                             && !part.part.is_empty()
@@ -4383,7 +4515,7 @@ impl Engine {
                 let plaintext =
                     KeyExchange::decrypt(&shared, &ciphertext, &ticket.room, &ticket.candidate)?;
                 let (profile, _, approved) = identity::import_bundle(&plaintext)?;
-                ensure!(profile.pair.mode == code.mode, "批准的承载与直连码不符");
+                ensure!(&profile.pair.mode == mode, "批准的承载与直连码不符");
                 ensure!(
                     profile.member.device == identity::network_id(&c::public(node_private)?)?,
                     "批准身份未绑定本机"
@@ -4402,7 +4534,7 @@ impl Engine {
                         "批准配置与主机身份不符"
                     );
                 }
-                if code.mode == "https" {
+                if mode == "https" {
                     ensure!(
                         profile.pair.transport_key_pin.as_deref() == Some(&pipe.pin),
                         "批准 HTTPS 公钥与实际连接不符"
@@ -4412,7 +4544,7 @@ impl Engine {
                 let mut settings = Settings::default();
                 settings.inherit(&profile, &approved)?;
                 let (send, recv) = oneshot::channel();
-                let keep_carrier = stream_pair || (assistance.is_some() && raw_tcp_mode(&code.mode));
+                let keep_carrier = stream_pair || (coordinated && raw_tcp_mode(mode));
                 let (installed, wait_install) = oneshot::channel();
                 self.events
                     .send(Event::Joined {
@@ -4429,16 +4561,13 @@ impl Engine {
                 recv.await??;
                 request.method = "received".into();
                 request.offset = 0;
-                let _ = if stream_pair {
-                    rpc_with_wait(&mut pipe, &mut request, stop, Duration::from_millis(400)).await
-                } else {
-                    rpc(&mut pipe, &mut request, stop).await
-                };
+                let ack_wait = if stream_pair { Duration::from_millis(400) } else { rpc_wait };
+                let _ = rpc_with_attempts(&mut pipe, &mut request, stop, ack_wait, PAIR_RPC_ATTEMPTS, Some(&log)).await;
                 self.guest_state(id,json!({"active":false,"owner":false,"state":"已加入网络","expires":ticket.expires})).await;
                 if keep_carrier {
                     let engine = self.clone();
                     let id = id.to_owned();
-                    let mode = code.mode.clone();
+                    let mode = mode.clone();
                     let peer = stream_peer.unwrap_or(target.endpoint);
                     let observation = observation.filter(|_| !stream_pair);
                     self.tracker.spawn(async move {
@@ -4459,7 +4588,8 @@ impl Engine {
                 }
                 return Ok(());
             }
-            tokio::select! {_=stop.cancelled()=>anyhow::bail!("申请已取消"),_=tokio::time::sleep(Duration::from_millis(250))=>{}}
+            let poll_interval = if collision.is_some() { COLLISION_APPROVAL_POLL } else { Duration::from_millis(250) };
+            tokio::select! {_=stop.cancelled()=>anyhow::bail!("申请已取消"),_=tokio::time::sleep(poll_interval)=>{}}
         }
     }
     pub async fn shutdown(&self) -> Result<()> {
@@ -4693,7 +4823,7 @@ async fn rpc_with_wait(
     stop: &CancellationToken,
     interval: Duration,
 ) -> Result<Reply> {
-    rpc_with_attempts(pipe, request, stop, interval, PAIR_RPC_ATTEMPTS).await
+    rpc_with_attempts(pipe, request, stop, interval, PAIR_RPC_ATTEMPTS, None).await
 }
 
 async fn rpc_with_attempts(
@@ -4702,29 +4832,45 @@ async fn rpc_with_attempts(
     stop: &CancellationToken,
     interval: Duration,
     attempts: u8,
+    log: Option<&RpcLog<'_>>,
 ) -> Result<Reply> {
     request.id = conwu_core::id();
     let frame = pairing::encode(request)?;
-    for _ in 0..attempts {
-        tokio::select! {
-            _=stop.cancelled()=>anyhow::bail!("配对已取消"),
-            r=pipe.tx.send(frame.clone())=>r.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "配对承载已关闭"))?
-        };
-        let wait = async {
+    for attempt in 1..=attempts {
+        let started = tokio::time::Instant::now();
+        let mut queued = false;
+        let exchange = async {
+            pipe.tx.send(frame.clone()).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "配对承载已关闭"))?;
+            queued = true;
             while let Some(bytes) = pipe.rx.recv().await {
-                if let Ok(reply) = pairing::decode::<Reply>(&bytes) {
-                    if reply.id == request.id {
-                        ensure!(reply.error.is_empty(), "{}", reply.error);
-                        return Ok(reply);
-                    }
+                if let Ok(reply) = pairing::decode::<Reply>(&bytes) && reply.id == request.id {
+                    return Ok(reply);
                 }
             }
-            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "配对承载已关闭，未收到对机回复").into())
+            Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "配对承载已关闭，未收到对机回复"))
         };
-        match tokio::select! {_=stop.cancelled()=>anyhow::bail!("配对已取消"),r=tokio::time::timeout(interval,wait)=>r}
-        {
-            Ok(reply) => return reply,
-            Err(_) => continue,
+        let record = |status, reason| {
+            if let Some(log) = log { log.record(request, started, Some(attempt), status, reason); }
+        };
+        match tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                record("cancelled", Some("cancelled"));
+                anyhow::bail!("配对已取消");
+            }
+            result = tokio::time::timeout(interval, exchange) => result,
+        } {
+            Ok(Ok(reply)) => {
+                let (status, reason) = reply_status(request, &reply);
+                record(status, reason);
+                ensure!(reply.error.is_empty(), "{}", reply.error);
+                return Ok(reply);
+            }
+            Ok(Err(error)) => {
+                record(if queued { "no_reply" } else { "send_failed" }, Some("carrier_closed"));
+                return Err(error.into());
+            }
+            Err(_) => record("timeout", Some(if queued { "reply_timeout" } else { "send_timeout" })),
         }
     }
     let stage = match request.method.as_str() {
@@ -4757,7 +4903,7 @@ async fn raw_approval_retries_the_same_chunk_after_dropped_replies() -> Result<(
         from_host.send(pairing::encode(&reply)?).await?;
         Ok::<_, anyhow::Error>(())
     };
-    let guest = rpc_with_attempts(&mut pipe, &mut request, &stop, Duration::from_millis(35), RAW_APPROVAL_RPC_ATTEMPTS);
+    let guest = rpc_with_attempts(&mut pipe, &mut request, &stop, Duration::from_millis(35), RAW_APPROVAL_RPC_ATTEMPTS, None);
     let (reply, replied) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(guest, host) }).await?;
     replied?;
     assert_eq!(reply?.part, "fragment");

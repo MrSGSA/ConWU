@@ -456,6 +456,7 @@ pub async fn run(engine: Arc<Engine>, running: Arc<Running>) {
     };
     loop {
         tokio::select! {_=running.cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(350))=>{}}
+        if running.pair_delivery_pending() { continue; }
         let n = running.config.read().unwrap().clone();
         if n.profile
             .as_ref()
@@ -491,6 +492,7 @@ pub async fn run(engine: Arc<Engine>, running: Arc<Running>) {
             if http.as_ref().is_none_or(|(k,_)|*k!=key){http=Some((key,crate::transport::pinned_http(&n.settings.certificate_pin)?));watch=WatchCursor{epoch:Uuid::nil(),cursor:0,unsupported:false};}
             let http=&http.as_ref().unwrap().1;
             let state=tokio::select!{_=running.cancel.cancelled()=>anyhow::bail!("受管打洞已取消"),r=snapshot(http,&n.settings,profile,running.boot,&mut watch)=>r?};
+            if running.pair_delivery_pending() { return Ok(()); }
             conwu_core::metadata::successor(&state.directory,profile.directory.as_ref().unwrap())?;
             engine.note_peer_snapshot(&running, profile, &state);
             if n.settings.mode().ok() != Some("faketcp") {

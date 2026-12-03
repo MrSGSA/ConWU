@@ -286,6 +286,62 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
 }
 
 #[test]
+fn second_collision_opener_can_ack_after_the_old_host_port_changes() -> Result<()> {
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind;
+    use raw_collision::{Reason, Start, Update};
+
+    for mode in ["phantun", "mimic"] {
+        let pair = Pair::open_with_collision(mode, [Some(1); 2], [true; 2])?;
+        let declaration = PredictionUpdate {
+            round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
+            mapping_kind: Some(NatMappingKind::Unknown), ..Default::default()
+        };
+        for slot in 0..2 { pair.update(slot, &json!(declaration))?; }
+        let previous_id;
+        let generation;
+        {
+            let mut rooms = pair.service.rooms.lock().unwrap();
+            let room = rooms.get_mut(&pair.room).unwrap();
+            room.owner.host_ack_v1 = true;
+            room.guest.as_mut().unwrap().host_ack_v1 = true;
+            generation = room.generation.clone();
+            let now = Instant::now();
+            room.start = Some(now - Duration::from_secs(45));
+            let end = room.round_deadline().unwrap();
+            let previous = now - Duration::from_secs(12);
+            let request = |ack| Update { round: pair.round, index: 0, ack, timing: None };
+            room.collision.update(0, request(None), previous, end)?;
+            let (start, _) = room.collision.update(1, request(None), previous, end)?;
+            previous_id = start.unwrap().id;
+            for slot in 0..2 { room.collision.update(slot, request(Some(previous_id)), previous, end)?; }
+        }
+        let invoke = |slot: usize, index, ack| {
+            let participant = [&pair.host, &pair.guest][slot];
+            pair.service.request(&pair.room, &json!({"Token":participant["Token"],"ProbeHash":participant["ProbeHash"],
+                (raw_collision::UPDATE):Update { round: pair.round, index, ack, timing: None }}), pair.addresses[slot])
+        };
+        assert!(invoke(0, 1, None)?["RawCollision"].is_null());
+        let offer: Start = serde_json::from_value(invoke(1, 1, None)?["RawCollision"].clone())?;
+        let mut events = Vec::new();
+        pair.service.request_logged(&pair.room, &json!({"Token":pair.host["Token"],"Ready":false,
+            "HostAckFor":generation,"AckEndpoint":pair.guest["GuestEndpoint"],"NextHostEndpoint":"192.0.2.1:48100"}),
+            pair.addresses[0], &mut events)?;
+        assert!(events.iter().any(|event| event.text.ends_with("stage=host_endpoint_refresh_pending")));
+        assert_eq!(invoke(0, 0, Some(previous_id)).unwrap_err().downcast_ref::<Reason>(), Some(&Reason::EndpointChanging));
+        assert!(pair.update(0, &json!(declaration)).unwrap_err().is::<RawRoundExpired>());
+        assert_eq!(invoke(0, 1, Some(offer.id))?["RawCollision"]["Armed"], false);
+        let armed = invoke(1, 1, Some(offer.id))?;
+        assert_eq!(armed["RawCollision"]["Armed"], true);
+        assert_eq!(armed["RawCollision"]["Id"], json!(offer.id));
+        assert_eq!(armed["HostEndpoint"], pair.host["HostEndpoint"]);
+        assert_eq!(armed["HostEndpointChanging"], true);
+        let withdrawn = pair.service.request(&pair.room, &json!({"Token":pair.guest["Token"],"Withdraw":true}), pair.addresses[1])?;
+        assert_eq!(withdrawn["HostEndpoint"], "192.0.2.1:48100");
+    }
+    Ok(())
+}
+
+#[test]
 fn active_collision_keeps_its_round_budget_after_invitation_expiry() -> Result<()> {
     use conwu_core::nat_tcp_punch::collision::NatMappingKind;
 
