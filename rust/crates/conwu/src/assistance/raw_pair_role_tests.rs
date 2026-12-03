@@ -223,9 +223,12 @@ impl Pair {
 
 #[test]
 fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_expiry() -> Result<()> {
-    use conwu_core::nat_tcp_punch::collision::NatMappingKind;
+    use conwu_core::nat_tcp_punch::collision::NatMappingKind::{EdmSameIp, Unknown};
 
-    for mode in ["mimic", "phantun"] {
+    for (mode, mapping) in [
+        ("mimic", Unknown), ("phantun", Unknown),
+        ("mimic", EdmSameIp), ("phantun", EdmSameIp),
+    ] {
         let pair = Pair::open_with_collision(mode, [Some(1); 2], [true; 2])?;
         assert!(raw_collision::enabled(&pair.host) && raw_collision::enabled(&pair.guest));
         let peers = [&pair.host, &pair.guest];
@@ -239,7 +242,7 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         for slot in 0..2 {
             pair.update(slot, &json!(PredictionUpdate {
                 round: pair.round, plan_hash: pair.host["ProbeHash"].as_str().map(str::to_owned),
-                mapping_kind: Some(NatMappingKind::Unknown), ..Default::default()
+                mapping_kind: Some(mapping), ..Default::default()
             }))?;
         }
         let mut delayed = pair.host.clone();

@@ -1267,21 +1267,29 @@ pub async fn exchange(
     let client = crate::transport::coordinator_http(&settings.certificate_pin, &base)?;
     let auth = hex::encode_upper(profile.pair.key("discovery-auth"));
     let network = &profile.pair.network;
-    client
+    let directory = profile.directory.as_ref().context("缺少目录")?;
+    let rejected = match client
         .put(base.join(&format!("v3/mesh/{network}/directory"))?)
         .bearer_auth(&auth)
-        .json(profile.directory.as_ref().context("缺少目录")?)
+        .json(directory)
         .send()
         .await?
-        .error_for_status()?;
-    client
-        .put(base.join(&format!("v3/mesh/{network}/nodes/{}", profile.member.slot))?)
-        .bearer_auth(&auth)
-        .header("X-ConWU-Device-Name", c::b64(name.as_bytes()))
-        .json(envelope)
-        .send()
-        .await?
-        .error_for_status()?;
+        .error_for_status()
+    {
+        Ok(_) => None,
+        Err(error) if error.status() == Some(StatusCode::BAD_REQUEST) => Some(error),
+        Err(error) => return Err(error.into()),
+    };
+    if rejected.is_none() {
+        client
+            .put(base.join(&format!("v3/mesh/{network}/nodes/{}", profile.member.slot))?)
+            .bearer_auth(&auth)
+            .header("X-ConWU-Device-Name", c::b64(name.as_bytes()))
+            .json(envelope)
+            .send()
+            .await?
+            .error_for_status()?;
+    }
     let response = client
         .get(base.join(&format!("v3/mesh/{network}"))?)
         .bearer_auth(&auth)
@@ -1302,6 +1310,14 @@ pub async fn exchange(
     }
     let snapshot: Snapshot = conwu_core::parse_rest(&bytes)?;
     ensure!(snapshot.nodes.len() <= 8, "协调成员数超过限制");
+    // A restarted member can have an older directory. Let discovery apply a
+    // verified successor so it can publish its announcement on the next pass.
+    if let Some(error) = rejected {
+        if snapshot.directory.revision <= directory.revision {
+            return Err(error.into());
+        }
+        conwu_core::metadata::successor(&snapshot.directory, directory)?;
+    }
     crate::dns::remember_coordinator(&base, remote);
     Ok(snapshot)
 }

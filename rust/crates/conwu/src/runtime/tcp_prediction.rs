@@ -7,7 +7,7 @@ pub(super) use crate::assistance::raw_pair_roles;
 pub(super) use raw_member::RawMemberReconnect;
 use diagnostics::{RoundLog, Trace};
 use crate::discovery::tcp_nat::{DualIpCheck, DualIpMapping};
-use conwu_core::nat_tcp_punch::collision::{self, CollisionAction, CollisionRound, NatMappingKind};
+use conwu_core::nat_tcp_punch::collision::{self, NatMappingKind};
 use super::{Engine, OuterPath, Route, Running, remote_member};
 use crate::{
     assistance::{Client, DualForecast, DualPrediction, PredictionOffer, PredictionRole, PredictionUpdate, ProbePlan, RoomPredictionReply,

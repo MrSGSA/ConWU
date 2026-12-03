@@ -487,12 +487,16 @@ pub async fn run(engine: Arc<Engine>, running: Arc<Running>) {
         let Some(peer) = crate::runtime::remote_member(profile) else {
             continue;
         };
+        if !running.managed_discovery_ready(&n) {
+            continue;
+        }
         let result=async{
             let key=format!("{}/{}",n.settings.service,n.settings.certificate_pin);
             if http.as_ref().is_none_or(|(k,_)|*k!=key){http=Some((key,crate::transport::pinned_http(&n.settings.certificate_pin)?));watch=WatchCursor{epoch:Uuid::nil(),cursor:0,unsupported:false};}
             let http=&http.as_ref().unwrap().1;
-            let state=tokio::select!{_=running.cancel.cancelled()=>anyhow::bail!("受管打洞已取消"),r=snapshot(http,&n.settings,profile,running.boot,&mut watch)=>r?};
-            if running.pair_delivery_pending() { return Ok(()); }
+            let state=tokio::select!{_=running.cancel.cancelled()=>return Ok(()),r=snapshot(http,&n.settings,profile,running.boot,&mut watch)=>r};
+            if !running.managed_discovery_ready(&n) { return Ok(()); }
+            let state = state?;
             conwu_core::metadata::successor(&state.directory,profile.directory.as_ref().unwrap())?;
             engine.note_peer_snapshot(&running, profile, &state);
             if n.settings.mode().ok() != Some("faketcp") {

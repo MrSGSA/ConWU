@@ -4,7 +4,8 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use conwu_core::nat_tcp_punch::collision::{
-    COLLISION_ROUND_COOLDOWN, COLLISION_ROUNDS, EIM_SPRAY_DELAY,
+    COLLISION_ROUND_COOLDOWN, COLLISION_ROUNDS, CollisionAction, CollisionRound, EIM_SPRAY_DELAY,
+    NatMappingKind, negotiate_collision,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +46,26 @@ pub(crate) fn reserve(state: &Value) -> Duration {
         RESERVE
     } else {
         LEGACY_RESERVE
+    }
+}
+
+pub(crate) struct Plan {
+    pub rounds: Vec<CollisionRound>,
+    pub directed: bool,
+    pub dual_edm: bool,
+}
+
+impl Plan {
+    pub(crate) fn first_pair(slot: u8, local: NatMappingKind, peer: NatMappingKind) -> Option<Self> {
+        use NatMappingKind::{EdmSameIp, Eim, Unknown};
+        let directed = matches!((local, peer), (Eim, EdmSameIp) | (EdmSameIp, Eim));
+        let dual_edm = (local, peer) == (EdmSameIp, EdmSameIp);
+        // A single STUN pair cannot establish that the peer-facing mappings both vary.
+        let (local, peer) = if dual_edm { (Unknown, Unknown) } else { (local, peer) };
+        let CollisionAction::Run(rounds) = negotiate_collision(slot, local, 1 - slot, peer) else {
+            return None;
+        };
+        Some(Self { rounds, directed, dual_edm })
     }
 }
 

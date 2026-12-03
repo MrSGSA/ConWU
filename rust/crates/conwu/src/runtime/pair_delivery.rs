@@ -1,5 +1,7 @@
 use super::{Event, Reply, Request};
+use conwu_core::pairing::Ticket;
 use serde_json::json;
+use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -77,13 +79,55 @@ impl CollisionListener {
 
 pub(super) struct PendingDelivery {
     pub carrier: String,
-    pub expires: i64,
-    pub closed: CancellationToken,
+    room: String,
+    expires: i64,
+    closed: CancellationToken,
+    complete: bool,
+    reply_window: Instant,
+    replies: u8,
 }
 
 impl PendingDelivery {
+    pub fn new(carrier: &str, ticket: &Ticket, closed: &CancellationToken) -> Self {
+        Self {
+            carrier: carrier.into(),
+            room: ticket.room.clone(),
+            expires: ticket.expires,
+            closed: closed.clone(),
+            complete: false,
+            reply_window: Instant::now(),
+            replies: 0,
+        }
+    }
+
     pub fn active(&self) -> bool {
+        !self.complete && self.live()
+    }
+
+    fn live(&self) -> bool {
         self.expires > conwu_core::unix_seconds() && !self.closed.is_cancelled()
+    }
+
+    pub fn matches(&self, carrier: &str, ticket: &Ticket) -> bool {
+        self.carrier == carrier && self.room == ticket.room && self.live()
+    }
+
+    pub fn finish(&mut self) {
+        self.complete = true;
+    }
+
+    pub fn allow_transfer_reply(&mut self) -> bool {
+        // A maximum-size bundle has 55 chunks. Leave room for a receipt and retries.
+        const REPLIES_PER_SECOND: u8 = 64;
+        if self.reply_window.elapsed() >= Duration::from_secs(1) {
+            self.reply_window = Instant::now();
+            self.replies = 0;
+        }
+        if self.replies >= REPLIES_PER_SECOND {
+            return false;
+        }
+        self.replies += 1;
+        true
     }
 }
 

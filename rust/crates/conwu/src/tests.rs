@@ -676,9 +676,9 @@ async fn desktop_pairing_and_packets_over_tcp_and_https() -> Result<()> {
             );
         }
         wait("申请与揭示", || {
-            host.engine.pairing(&hid)["verification"]
-                .as_str()
-                .is_some_and(|s| s.len() == 6)
+            [&host.engine.pairing(&hid), &guest.engine.pairing(&gid)].iter().all(|state| {
+                state["verification"].as_str().is_some_and(|code| code.len() == 6)
+            })
         })
         .await?;
         let pair = host.engine.pairing(&hid);

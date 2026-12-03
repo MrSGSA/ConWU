@@ -170,6 +170,11 @@ struct GuestExchange {
     rejoin: Option<(String, conwu_core::rejoin::Proof)>,
 }
 
+struct GuestAttempt {
+    stop: CancellationToken,
+    finished: CancellationToken,
+}
+
 struct GuestPair<'a> {
     id: &'a str,
     target: &'a DirectCode,
@@ -425,6 +430,25 @@ struct Peer {
     sunshine: Option<crate::projection::Advertisement>,
     projection_companion: Option<crate::projection::Advertisement>,
 }
+
+struct CoordinatorPublication {
+    service: String,
+    certificate_pin: String,
+    directory_signature: String,
+}
+
+impl CoordinatorPublication {
+    fn matches(&self, network: &Network) -> bool {
+        network.settings.discovery_mode == "coordinator"
+            && !network.settings.existing_only()
+            && !network.paused
+            && self.service == network.settings.service
+            && self.certificate_pin == network.settings.certificate_pin
+            && network.profile.as_ref().and_then(|p| p.directory.as_ref())
+                .is_some_and(|directory| directory.signature == self.directory_signature)
+    }
+}
+
 pub struct Running {
     dialing: Arc<tokio::sync::Mutex<()>>,
     network_finished: CancellationToken,
@@ -438,6 +462,8 @@ pub struct Running {
     reconnect: Mutex<reconnect::Reconnect>,
     raw_reconnect_workers: TaskTracker,
     pair_delivery: Mutex<Option<PendingDelivery>>,
+    guest_attempt_finished: Option<CancellationToken>,
+    coordinator_publication: RwLock<Option<CoordinatorPublication>>,
     // Scoped to this running network, including successive coordinator rounds.
     raw_sender_recovery: tcp_prediction::SenderRecovery,
     pub config: RwLock<Arc<Network>>,
@@ -453,7 +479,15 @@ pub struct Running {
 
 impl Running {
     pub(crate) fn pair_delivery_pending(&self) -> bool {
-        self.pair_delivery.lock().unwrap().as_ref().is_some_and(PendingDelivery::active)
+        self.guest_attempt_finished.as_ref().is_some_and(|finished| !finished.is_cancelled())
+            || self.pair_delivery.lock().unwrap().as_ref().is_some_and(PendingDelivery::active)
+    }
+
+    pub(crate) fn managed_discovery_ready(&self, network: &Network) -> bool {
+        !self.pair_delivery_pending()
+            && self.coordinator_publication.read().unwrap().as_ref().is_some_and(|publication| {
+                publication.matches(network) && publication.matches(&self.config.read().unwrap())
+            })
     }
 }
 #[derive(PartialEq, Eq)]
@@ -494,7 +528,7 @@ pub struct Engine {
     listener_retries: Mutex<HashMap<(String, u16), reconnect::ListenerRetry>>,
     listener_transaction: tokio::sync::Mutex<()>,
     pub guest_states: RwLock<HashMap<String, Value>>,
-    guests: Mutex<HashMap<String, CancellationToken>>,
+    guests: Mutex<HashMap<String, GuestAttempt>>,
     pub identity: TlsIdentity,
     pub events: mpsc::Sender<Event>,
     pub tracker: TaskTracker,
@@ -776,6 +810,9 @@ impl Engine {
         tracing::info!(%mode, adapter_ms = adapter_time.as_millis(),
             listener_ms = listener_started.elapsed().as_millis(),
             setup_ms = setup_started.elapsed().as_millis(), "网络运行实例已就绪");
+        // A saved profile can be installed by the supervisor during the
+        // receipt RPC. Every installation path must keep discovery paused then.
+        let guest_attempt_finished = self.guests.lock().unwrap().get(&id).map(|attempt| attempt.finished.clone());
         let running = Arc::new(Running {
             projection_listener: Mutex::default(),
             projection_sunshine: Mutex::default(),
@@ -792,6 +829,8 @@ impl Engine {
             reconnect: Mutex::default(),
             raw_reconnect_workers: TaskTracker::new(),
             pair_delivery: Mutex::default(),
+            guest_attempt_finished,
+            coordinator_publication: RwLock::new(None),
             raw_sender_recovery: Default::default(),
             config: RwLock::new(Arc::new(network)),
             metrics: RwLock::new(metrics),
@@ -900,8 +939,8 @@ impl Engine {
     }
     pub fn cancel_guest(&self, id: &str) {
         let mut guests = self.guests.lock().unwrap();
-        if let Some(c) = guests.remove(id) {
-            c.cancel();
+        if let Some(attempt) = guests.remove(id) {
+            attempt.stop.cancel();
         }
         self.guest_states.write().unwrap().remove(id);
     }
@@ -1751,7 +1790,33 @@ impl Engine {
             {
                 pairing::encode(&Request { method: "poll".into(), public_key: String::new(), ..request.clone() }).ok()
             } else { None };
-            let Some(reply) = host.handle(replay.as_deref().unwrap_or(frame), &wire) else {
+            // The room's shared request limit also counts approval polls. On the
+            // carrier that owns this delivery, bound the transfer separately and
+            // let Host::request authenticate the ticket and validate the offset.
+            let transfer = if raw_pair && host.state.approved
+                && matches!(request.method.as_str(), "chunk" | "received")
+                && request.entry_admission == host.entry_admission
+                && (request.target_network.is_empty() || request.target_network == wire)
+            {
+                running.as_ref().and_then(|running| {
+                    running.pair_delivery.lock().unwrap().as_mut()
+                        .filter(|pending| pending.matches(log.carrier, &host.ticket))
+                        .map(PendingDelivery::allow_transfer_reply)
+                })
+            } else { None };
+            let reply = match transfer {
+                Some(true) => pairing::encode(&host.request(&request).unwrap_or_else(|_| Reply {
+                    id: request.id.clone(),
+                    error: "配对请求无效、已过期或状态已改变".into(),
+                    ..Default::default()
+                })).ok(),
+                Some(false) => {
+                    log.record(&request, started, None, "ignored", Some("delivery_rate_limited"));
+                    return false;
+                }
+                None => host.handle(replay.as_deref().unwrap_or(frame), &wire),
+            };
+            let Some(reply) = reply else {
                 ignored = if host.ticket.expires <= unix_seconds() { "room_expired" } else { "host_reply_unavailable" };
                 continue;
             };
@@ -1764,10 +1829,10 @@ impl Engine {
             let valid_reveal = raw_pair && request.method == "reveal" && decoded.error.is_empty() && !host.delivered;
             if (first_ticket || valid_reveal) && let Some(running) = &running {
                 let mut pending = running.pair_delivery.lock().unwrap();
-                if pending.as_ref().is_none_or(|pending| pending.carrier == log.carrier || !pending.active()) {
-                    *pending = Some(PendingDelivery {
-                        carrier: log.carrier.into(), expires: host.ticket.expires, closed: pipe.cancel.clone(),
-                    });
+                if pending.as_ref().is_none_or(|old| old.carrier == log.carrier || !old.active()) {
+                    if pending.as_ref().is_none_or(|old| !old.matches(log.carrier, &host.ticket)) {
+                        *pending = Some(PendingDelivery::new(log.carrier, &host.ticket, &pipe.cancel));
+                    }
                     *delivery = Some(running.clone());
                 }
             }
@@ -1778,8 +1843,8 @@ impl Engine {
                     if matches!(status, "received" | "terminal") && let Some(running) = &running
                     {
                         let mut delivery = running.pair_delivery.lock().unwrap();
-                        if delivery.as_ref().is_some_and(|delivery| delivery.carrier == log.carrier) {
-                            delivery.take();
+                        if let Some(pending) = delivery.as_mut().filter(|pending| pending.matches(log.carrier, &host.ticket)) {
+                            pending.finish();
                             running.refresh.notify_one();
                         }
                     }
@@ -2953,6 +3018,23 @@ impl Engine {
             let exchange = crate::coordinator::exchange(&network.settings, profile, &envelope, &name);
             if let Ok(snapshot) = tokio::select! { _ = running.cancel.cancelled() => return, result = exchange => result } {
                 self.note_peer_snapshot(running, profile, &snapshot);
+                // A signed watch is safe once the coordinator has accepted this
+                // boot's announcement under the directory the runtime is using.
+                if snapshot.directory.members.contains(&profile.member)
+                    && snapshot.nodes.iter().any(|node| {
+                        node.slot == envelope.slot && node.device == envelope.device
+                            && node.revision == envelope.revision && node.data == envelope.data
+                            && node.signature == envelope.signature
+                    })
+                    && profile.directory.as_ref().is_some_and(|prior|
+                        conwu_core::metadata::successor(&snapshot.directory, prior).is_ok())
+                {
+                    *running.coordinator_publication.write().unwrap() = Some(CoordinatorPublication {
+                        service: network.settings.service.clone(),
+                        certificate_pin: network.settings.certificate_pin.clone(),
+                        directory_signature: snapshot.directory.signature.clone(),
+                    });
+                }
                 tokio::select! {
                     _ = running.cancel.cancelled() => {},
                     _ = self.events.send(Event::Snapshot { id: network.id.clone(), snapshot }) => {},
@@ -3473,9 +3555,11 @@ impl Engine {
         self.cancel_guest(&id);
         self.guest_states.write().unwrap().insert(id.clone(),json!({"active":true,"owner":false,"state":"正在联系目标主机","code":"","verification":"","candidate":"","peerName":"","expires":unix_seconds()+300,"format":"compact","method":"direct","direct":true}));
         let stop = self.cancel.child_token();
-        self.guests.lock().unwrap().insert(id.clone(), stop.clone());
+        let finished = CancellationToken::new();
+        self.guests.lock().unwrap().insert(id.clone(), GuestAttempt { stop: stop.clone(), finished: finished.clone() });
         let engine = self.clone();
         self.tracker.spawn(async move {
+            let _finished = finished.drop_guard();
             let mut last=anyhow::anyhow!("没有可联系的入口");
             for code in codes {
                 let key = match KeyExchange::new(Some(&node_private)) {

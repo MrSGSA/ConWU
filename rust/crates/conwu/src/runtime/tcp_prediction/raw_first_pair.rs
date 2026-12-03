@@ -26,6 +26,17 @@ struct CollisionLease {
     port_changed: AtomicBool,
 }
 
+#[derive(Debug)]
+struct DualEdmCollisionExhausted;
+
+impl std::fmt::Display for DualEdmCollisionExhausted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("两轮一维碰撞均未命中。双 STUN 观察到两端均随目标换端口，可能存在双端对称 NAT。可启用双方公网 IPv6 或在一端配置端口转发")
+    }
+}
+
+impl std::error::Error for DualEdmCollisionExhausted {}
+
 const FINAL_OFFER_WAIT: Duration = PINNED_HTTP_TIMEOUT.saturating_add(Duration::from_secs(4));
 const FINAL_ATTEMPT_WINDOW: Duration = FINAL_OFFER_WAIT.saturating_add(Duration::from_secs(6));
 const STANDARD_ATTEMPT_WINDOW: Duration = crate::assistance::ROOM_CANDIDATE_WINDOW;
@@ -171,24 +182,24 @@ impl Engine {
                 };
                 let remaining = prediction_deadline.saturating_duration_since(time::Instant::now());
                 let selection = session.plan_with_mapping(prediction, role_wait(remaining)).await?;
-                let peer_mapping = selection.as_ref().and_then(|(_, pm)| *pm);
-                if collision_capable && let Some(pm) = peer_mapping {
-                    match collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
-                        CollisionAction::StopRecommendIpv6 => {
-                            trace.stage("collision_stopped_different_ip");
-                            anyhow::bail!("对端或本端跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
-                        }
-                        CollisionAction::UnsupportedTwoDimensional => {
-                            trace.stage("collision_stopped_dual_edm");
-                            anyhow::bail!("双端均为对称 NAT（跨目标换端口），一维碰撞不可行。请启用双方公网 IPv6 或在一端配置端口转发");
-                        }
-                        CollisionAction::Run(rounds) if matches!((local_mapping, pm), (NatMappingKind::Eim, NatMappingKind::EdmSameIp) | (NatMappingKind::EdmSameIp, NatMappingKind::Eim)) => {
-                            trace.stage("collision_direct_eim_edm");
-                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds, &collision_lease).await;
-                        }
-                        CollisionAction::Run(_) => {}
+                let collision_plan = if collision_capable && let Some(pm) = selection.as_ref().and_then(|(_, pm)| *pm) {
+                    let Some(plan) = raw_collision::Plan::first_pair(u8::from(guest), local_mapping, pm) else {
+                        trace.stage("collision_stopped_different_ip");
+                        anyhow::bail!("对端或本端跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
+                    };
+                    if plan.directed {
+                        trace.stage("collision_direct_eim_edm");
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan, &collision_lease).await;
                     }
-                }
+                    if plan.dual_edm {
+                        trace.stage("collision_dual_edm_fallback");
+                        let _ = self.events.try_send(crate::runtime::Event::Log {
+                            level: "WARN".into(),
+                            text: format!("{mode} 双 STUN 观察到两端均随目标换端口，将保留两轮一维碰撞尝试 round={round}"),
+                        });
+                    }
+                    Some(plan)
+                } else { None };
                 let Some((plan, _)) = selection.filter(|(plan, _)| !plan.senders.is_empty()) else {
                     trace.attempt(0, "dial");
                     trace.stage("registered_candidate");
@@ -205,11 +216,9 @@ impl Engine {
                         .unwrap_or_else(|_| Err(RawRoundExpired.into()));
                     // A host handing off to its listener does not know whether the guest will join.
                     let fallback = registered.is_err() || collision_sync && matches!(&registered, Ok(None));
-                    if fallback && collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
-                        if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
-                            trace.stage("collision_fallback_after_registered");
-                            return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds, &collision_lease).await;
-                        }
+                    if fallback && let Some(plan) = &collision_plan && !stop.is_cancelled() {
+                        trace.stage("collision_fallback_after_registered");
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease).await;
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
@@ -259,11 +268,9 @@ impl Engine {
                         time::sleep_until(deadline).await;
                     }
                 }
-                if collision_capable && let Some(pm) = peer_mapping && !stop.is_cancelled() {
-                    if let CollisionAction::Run(rounds) = collision::negotiate_collision(u8::from(guest), local_mapping, u8::from(!guest), pm) {
-                        trace.stage("collision_fallback_after_prediction");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &rounds, &collision_lease).await;
-                    }
+                if let Some(plan) = &collision_plan && !stop.is_cancelled() {
+                    trace.stage("collision_fallback_after_prediction");
+                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan, &collision_lease).await;
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
                     trace.stop_dual_prediction();
@@ -297,7 +304,13 @@ impl Engine {
             }
             if error.is::<ExitChanged>() { self.tcp_prediction.retire(&entry); }
             trace.error(error);
-            trace.close(if error.is::<RawRoundExpired>() { "round_expired" } else { "pairing_failed" });
+            trace.close(if error.is::<DualEdmCollisionExhausted>() {
+                "collision_exhausted"
+            } else if error.is::<RawRoundExpired>() {
+                "round_expired"
+            } else {
+                "pairing_failed"
+            });
         }
         result
     }
@@ -310,7 +323,7 @@ impl Engine {
         mode: &str,
         session: &Session<'_>,
         mut receiver: Option<&mut CandidateReceiver>,
-        rounds: &[CollisionRound],
+        plan: &raw_collision::Plan,
         lease: &CollisionLease,
     ) -> Result<Option<Selected>> {
         enum Carrier {
@@ -321,6 +334,7 @@ impl Engine {
             anyhow::bail!("首配碰撞需要协调房间");
         };
         let (path, target, trace, stop) = (session.path, session.target, &session.trace, session.stop);
+        let rounds = &plan.rounds;
         let synchronized = raw_collision::enabled(state);
         let mut tried_bridges = std::collections::HashSet::<SocketAddr>::new();
         for (idx, round_plan) in rounds.iter().enumerate() {
@@ -458,6 +472,9 @@ impl Engine {
         }
         if !stop.is_cancelled() {
             trace.close("collision_exhausted");
+            if plan.dual_edm && matches!(side, Participant::Guest(..)) {
+                return Err(DualEdmCollisionExhausted.into());
+            }
         }
         Ok(None)
     }
@@ -509,14 +526,13 @@ fn role_wait_accepts_late_participants_and_preserves_the_attempt_window() {
 #[cfg(test)]
 #[tokio::test]
 async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_poll_replies() -> Result<()> {
-    use crate::{backend::App, runtime::{Event, GuestPair}, store::Store};
+    use crate::{backend::App, runtime::{Event, GuestAttempt, GuestPair}, store::Store};
     use conwu_core::{code::DirectCode, pairing::{self, Host, KeyExchange, Reply}};
     use std::sync::atomic::AtomicUsize;
 
     let mode = "phantun";
-    let CollisionAction::Run(rounds) = collision::negotiate_collision(0, NatMappingKind::Unknown, 1, NatMappingKind::Unknown) else {
-        unreachable!();
-    };
+    let rounds = raw_collision::Plan::first_pair(0, NatMappingKind::EdmSameIp, NatMappingKind::EdmSameIp)
+        .context("双 EDM 应保留轮换尝试")?.rounds;
     assert_eq!((rounds[1].opener, rounds[1].sprayer), (0, 1));
     let path = CollisionPath { round: Uuid::new_v4(), subround: Uuid::new_v4(), index: 1 };
     let host = crate::tests::app().await?;
@@ -547,6 +563,8 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
     let worker = opener.serve_first_pair(&host.engine, mode, &running.cancel, &running.raw_reconnect_workers, listener.clone());
     let polls = Arc::new(AtomicUsize::new(0));
     let relay_polls = polls.clone();
+    let chunks = Arc::new(AtomicUsize::new(0));
+    let relay_chunks = chunks.clone();
     let relay = tokio::spawn(async move {
         let mut from_host = [0; 2048];
         let mut from_guest = [0; 2048];
@@ -568,6 +586,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
                     let (size, _) = packet?;
                     let frame = &from_guest[..size];
                     if let Ok(request) = pairing::decode::<Request>(frame) {
+                        if request.method == "chunk" { relay_chunks.fetch_add(1, Ordering::Relaxed); }
                         if request.method == "reveal" { revealed = true; }
                         if revealed && request.method == "poll" {
                             latest_poll = request.id;
@@ -584,6 +603,10 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
 
     let result = time::timeout(Duration::from_secs(25), async {
         let probe_stop = CancellationToken::new();
+        let guest_finished = CancellationToken::new();
+        guest.engine.guests.lock().unwrap().insert(guest_id.clone(), GuestAttempt {
+            stop: probe_stop.clone(), finished: guest_finished.clone(),
+        });
         let deadline = time::Instant::now() + raw_collision::ACTIVE_WINDOW;
         let (pipe, ticket, peer) = guest.engine.await_collision_guest_bridge(&mut sprayer, Ipv4Addr::new(198, 51, 100, 1),
             &state, &request, &mut Default::default(), deadline, &probe_stop).await?.context("碰撞未交接票据")?;
@@ -605,7 +628,8 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
             let profile = config.profile.as_mut().unwrap();
             let mut settings = config.settings.clone();
             settings.path_selection = format!("{mode}-only");
-            let approved = settings.approved(profile, &config.name, &[]);
+            let mut approved = settings.approved(profile, &config.name, &[]);
+            approved["TestPayload"] = serde_json::json!("x".repeat(6500));
             host.engine.rooms.lock().unwrap().get_mut(&id).unwrap().0.approve(profile, &verification, &[], Some(approved))?;
             host.engine.install(config).await?;
             Arc::make_mut(&mut running.config.write().unwrap()).settings.path_selection = format!("{mode}-only");
@@ -626,18 +650,30 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
                 config.settings.path_selection = "tcp-only".into();
                 guest.engine.install(config).await?;
                 let installed_network = guest.engine.current(&id).unwrap();
+                assert!(installed_network.pair_delivery_pending());
                 Arc::make_mut(&mut installed_network.config.write().unwrap()).settings.path_selection = format!("{mode}-only");
                 installed.context("首配应复用胜出承载")?.send(()).unwrap();
                 reply.send(Ok(())).unwrap();
                 return Ok::<_, anyhow::Error>(installed_network);
             }
         };
-        let finish = guest.engine.finish_guest_pair(GuestPair {
-            id: &guest_id, target: &target, key: &key, node_private: &guest_private, rejoin_digest: None,
-            coordinated: true, collision: Some(path), stream_peer: None, observation: None, stop: &probe_stop,
-        }, pipe, ticket);
+        let finish = async {
+            let _finished = guest_finished.drop_guard();
+            guest.engine.finish_guest_pair(GuestPair {
+                id: &guest_id, target: &target, key: &key, node_private: &guest_private, rejoin_digest: None,
+                coordinated: true, collision: Some(path), stream_peer: None, observation: None, stop: &probe_stop,
+            }, pipe, ticket).await
+        };
         let (_, peer, ()) = tokio::try_join!(approve, install, finish)?;
-        assert!(host.engine.rooms.lock().unwrap()[&id].0.delivered && !running.pair_delivery_pending());
+        assert!(!peer.pair_delivery_pending());
+        {
+            let rooms = host.engine.rooms.lock().unwrap();
+            let room = &rooms[&id].0;
+            assert!(room.delivered && !running.pair_delivery_pending());
+            let expected = room.state.ciphertext.len().div_ceil(800);
+            assert!(expected >= 14);
+            assert_eq!(chunks.load(Ordering::Relaxed), expected, "分片发生超时重试");
+        }
         while !running.metrics.read().unwrap().connected || !peer.metrics.read().unwrap().connected {
             time::sleep(Duration::from_millis(20)).await;
         }

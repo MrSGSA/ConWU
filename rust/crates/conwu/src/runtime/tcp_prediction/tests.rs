@@ -666,6 +666,101 @@ fn coordinated_config(running: &Running, service: &str) -> Arc<Network> {
     current.clone()
 }
 
+#[tokio::test]
+async fn first_managed_watch_waits_for_the_directory_and_local_publication() -> Result<()> {
+    use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::{get, post, put}};
+    use conwu_core::{identity::Directory, metadata::{Envelope, Snapshot}};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    struct Registry {
+        before: Directory,
+        after: Directory,
+        node: Mutex<Option<Envelope>>,
+        phase: AtomicUsize,
+        read: [Notify; 3],
+        watched: Notify,
+        premature: AtomicUsize,
+    }
+
+    impl Registry {
+        fn snapshot(&self, phase: usize) -> Snapshot {
+            Snapshot {
+                directory: if phase == 0 { &self.before } else { &self.after }.clone(),
+                nodes: if phase == 2 { self.node.lock().unwrap().clone().into_iter().collect() } else { vec![] },
+                traversal: vec![],
+                capabilities: Default::default(),
+            }
+        }
+    }
+
+    let app = crate::tests::app().await?;
+    let mut owner = Profile::create("tcp")?;
+    let before = owner.directory.clone().unwrap();
+    let guest = Profile::import(&owner.issue(None)?.export()?)?;
+    let running = install_peer(&app, guest, false).await?;
+    let registry = Arc::new(Registry {
+        before,
+        after: owner.directory.unwrap(),
+        node: Mutex::new(None),
+        phase: AtomicUsize::new(0),
+        read: Default::default(),
+        watched: Notify::new(),
+        premature: AtomicUsize::new(0),
+    });
+    let router = Router::new()
+        .route("/v3/mesh/{network}/directory", put(|| async { StatusCode::OK }))
+        .route("/v3/mesh/{network}/nodes/{slot}", put(
+            |State(registry): State<Arc<Registry>>, Json(node): Json<Envelope>| async move {
+                *registry.node.lock().unwrap() = Some(node);
+                StatusCode::OK
+            },
+        ))
+        .route("/v3/mesh/{network}", get(|State(registry): State<Arc<Registry>>| async move {
+            let phase = registry.phase.load(Ordering::Relaxed);
+            let snapshot = registry.snapshot(phase);
+            registry.read[phase].notify_one();
+            Json(snapshot)
+        }))
+        .route("/v3/mesh/{network}/watch", post(|State(registry): State<Arc<Registry>>| async move {
+            let phase = registry.phase.load(Ordering::Relaxed);
+            if phase < 2 {
+                registry.premature.fetch_add(1, Ordering::Relaxed);
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            registry.watched.notify_one();
+            Json(crate::coordinator::WatchResponse {
+                server_epoch: Uuid::new_v4(), cursor: 1, reset: true,
+                changes: vec![], snapshot: registry.snapshot(phase),
+            }).into_response()
+        }))
+        .with_state(registry.clone());
+    let listener = TcpListener::bind((LOCAL, 0)).await?;
+    let service = format!("http://{}/", listener.local_addr()?);
+    let stop = app.engine.cancel.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).with_graceful_shutdown(stop.cancelled_owned()).await
+    });
+    let config = coordinated_config(&running, &service);
+
+    for phase in 0..registry.read.len() {
+        registry.phase.store(phase, Ordering::Relaxed);
+        running.refresh.notify_one();
+        time::timeout(TEST_WAIT, registry.read[phase].notified()).await?;
+        if phase < 2 {
+            time::sleep(Duration::from_millis(700)).await;
+            assert!(!running.managed_discovery_ready(&config));
+            assert_eq!(registry.premature.load(Ordering::Relaxed), 0, "目录或成员公告尚未同步便发起了 watch");
+        }
+    }
+    time::timeout(TEST_WAIT, registry.watched.notified()).await?;
+    assert!(running.managed_discovery_ready(&config));
+    assert_eq!(registry.premature.load(Ordering::Relaxed), 0);
+    app.engine.shutdown().await?;
+    server.await??;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coordinated_tcp_prediction_delivers_authenticated_loopback_traffic() -> Result<()> {
     for mode in ["tcp", "https"] {

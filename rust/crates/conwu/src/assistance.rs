@@ -897,7 +897,7 @@ impl Assist {
                     .ok_or_else(|| Reason::RoundDeadline.expired())?;
                 let plan = r.prediction.as_ref().and_then(port_prediction::RoomPrediction::collision_plan)
                     .ok_or_else(|| Reason::RolesPending.expired())?;
-                let subround = plan.get(request.index).ok_or_else(|| Reason::InvalidIndex.expired())?;
+                let subround = plan.rounds.get(request.index).ok_or_else(|| Reason::InvalidIndex.expired())?;
                 // The host's opener uses temporary ports and only needs its peer's registered endpoint.
                 ensure!(r.next_host_endpoint.is_none() || subround.opener == 0, Reason::EndpointChanging.expired());
                 let extended = r.raw_collision_extended();

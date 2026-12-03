@@ -1,10 +1,10 @@
-use super::{Assist, Client, MemberReport, MemberRequest, TCP_PREDICTION_TTL, signed};
+use super::{Assist, Client, MemberReport, MemberRequest, TCP_PREDICTION_TTL, raw_collision, signed};
 use anyhow::{Context, Result, ensure};
 use conwu_core::{
     code::{raw_tcp_mode, stream_mode},
     crypto as c,
     identity::{Member, Profile},
-    nat_tcp_punch::collision::{CollisionAction, CollisionRound, NatMappingKind, negotiate_collision},
+    nat_tcp_punch::collision::NatMappingKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -269,12 +269,9 @@ impl RoomPredictionReply {
 }
 
 impl RoomPrediction {
-    pub(super) fn collision_plan(&self) -> Option<Vec<CollisionRound>> {
+    pub(super) fn collision_plan(&self) -> Option<raw_collision::Plan> {
         let [host, guest] = self.ready.each_ref().map(|role| role.as_ref().and_then(|role| role.mapping));
-        match negotiate_collision(0, host?, 1, guest?) {
-            CollisionAction::Run(rounds) => Some(rounds),
-            _ => None,
-        }
+        raw_collision::Plan::first_pair(0, host?, guest?)
     }
 
     pub(super) fn update(
@@ -696,6 +693,35 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collision_plan_keeps_both_roles_for_dual_edm_and_preserves_directed_roles() -> Result<()> {
+        use NatMappingKind::{EdmDifferentIp, EdmSameIp, Eim};
+        let round = Uuid::new_v4();
+        for (host, guest, directed, sprayers) in [
+            (EdmSameIp, EdmSameIp, false, [0, 1]),
+            (Eim, EdmSameIp, true, [0, 0]),
+            (EdmSameIp, Eim, true, [1, 1]),
+        ] {
+            let mut room = None;
+            for (slot, mapping) in [host, guest].into_iter().enumerate() {
+                RoomPrediction::update(&mut room, slot, PredictionUpdate {
+                    round, mapping_kind: Some(mapping), ..Default::default()
+                }, None)?;
+            }
+            let coordinator = room.unwrap().collision_plan().context("协调器未排程碰撞")?;
+            let joiner = raw_collision::Plan::first_pair(1, guest, host).unwrap();
+            assert_eq!(coordinator.rounds, joiner.rounds);
+            assert_eq!(coordinator.directed, directed);
+            assert_eq!(coordinator.dual_edm, !directed);
+            assert_eq!(coordinator.rounds.len(), sprayers.len());
+            for (subround, sprayer) in coordinator.rounds.iter().zip(sprayers) {
+                assert_eq!((subround.sprayer, subround.opener), (sprayer, 1 - sprayer));
+            }
+        }
+        assert!(raw_collision::Plan::first_pair(0, EdmDifferentIp, EdmSameIp).is_none());
+        Ok(())
+    }
 
     #[test]
     fn coordinator_deadline_beats_late_forecasts_and_reserves_candidate_time() {
