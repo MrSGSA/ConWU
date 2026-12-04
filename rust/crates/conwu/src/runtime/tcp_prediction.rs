@@ -1,5 +1,7 @@
 pub(crate) mod diagnostics;
 mod hops;
+mod native_collision;
+mod fake_collision;
 pub(super) mod wire;
 mod raw_member;
 mod raw_first_pair;
@@ -1310,6 +1312,10 @@ impl Session<'_> {
 
     async fn run(&self, estimate: Option<Estimate>) -> Result<Option<TcpStream>> {
         let Some(plan) = self.plan(estimate.as_ref(), self.signal.native_role_wait()).await? else { return Ok(None); };
+        self.run_native_plan(estimate, &plan).await
+    }
+
+    async fn run_native_plan(&self, estimate: Option<Estimate>, plan: &SenderPlan) -> Result<Option<TcpStream>> {
         if plan.senders.is_empty() && self.trace.random_rechecked() && matches!(self.signal, Signal::Room { .. }) {
             // Native first contact already tried the coordinated registered endpoints before prediction.
             self.trace.stage("ipv4_no_reliable_model");
@@ -1347,7 +1353,7 @@ impl Session<'_> {
                     }
                 } else {
                     let aligned = matches!(&dual, DualAttempt::Dial { .. });
-                    self.dial(&plan, attempt, aligned).await
+                    self.dial(plan, attempt, aligned).await
                 }
             };
             let result = if plan.dual {
@@ -2215,7 +2221,7 @@ impl Engine {
         round: Uuid,
         stun_servers: &[String],
         stop: &CancellationToken,
-    ) -> Result<Option<TcpStream>> {
+    ) -> Result<Option<native_collision::StreamMatch>> {
         let SocketAddr::V4(target) = target else { return Ok(None) };
         let trace = Trace::new(round, "first_pair", "member", state["Mode"].as_str().unwrap_or("tcp")).for_network(id);
         trace.paths(state.get("LocalPathSummary"));
@@ -2240,13 +2246,25 @@ impl Engine {
             target,
             stop,
         };
+        let collision = crate::assistance::raw_collision::enabled(state).then(|| {
+            if owner {
+                self.current(id).filter(|running| !running.config.read().unwrap().settings.disable_symmetric_collision)
+                    .map(|running| running.collision_backoff.clone())
+            } else {
+                self.guests.lock().unwrap().get(id).filter(|attempt| !attempt.disable_collision)
+                    .map(|attempt| attempt.collision_backoff.clone())
+            }
+        }).flatten();
         let result = tokio::select! {
             _ = stop.cancelled() => return Ok(None),
             _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(None); },
             result = async {
+                if let Some(backoff) = &collision {
+                    return session.collide_stream_pair(&entry, state, stun_servers, backoff).await;
+                }
                 trace.stage("warmup");
                 let estimate = entry.estimate(path, stop, Some(&trace), stun_servers, Some(target)).await?;
-                session.enable_dual(estimate.as_ref()).run(estimate).await
+                session.enable_dual(estimate.as_ref()).run(estimate).await.map(|stream| stream.map(|stream| (stream, None)))
             } => result,
         };
         if result.as_ref().is_err_and(|error| error.is::<ExitChanged>()) {
@@ -2337,18 +2355,25 @@ impl Engine {
                 }
                 return Ok(connected);
             }
-            trace.stage("warmup");
-            let estimate = tokio::select! {
-                _ = stop.cancelled() => return Ok(false),
-                result = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)) => result?,
+            let stream = if let Some(deadline) = collision_deadline {
+                session.collide_stream_member(&entry, &network, &running.collision_backoff, deadline,
+                    state[crate::assistance::raw_collision::PORT_HINT_CAPABILITY] == 1).await?
+            } else {
+                trace.stage("warmup");
+                let estimate = tokio::select! {
+                    _ = stop.cancelled() => return Ok(false),
+                    result = entry.estimate(path, &stop, Some(trace), &network.settings.tcp_stun, Some(target)) => result?,
+                };
+                session.clone().enable_dual(estimate.as_ref()).run(estimate).await?
             };
-            let session = session.enable_dual(estimate.as_ref());
-            if let Some(stream) = session.run(estimate).await? {
+            if let Some(stream) = stream {
                 trace.stage("tcp_established");
                 let endpoint = stream.peer_addr()?;
                 self.serve_predicted_socket(running, &network, &peer, stream, Some(log)).await?;
-                return Ok(wait_for_member_link(running, time::Instant::now() + Duration::from_secs(2), Some(endpoint)).await);
+                let wait = if trace.tried_collision() { crate::assistance::raw_collision::AUTH_GRACE } else { Duration::from_secs(2) };
+                return Ok(wait_for_member_link(running, time::Instant::now() + wait, Some(endpoint)).await);
             }
+            if trace.tried_collision() { trace.close("collision_exhausted"); return Ok(false); }
             if trace.neither_can_burst() {
                 let connected = session.dial_registered_peer(self, running, &network, OPEN_WAIT + Duration::from_secs(2), None).await?;
                 if connected {

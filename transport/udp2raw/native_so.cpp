@@ -7,6 +7,7 @@
 #include "native_so_state.h"
 #include <memory>
 #include <cstdio>
+#include <cstdlib>
 #ifdef STREAMLINK_LINUX
 #include <chrono>
 static unsigned long long GetTickCount64(){return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -19,7 +20,9 @@ bool client_entered=false, outer_complete=false;
 void send(const streamlink::ShapePacket &p);
 void ensure() {
     if (state) return;
-    state=std::make_unique<streamlink::SimultaneousOpen>(get_true_random_number());
+    const char *collision = std::getenv("CONWU_NATIVE_COLLISION");
+    const bool single_syn = collision && collision[0] == '1' && collision[1] == '\0';
+    state=std::make_unique<streamlink::SimultaneousOpen>(get_true_random_number(), single_syn ? 1 : 5);
     state->start(native_attachment_start_tick());
     address_t local,peer; native_attachment_endpoints(local,peer);
     shape.send_info.new_src_ip.from_address_t(local); shape.send_info.src_port=local.get_port();

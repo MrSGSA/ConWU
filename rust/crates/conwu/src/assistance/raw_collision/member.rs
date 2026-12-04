@@ -95,18 +95,33 @@ impl MemberSignal {
 }
 
 impl MemberRequest {
+    pub(in crate::assistance) fn uses_legacy_collision_signal(&self) -> bool {
+        matches!(self.mode.as_str(), "mimic" | "phantun")
+    }
+
+    pub(in crate::assistance) fn collision_signal(&self) -> Option<&MemberSignal> {
+        self.collision.as_ref().or(self.collision_v2.as_ref())
+    }
+
     pub(in crate::assistance) fn sign_member_collision(&mut self, profile: &Profile, message: MemberMessage) -> Result<()> {
         let signature = c::sign(&profile.signing_private, &signed_message(&profile.pair.network, self, &message)?)?;
-        self.collision = Some(MemberSignal { message, signature });
+        let signal = MemberSignal { message, signature };
+        if self.uses_legacy_collision_signal() {
+            self.collision = Some(signal);
+        } else {
+            // A 1.6.2 coordinator ignores this optional extension and still
+            // verifies the original member report and prediction signature.
+            self.collision_v2 = Some(signal);
+        }
         Ok(())
     }
 
     pub(in crate::assistance) fn supports_member_collision(&self) -> bool {
-        self.collision.as_ref().is_some_and(|signal| matches!(signal.message, MemberMessage::Capability))
+        self.collision_signal().is_some_and(|signal| matches!(signal.message, MemberMessage::Capability))
     }
 
     pub(in crate::assistance) fn member_collision_message(&self) -> Option<&MemberMessage> {
-        self.collision.as_ref().filter(|signal| signal.message.round().is_some()).map(|signal| &signal.message)
+        self.collision_signal().filter(|signal| signal.message.round().is_some()).map(|signal| &signal.message)
     }
 
     pub(crate) fn has_member_collision_update(&self) -> bool {
@@ -276,8 +291,15 @@ mod tests {
 
     #[test]
     fn member_round_retains_signed_endpoints_past_prediction_ttl_until_both_finish() -> Result<()> {
+        for mode in ["phantun", "mimic", "tcp", "https", "tcpraw", "faketcp"] {
+            verify_member_round(mode)?;
+        }
+        Ok(())
+    }
+
+    fn verify_member_round(mode: &str) -> Result<()> {
         let assist = Assist::default();
-        let mut host = Profile::create("phantun")?;
+        let mut host = Profile::create(mode)?;
         let guest = Profile::import(&host.issue(None)?.export()?)?;
         let network = &host.pair.network;
         let (a, b) = (SocketAddr::from((Ipv4Addr::LOCALHOST, 44000)), SocketAddr::from((Ipv4Addr::LOCALHOST, 44001)));
@@ -289,6 +311,17 @@ mod tests {
             request.verify(network, &p.member, endpoint.ip())?;
             Ok(request)
         };
+        let probe = report(&host, a_boot, a, true, None)?;
+        let mut wire = serde_json::to_value(&probe)?;
+        if probe.uses_legacy_collision_signal() {
+            assert!(wire.get("Collision").is_some() && wire.get("CollisionV2").is_none());
+        } else {
+            assert!(wire.get("Collision").is_none() && wire.get("CollisionV2").is_some());
+            wire.as_object_mut().unwrap().remove("CollisionV2");
+            let old_view: MemberRequest = serde_json::from_value(wire)?;
+            old_view.verify(network, &host.member, a.ip())?;
+            assert!(!old_view.supports_member_collision() && old_view.round_control().is_some());
+        }
         assist.member(network, report(&host, a_boot, a, true, None)?, &guest.member)?;
         let legacy = assist.member(network, report(&guest, b_boot, b, false, None)?, &host.member)?;
         assert!(!member_enabled(&legacy));

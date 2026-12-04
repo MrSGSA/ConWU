@@ -78,6 +78,14 @@ struct Worker {
     session: Arc<crate::capture::Session>,
 }
 
+pub(crate) type PeerAddresses = Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>;
+
+#[derive(Clone)]
+pub(crate) struct CollisionBridge {
+    pub socket: SocketAddr,
+    pub peers: PeerAddresses,
+}
+
 impl Worker {
     fn has_candidate_pipe(&self) -> bool {
         self.candidate_pipe.as_ref().is_some_and(|pipe| !pipe.is_cancelled())
@@ -313,8 +321,21 @@ impl Mapping {
     }
 
     pub(crate) async fn prepare_worker(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool, round: Option<Uuid>) -> Result<Arc<Attachment>> {
+        self.prepare_tracked(peer, client, learning, fresh, round, None).await
+    }
+
+    pub(crate) async fn prepare_collision(
+        &self, peer: SocketAddr, bridge: Option<&CollisionBridge>, round: Uuid,
+    ) -> Result<Arc<Attachment>> {
+        self.prepare_tracked(peer, bridge.is_none(), false, true, Some(round), Some(bridge)).await
+    }
+
+    async fn prepare_tracked(
+        &self, peer: SocketAddr, client: bool, learning: bool, fresh: bool, round: Option<Uuid>,
+        collision: Option<Option<&CollisionBridge>>,
+    ) -> Result<Arc<Attachment>> {
         let mut reused = false;
-        let result = self.prepare_inner(peer, client, learning, fresh, &mut reused).await;
+        let result = self.prepare_inner(peer, client, learning, fresh, collision, &mut reused).await;
         if let Some(id) = round.filter(|id| !id.is_nil()) {
             let stats = self.rounds.lock().unwrap().command(&id.simple().to_string(), peer, reused, result.is_err());
             if let Ok(attachment) = &result {
@@ -329,7 +350,9 @@ impl Mapping {
         result
     }
 
-    async fn prepare_inner(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool, reused: &mut bool) -> Result<Arc<Attachment>> {
+    async fn prepare_inner(&self, peer: SocketAddr, client: bool, learning: bool, fresh: bool,
+        collision: Option<Option<&CollisionBridge>>, reused: &mut bool,
+    ) -> Result<Arc<Attachment>> {
         ensure!(
             peer.is_ipv4() == self.local.is_ipv4()
                 && Some(peer) != self.observer
@@ -341,7 +364,8 @@ impl Mapping {
         let mut workers = self.workers.lock().await;
         ensure!(!self.cancel.is_cancelled(), "FakeTCP 同源接收器已退出");
         if let Some(old) = workers.get(&peer) {
-            if old.live(Duration::from_secs(12))
+            ensure!(collision.is_none() || !old.live(Duration::from_secs(12)), "FakeTCP 对端已有活跃承载");
+            if collision.is_none() && old.live(Duration::from_secs(12))
                 && old.client == client
                 && !(fresh && old.attachment.started())
             {
@@ -381,7 +405,13 @@ impl Mapping {
         };
         #[cfg(windows)]
         let session = self.capture.register(descriptor.clone())?;
-        let proxy = if self.target.is_some() { Some(crate::raw::bind_bridge().await?) } else { None };
+        // Collision workers serve one candidate's bridge or a dedicated client pipe.
+        let (target, addresses) = match collision {
+            None => (self.target, self.peers.clone()),
+            Some(None) => (None, self.peers.clone()),
+            Some(Some(bridge)) => (Some(bridge.socket), bridge.peers.clone()),
+        };
+        let proxy = if target.is_some() { Some(crate::raw::bind_bridge().await?) } else { None };
         let bridge = if client {
             let reserve = UdpSocket::bind("127.0.0.1:0").await?;
             reserve.local_addr()?
@@ -420,6 +450,8 @@ impl Mapping {
             "--disable-color",
         ]);
         command.env("STREAMLINK_ALLOW_DRIVER_INSTALL", "0");
+        if collision.is_some() { command.env("CONWU_NATIVE_COLLISION", "1"); }
+        else { command.env_remove("CONWU_NATIVE_COLLISION"); }
         let attachment = Attachment::prepare(
             command,
             descriptor,
@@ -431,16 +463,16 @@ impl Mapping {
         .await?;
         let stop = attachment.cancel.child_token();
         let last = Arc::new(Mutex::new(Instant::now()));
-        if let (true, Some(target), Some(proxy)) = (client, self.target, &proxy) {
+        if let (true, Some(target), Some(proxy)) = (client, target, &proxy) {
             proxy.connect(bridge).await?;
             let relay = crate::raw::bind_bridge().await?;
             relay.connect(target).await?;
             let relay_address = relay.local_addr()?;
-            self.peers.lock().unwrap().insert(relay_address, peer);
+            addresses.lock().unwrap().insert(relay_address, peer);
             let app = proxy.clone();
             let token = stop.clone();
             let last = last.clone();
-            let peers = self.peers.clone();
+            let peers = addresses;
             self.workers_tracker.spawn(async move {
                 let mut incoming = [0; 2049];
                 let mut outgoing = [0; 2049];
@@ -450,9 +482,8 @@ impl Mapping {
                 }
                 peers.lock().unwrap().remove(&relay_address);
             });
-        } else if let (false, Some(target), Some(proxy)) = (client, self.target, &proxy) {
+        } else if let (false, Some(target), Some(proxy)) = (client, target, &proxy) {
             let token = stop.clone();
-            let addresses = self.peers.clone();
             let ingress = proxy.clone();
             let last = last.clone();
             let tracker = self.workers_tracker.clone();
@@ -631,7 +662,16 @@ impl Mapping {
         announced
     }
     pub(crate) async fn retire_candidate(&self, peer: SocketAddr) -> Result<()> {
-        let worker = self.workers.lock().await.remove(&peer);
+        self.retire_prepared(peer, None).await
+    }
+
+    pub(crate) async fn retire_prepared(&self, peer: SocketAddr, expected: Option<&Arc<Attachment>>) -> Result<()> {
+        let mut workers = self.workers.lock().await;
+        if expected.is_some_and(|expected| workers.get(&peer).is_none_or(|worker| !Arc::ptr_eq(&worker.attachment, expected))) {
+            return Ok(());
+        }
+        let worker = workers.remove(&peer);
+        drop(workers);
         if let Some(worker) = worker {
             worker.stop.cancel();
             worker.attachment.close().await?;

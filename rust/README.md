@@ -104,7 +104,9 @@ WSL 构建可通过 `CONWU_LINUX_TOOLCHAIN_ROOT`、`CONWU_LINUX_CARGO_HOME`、`C
 
 用户使用日用 UU 会话时，同机不运行重负载构建、NAT 压测或 Wintun 重建。`windows-linux-lab.py` 会先通过 `live_session.py` 只读核对生产 SCM PID、控制管道和当前 UU 流量；有活跃会话或状态读取失败时，在创建测试网卡前退出。不会自动断开用户会话以继续验收。
 
-生日碰撞仅为默认关闭的独立 TCP 原型：Linux root 在会话空闲时运行 `bash rust/birthday-nat-lab.sh --enabled`。套接字、探测数、轮次和时长均有上限，结果写入当前仓库 `out/lab/birthday-*`；没有产品成员授权或业务中继。固定 GitHub 来源、首轮结果与理论边界见 [NAT 穿透实验](../docs/NAT穿透实验.md)。
+协调首配和受管重连可在双方协商能力后进行一维端口碰撞。Phantun 和 Mimic 使用原有用户态批次，TCP、HTTPS 与 TCPRAW 用限量、节流的内核连接。FakeTCP 在有限数量的原生工作器间轮转候选，保留通过票据或成员认证的工作器。每个网络均可通过 `disableSymmetricCollision` 关闭碰撞。
+
+独立 TCP 生日碰撞原型默认关闭。Linux root 可在日用会话空闲时运行 `bash rust/birthday-nat-lab.sh --enabled`，结果保存到 `out/lab/birthday-*`。固定 GitHub 来源、首轮结果和理论边界见 [NAT 穿透实验](../docs/NAT穿透实验.md)。
 
 `python rust/test-web-presentation.py --app <候选程序>` 使用独立内存网卡后台及 Playwright 验证自动刷新下的概览、日志、输入框和弹窗文本选择，以及 IPv4 默认出码和显式 IPv6 出码。需预先安装 Python Playwright 与 Edge；测试不接触日用网络。`--source-assets` 只用于编译前检查工作区界面，正式验收不加此选项，以核对候选程序实际内嵌的界面。
 

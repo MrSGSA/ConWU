@@ -144,7 +144,7 @@ fn arguments() -> io::Result<Config> {
     }) {
         return Err(invalid("peer IP scope requires an IPv4 raw carrier listener on Windows or Linux"));
     }
-    if config.peer_port.is_some_and(|port| port == 0 || config.peer_ip.is_none() || config.carrier != Carrier::Mimic) {
+    if config.peer_port.is_some_and(|port| port == 0 || config.peer_ip.is_none() || !config.server) {
         return Err(invalid("peer port scope requires a Mimic listener with --peer-ip"));
     }
     if config.protected_tcp_peer.is_some_and(|peer| {
@@ -198,7 +198,8 @@ fn main() {
             "{}",
             json!({"component":"ConWU.RawCarriers","abi":1,"platform":std::env::consts::OS,
                 "carriers":["mimic-v1-zero-padding","tcpraw-v1-kernel-handshake"],
-                "mimic":{"roundSummary":1,"punchOptions":1,"multiSourcePort":1},"mimicIpv6":true,"tcprawIpv6":true,
+                "mimic":{"roundSummary":1,"punchOptions":1,"multiSourcePort":1},
+                "tcpraw":{"roundSummary":1,"punchOptions":1,"multiSourcePort":1},"mimicIpv6":true,"tcprawIpv6":true,
                 "maxDatagram":MAX_DATAGRAM,"fixedSourcePort":true,"boundedConnections":true,
                 "parentWatchdog":true,"inputStop":true,"routeCloseEvents":true,"routeOpenEvents":true,
                 "samePortMimic":true,"samePortTcpraw":true,"tcpControlGuard":1,"assistedPunch":1,

@@ -242,8 +242,8 @@ pub(crate) struct RoomPredictionReply {
 
 pub(super) fn check_room_prediction(state: &Value, response: &Value, round: Uuid) -> Result<()> {
     let raw = raw_pair_roles(state);
-    if raw {
-        ensure!(raw_pair_roles(response) && response["Round"] == round.to_string(), super::RawRoundExpired);
+    if raw || raw_collision::enabled(state) {
+        ensure!((!raw || raw_pair_roles(response)) && response["Round"] == round.to_string(), super::RawRoundExpired);
     }
     ensure!(["Room","Token","HostRoom","Commitment","HostEndpoint","GuestEndpoint","Mode","ProbePlan","ProbeHash"]
         .iter().all(|key| response[*key] == state[*key]) && (raw || response["TcpPrediction"] == true),

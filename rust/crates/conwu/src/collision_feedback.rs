@@ -16,6 +16,12 @@ pub(crate) enum Level {
     Gentle,
 }
 
+pub(crate) fn kernel_budget(level: Level, sprayer: bool) -> (usize, Duration) {
+    let (count, pacing) = if sprayer { (96, 20) } else { (64, 18) };
+    if level == Level::Gentle { (count / 2, Duration::from_millis(pacing * 2)) }
+    else { (count, Duration::from_millis(pacing)) }
+}
+
 #[derive(Default)]
 pub(crate) struct Backoff(Mutex<History>);
 
@@ -115,15 +121,22 @@ impl Round {
     ) -> Result<usize> {
         let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
         let gentle = self.level == Level::Gentle;
-        let pacing = if gentle { Duration::from_millis(8) } else { collision::PACING_INTERVAL };
-        let count = if sprayer { collision::STRATA_COUNT } else { collision::EDM_OPEN_PORTS };
-        let count = if gentle { count / 2 } else { count };
+        let (count, pacing) = if control.uses_kernel_connects() {
+            kernel_budget(self.level, sprayer)
+        } else {
+            let count = if sprayer { collision::STRATA_COUNT } else { collision::EDM_OPEN_PORTS };
+            if gentle { (count / 2, Duration::from_millis(8)) } else { (count, collision::PACING_INTERVAL) }
+        };
         let ports = if sprayer {
             collision::stratified_grid_ports_with_hint(seed, count, hint)
         } else {
             collision::opener_local_ports_count(seed, source_port, count)
         };
-        let options = PhantunPunchOptions::collision(sprayer, if gentle { 1 } else { opener_attempts }, pacing);
+        let mut options = PhantunPunchOptions::collision(sprayer, if gentle || control.uses_kernel_connects() { 1 } else { opener_attempts }, pacing);
+        if control.uses_kernel_connects() {
+            options.timeout_ms = Some(1450);
+            options.retry_interval_ms = None;
+        }
         let mut queued = 0;
         for port in ports {
             if gentle && queued == count / 2 {

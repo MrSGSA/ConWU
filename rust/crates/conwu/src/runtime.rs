@@ -1880,7 +1880,7 @@ impl Engine {
                 })
                 .unwrap_or_default();
             // A lost reveal reply can be retried after the operator has approved it.
-            let raw_pair = crate::assistance::raw_collision::supported(log.mode) && !request.entry_admission;
+            let raw_pair = (raw_tcp_mode(log.mode) || collision.is_some()) && !request.entry_admission;
             let replay = if raw_pair && request.method == "reveal" && host.state.approved
                 && !request.public_key.is_empty() && request.public_key == host.state.guest_public
             {
@@ -2162,15 +2162,9 @@ impl Engine {
                 create["Ipv6ListenPort"] = json!(native_port);
             }
         }
-        if raw_tcp_mode(mode) && automatic && probe.is_some() {
-            create["RawPairRoles"] = json!(1);
-            if n.settings.disable_symmetric_collision {
-                create[crate::assistance::raw_collision::DISABLED] = json!(true);
-            } else if crate::assistance::raw_collision::supported(mode) {
-                create[crate::assistance::raw_collision::CAPABILITY] = json!(1);
-                create[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
-                create[crate::assistance::raw_collision::RECOVERY_CAPABILITY] = json!(1);
-            }
+        if automatic && probe.is_some() {
+            if raw_tcp_mode(mode) { create["RawPairRoles"] = json!(1); }
+            crate::assistance::raw_collision::advertise(&mut create, mode, n.settings.disable_symmetric_collision);
         }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
         create["HostAckV1"] = json!(1);
@@ -2492,12 +2486,17 @@ impl Engine {
                                             peer, round, &config.settings.tcp_stun, &token,
                                         ).await;
                                         match result {
-                                            Ok(Some(socket)) => {
+                                            Ok(Some((socket, collision))) => {
                                                 let mode = updated["Mode"].as_str().unwrap_or_default();
                                                 if let Ok(remote) = socket.peer_addr()
                                                     && let Ok(pipe) = transport::accept(mode, socket, &host.identity, &transport_stop).await
                                                 {
-                                                    host.serve(pipe, mode.into(), remote, None).await;
+                                                    if let Some(path) = collision {
+                                                        host.serve_collision(pipe, mode.into(), remote,
+                                                            Arc::new(CollisionListener::new(&task_id, path))).await;
+                                                    } else {
+                                                        host.serve(pipe, mode.into(), remote, None).await;
+                                                    }
                                                 }
                                             }
                                             Ok(None) => {}
@@ -3734,14 +3733,10 @@ impl Engine {
             });
             if raw_retry {
                 input["RawPairRoles"] = json!(1);
+            }
+            if raw_retry || stream_mode(&code.mode) {
                 let disabled = self.guests.lock().unwrap().get(id).is_some_and(|attempt| attempt.disable_collision);
-                if disabled {
-                    input[crate::assistance::raw_collision::DISABLED] = json!(true);
-                } else if crate::assistance::raw_collision::supported(&code.mode) {
-                    input[crate::assistance::raw_collision::CAPABILITY] = json!(1);
-                    input[crate::assistance::raw_collision::EXTENDED_CAPABILITY] = json!(1);
-                    input[crate::assistance::raw_collision::RECOVERY_CAPABILITY] = json!(1);
-                }
+                crate::assistance::raw_collision::advertise(&mut input, &code.mode, disabled);
             }
             input[crate::assistance::FORECAST_CAPABILITY] = json!(1);
             input["HostAckV1"] = json!(1);
@@ -4564,9 +4559,12 @@ impl Engine {
                             if state["TcpPrediction"] != true {
                                 return Err(error.context(FirstContact::NativeNoReply));
                             }
+                            let window = if crate::assistance::raw_collision::enabled(state) {
+                                crate::assistance::prediction_window_limit(state).as_secs() as i64
+                            } else { 30 };
                             self.guest_state(id,json!({
                                 "active":true,"owner":false,"state":"正在由协调服务器同步 TCP 端口预测",
-                                "expires":unix_seconds()+30
+                                "expires":unix_seconds()+window
                             })).await;
                             let path = tcp_prediction::ObservedPath::new(observed.local, observed.mapped, observed.observer)
                                 .context("首次配对预测需要公网 IPv4")?;
@@ -4578,7 +4576,11 @@ impl Engine {
                                 ).await
                             };
                             tokio::select! {
-                                result = prediction => result.map_err(native_prediction_contact_error)?.context(FirstContact::NativeNoReply)?,
+                                result = prediction => {
+                                    let (socket, path) = result.map_err(native_prediction_contact_error)?.context(FirstContact::NativeNoReply)?;
+                                    collision = path;
+                                    socket
+                                },
                                 Ok(socket) = incoming() => socket,
                             }
                         }
@@ -4762,7 +4764,7 @@ impl Engine {
                 recv.await??;
                 request.method = "received".into();
                 request.offset = 0;
-                let ack_wait = if stream_pair { Duration::from_millis(400) } else { rpc_wait };
+                let ack_wait = if stream_pair && collision.is_none() { Duration::from_millis(400) } else { rpc_wait };
                 let _ = rpc_with_attempts(&mut pipe, &mut request, stop, ack_wait, PAIR_RPC_ATTEMPTS, Some(&log)).await;
                 self.guest_state(id,json!({"active":false,"owner":false,"state":"已加入网络","expires":ticket.expires})).await;
                 if keep_carrier {

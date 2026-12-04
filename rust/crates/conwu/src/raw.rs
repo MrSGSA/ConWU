@@ -149,6 +149,7 @@ pub struct Control {
     round_summary: bool,
     phantun_punch_options: bool,
     multi_source_port: bool,
+    kernel_punch: bool,
 }
 
 struct CollisionBatch {
@@ -187,7 +188,7 @@ impl Control {
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
             bridge_socket: Default::default(), collision_batches: Default::default(),
             handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
-            phantun_punch_options: false, multi_source_port: false }
+            phantun_punch_options: false, multi_source_port: false, kernel_punch: false }
     }
     pub(crate) fn visit_handshakes(&self, ip: IpAddr, since: i64, mut visit: impl FnMut(SocketAddr, &'static str, i64, Option<u32>)) {
         for (&(peer, stage), &(at, injected)) in self.handshake_stages.lock().unwrap().iter() {
@@ -260,6 +261,9 @@ impl Control {
     }
     pub(crate) fn supports_multi_source_port(&self) -> bool {
         self.multi_source_port
+    }
+    pub(crate) fn uses_kernel_connects(&self) -> bool {
+        self.kernel_punch
     }
 
     pub(crate) fn track_collision(
@@ -789,8 +793,9 @@ async fn spawn(
         source,
         confirms_syn: ready["synConfirmation"] == true,
         round_summary: ready["roundSummary"] == 1,
-        phantun_punch_options: matches!(mode, "phantun" | "mimic") && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
-        multi_source_port: matches!(mode, "phantun" | "mimic") && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
+        phantun_punch_options: matches!(mode, "phantun" | "mimic" | "tcpraw") && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
+        multi_source_port: matches!(mode, "phantun" | "mimic" | "tcpraw") && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
+        kernel_punch: mode == "tcpraw",
     });
     Ok((
         Helper {
@@ -1174,8 +1179,8 @@ impl Drop for CandidateReceiver {
 }
 
 impl ClientObservation {
-    pub(crate) fn native_mapping(&self) -> Option<&crate::native_map::Mapping> {
-        self.native.as_deref()
+    pub(crate) fn native_mapping(&self) -> Option<&Arc<crate::native_map::Mapping>> {
+        self.native.as_ref()
     }
     pub(crate) fn tcp_observation(&self) -> &tokio::sync::Mutex<Option<crate::discovery::TcpObservation>> {
         self.native.as_ref().map_or(&self.tcp, |mapping| mapping.observation())
@@ -1622,6 +1627,14 @@ pub async fn listen(
     });
     Ok(observation_error)
 }
+pub(crate) async fn serve_fake_candidate(
+    engine: &Arc<Engine>, socket: Arc<UdpSocket>, peers: crate::native_map::PeerAddresses,
+    stop: CancellationToken, collision: Option<Arc<CollisionListener>>, member: Option<&str>,
+) {
+    serve_listener(engine, "faketcp", socket, &mut None, Some(&peers), &stop,
+        &CancellationToken::new(), &engine.tracker, collision.as_ref(), member).await;
+}
+
 async fn serve_listener(
     engine: &Arc<Engine>,
     mode: &str,
@@ -1721,7 +1734,7 @@ pub(crate) async fn open_collision_opener(
     peer: SocketAddrV4,
     observer: SocketAddr,
 ) -> Result<CandidateReceiver> {
-    ensure!(matches!(mode, "phantun" | "mimic"), "该承载不支持多源口碰撞");
+    ensure!(matches!(mode, "phantun" | "mimic" | "tcpraw"), "该承载不支持多源口碰撞");
     let socket = bind_bridge().await?;
     let capture = Capture::RemoteEndpoint(peer);
     let guard = Firewall::open_for_scope(mode, true, local, peer.into(), capture.peer_scope(), capture.peer_port())?;
@@ -1835,8 +1848,12 @@ impl Firewall {
                     "1".into(),
                     "tcp".into(),
                     "sport".into(),
-                    local.port().to_string(),
                 ]);
+                if peer_port.is_some() {
+                    rule.extend([">=".into(), "1024".into()]);
+                } else {
+                    rule.push(local.port().to_string());
+                }
                 if let Some(peer) = peer_scope {
                     rule.extend(["ip".into(), "saddr".into(), local.ip().to_string(),
                         "ip".into(), "daddr".into(), peer.to_string()]);
@@ -1846,6 +1863,9 @@ impl Firewall {
                 if local.is_ipv6() && !server {
                     rule.extend(["ip6".into(), "daddr".into(), remote.ip().to_string(),
                         "tcp".into(), "dport".into(), remote.port().to_string()]);
+                }
+                if let Some(port) = peer_port {
+                    rule.extend(["tcp".into(), "dport".into(), port.to_string()]);
                 }
             } else {
                 let (family, address_field) = if local.is_ipv4() {

@@ -23,7 +23,7 @@ impl Device {
     pub fn open(config: &Config) -> io::Result<Self> {
         let mimic = config.carrier == Carrier::Mimic;
         let family = if config.source.is_ipv6() { "ipv6" } else { "ip" };
-        let multi_source = config.server && mimic && config.peer_ip.is_some() && config.peer_port.is_some();
+        let multi_source = config.server && config.peer_ip.is_some() && config.peer_port.is_some();
         let peer_scope = config.peer_ip.map(|ip| format!(" and {family}.SrcAddr == {ip}")).unwrap_or_default();
         let filter = if multi_source {
             let ip = config.peer_ip.unwrap();
@@ -52,7 +52,10 @@ impl Device {
             )
         };
         let flags = if mimic { WinDivertFlags::default() } else { WinDivertFlags::default().set_sniff() };
-        let exact = if let Some(peer) = config.peer_ip {
+        let exact = if multi_source {
+            format!("ip.SrcAddr == {} and ip.DstAddr == {} and tcp.SrcPort >= 1024 and tcp.DstPort == {}",
+                config.source.ip(), config.peer_ip.unwrap(), config.peer_port.unwrap())
+        } else if let Some(peer) = config.peer_ip {
             format!("ip.SrcAddr == {} and ip.DstAddr == {peer} and tcp.SrcPort == {}",
                 config.source.ip(), config.source.port())
         } else if config.server {

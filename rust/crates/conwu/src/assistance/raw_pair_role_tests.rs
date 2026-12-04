@@ -194,7 +194,8 @@ impl Pair {
         let hash = plan.hash()?;
         let mut create = json!({"Endpoint":"192.0.2.1:48000","HostRoom":"123456","Mode":mode,
             "Commitment":"A".repeat(64),"ProbePlan":plan,"ProbeHash":hash,
-            "RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
+            "RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true,
+            "TcpPrediction":conwu_core::code::stream_mode(mode)});
         if let Some(version) = capabilities[0] { create["RawPairRoles"] = json!(version); }
         if collision[0] {
             create[raw_collision::CAPABILITY] = json!(1);
@@ -205,7 +206,8 @@ impl Pair {
         let host = service.request("create", &create, addresses[0])?;
         let room = host["Room"].as_str().unwrap().to_owned();
         let mut join = json!({"Code":room,"Mode":mode,"RequestId":conwu_core::id(),
-            "Commitment":"B".repeat(64),"RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true});
+            "Commitment":"B".repeat(64),"RawHostPrediction":true,"RawMultiCandidate":true,"RawRoundSync":true,
+            "TcpPrediction":conwu_core::code::stream_mode(mode)});
         if let Some(version) = capabilities[1] { join["RawPairRoles"] = json!(version); }
         if collision[1] {
             join[raw_collision::CAPABILITY] = json!(1);
@@ -224,7 +226,8 @@ impl Pair {
 
     fn update(&self, slot: usize, value: &Value) -> Result<Value> {
         let participant = [&self.host, &self.guest][slot];
-        self.service.request(&self.room, &json!({"Token":participant["Token"],"RawPairRoleUpdate":value}),
+        let key = if raw_pair_roles(participant) { "RawPairRoleUpdate" } else { "PredictionUpdate" };
+        self.service.request(&self.room, &json!({"Token":participant["Token"],(key):value}),
             self.addresses[slot])
     }
 }
@@ -313,6 +316,8 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
     for (mode, mapping) in [
         ("mimic", Unknown), ("phantun", Unknown),
         ("mimic", EdmSameIp), ("phantun", EdmSameIp),
+        ("tcp", Unknown), ("https", Unknown), ("faketcp", Unknown), ("tcpraw", Unknown),
+        ("tcp", EdmSameIp), ("https", EdmSameIp), ("faketcp", EdmSameIp), ("tcpraw", EdmSameIp),
     ] {
         let pair = Pair::open_with_collision(mode, [Some(1); 2], [true; 2])?;
         assert!(raw_collision::enabled(&pair.host) && raw_collision::enabled(&pair.guest));
@@ -365,8 +370,8 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         assert!(invoke(0, pair.round, Some(offer.id)).unwrap_err().is::<RawRoundExpired>());
     }
 
-    for (mode, supported) in [("mimic", [true, false]), ("faketcp", [true; 2])] {
-        let pair = Pair::open_with_collision(mode, [Some(1); 2], supported)?;
+    for mode in ["mimic", "phantun", "tcp", "https", "faketcp", "tcpraw"] {
+        let pair = Pair::open_with_collision(mode, [Some(1); 2], [true, false])?;
         assert!(!raw_collision::enabled(&pair.host) && !raw_collision::enabled(&pair.guest));
         assert_eq!(prediction_window_limit(&pair.host), TCP_PREDICTION_TTL);
     }

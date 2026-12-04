@@ -149,8 +149,12 @@ impl Session<'_> {
         if !plan.directed {
             self.trace.stage("collision_fallback_after_prediction");
         }
-        let outcome = self.run_member_collision(engine, running, network, isolated, channel, &plan,
-            peer_hint.as_ref(), deadline).await;
+        let outcome = if network.settings.mode()? == "faketcp" {
+            self.run_fake_member_collision(engine, running, network, channel, &plan, peer_hint.as_ref(), deadline).await
+        } else {
+            self.run_member_collision(engine, running, network, isolated, channel, &plan,
+                peer_hint.as_ref(), deadline).await
+        };
         let reason = if self.stop.is_cancelled() {
             Some(Reason::Cancelled)
         } else {
@@ -164,7 +168,7 @@ impl Session<'_> {
         outcome
     }
 
-    async fn member_collision_plan(
+    pub(super) async fn member_collision_plan(
         &self, channel: MemberChannel<'_>, local: NatMappingKind, hint: Option<&PortHint>,
     ) -> Result<(Option<Plan>, Option<PortHint>)> {
         let Signal::Member { peer: member, .. } = self.signal else { unreachable!() };

@@ -46,5 +46,21 @@ int main() {
         SimultaneousOpen reset(17); reset.start(100); reset.receive({2,18,20},110);
         check(reset.phase()==ShapePhase::closed,"matching handshake RST not recorded"); ++cases;
     }
+    {
+        SimultaneousOpen opener(300,1), sprayer(400,1);
+        check(opener.start(0), "start opener");
+        check(opener.tick(0).has_value(), "opener must send one SYN");
+        check(!opener.tick(500), "collision opener repeated its initial SYN");
+        check(sprayer.start(500), "start delayed sprayer");
+        auto syn = sprayer.tick(500);
+        check(syn.has_value(), "sprayer must send one SYN");
+        auto syn_ack = opener.receive(*syn, 525);
+        check(syn_ack.has_value(), "opener did not answer the crossed SYN");
+        auto ack = sprayer.receive(*syn_ack, 550);
+        check(ack.has_value(), "sprayer did not acknowledge the response");
+        opener.receive(*ack, 575);
+        check(opener.established() && sprayer.established(), "single-SYN attempts did not converge");
+        ++cases;
+    }
     std::printf("{\"scope\":\"pure C++ TCP-shape model; not native integration or NAT\",\"cases\":%d,\"status\":\"Pass\"}\n",cases);
 }

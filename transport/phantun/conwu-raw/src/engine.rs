@@ -128,6 +128,7 @@ struct Flow {
     application: Option<SocketAddr>,
     pending: Option<Vec<u8>>,
     ipv6_datagrams: Option<Box<Ipv6Datagrams>>,
+    dial: Option<tokio::task::AbortHandle>,
     reader: Option<JoinHandle<()>>,
     writer: Option<tokio::net::tcp::OwnedWriteHalf>,
     pump: Option<JoinHandle<()>>,
@@ -201,7 +202,7 @@ mod tests {
         let live_key = engine.flow_key(live);
         engine.flows.insert(failed_key,Flow::new(engine.config.source,failed,Phase::Kernel));
         engine.flows.insert(live_key,Flow::new(engine.config.source,live,Phase::Established));
-        engine.message(Message::ConnectFailed(failed,engine.flows[&failed_key].generation,"probe timeout".into())).await.unwrap();
+        engine.message(Message::ConnectFailed(failed_key,engine.flows[&failed_key].generation,"probe timeout".into())).await.unwrap();
         assert!(!engine.flows.contains_key(&failed_key));
         assert!(engine.flows[&live_key].phase==Phase::Established);
     }
@@ -278,12 +279,13 @@ mod tests {
         let (mut engine,_)=fixture(true,"127.0.0.1:12345".parse().unwrap());
         engine.config.carrier=Carrier::TcpRaw;
         let peer="198.18.0.2:42200".parse().unwrap();
-        let key = engine.flow_key(peer);
+        let (duplicate,_unused)=tcp_pair().await;
+        let local = duplicate.local_addr().unwrap();
+        let key = (local.port(), peer);
         let (stream,mut application)=tcp_pair().await;
         let (_read,write)=stream.into_split();
-        let mut flow=Flow::new(engine.config.source,peer,Phase::Established);
+        let mut flow=Flow::new(local,peer,Phase::Established);
         let generation=flow.generation;flow.writer=Some(write);engine.flows.insert(key,flow);
-        let (duplicate,_unused)=tcp_pair().await;
         engine.message(Message::Connected(peer,None,duplicate)).await.unwrap();
         let flow=engine.flows.get_mut(&key).expect("duplicate completion removed the live peer");
         assert_eq!(flow.generation,generation);
@@ -297,17 +299,57 @@ mod tests {
         let (mut engine,_)=fixture(true,"127.0.0.1:12345".parse().unwrap());
         engine.config.carrier=Carrier::TcpRaw;
         let peer="198.18.0.2:42200".parse().unwrap();
-        let key = engine.flow_key(peer);
-        let old=Flow::new(engine.config.source,peer,Phase::Kernel).generation;
-        let mut replacement=Flow::new(engine.config.source,peer,Phase::Kernel);
+        let (late,_unused)=tcp_pair().await;
+        let local = late.local_addr().unwrap();
+        let key = (local.port(), peer);
+        let old=Flow::new(local,peer,Phase::Kernel).generation;
+        let mut replacement=Flow::new(local,peer,Phase::Kernel);
         replacement.generation=old.wrapping_add(1);let current=replacement.generation;
         engine.flows.insert(key,replacement);
-        engine.message(Message::Closed(peer,old)).await.unwrap();
-        engine.message(Message::ConnectFailed(peer,old,"old connect timed out".into())).await.unwrap();
-        let (late,_unused)=tcp_pair().await;
+        engine.message(Message::Closed(key,old)).await.unwrap();
+        engine.message(Message::ConnectFailed(key,old,"old connect timed out".into())).await.unwrap();
         engine.message(Message::Connected(peer,Some(old),late)).await.unwrap();
         let flow=&engine.flows[&key];
         assert_eq!(flow.generation,current);assert!(flow.writer.is_none());
+    }
+
+    #[tokio::test]
+    async fn tcpraw_collision_retains_the_winning_temporary_socket() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let peer = listener.local_addr()?;
+        let reserve = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let local = reserve.local_addr()?;
+        drop(reserve);
+        let (mut engine, _) = fixture(true, "127.0.0.1:12345".parse().unwrap());
+        engine.config.carrier = Carrier::TcpRaw;
+        engine.config.source = SocketAddr::from((Ipv4Addr::LOCALHOST, 11111));
+        engine.config.peer_ip = Some(Ipv4Addr::LOCALHOST);
+        engine.config.peer_port = Some(peer.port());
+        let round = "a".repeat(32);
+        engine.start_controlled_punch(QueuedPunch {
+            peer, round: Some(round.clone()), hello: Vec::new(), probe: None,
+            options: MimicPunchOptions { max_syn_attempts: Some(1), suppress_timeout_rst: true,
+                cancel_pending_on_established: true, pacing_interval_ms: 20,
+                timeout_ms: Some(1400), local_port: Some(local.port()), ..Default::default() },
+        })?;
+        let key = (local.port(), peer);
+        assert!(engine.flows.contains_key(&key));
+        let (_remote, from) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+        assert_eq!(from, local);
+        let mut other = Flow::new(engine.config.source, peer, Phase::Kernel);
+        other.track_round(&round, engine.round_counts.command(&round, peer, false, false));
+        let pending = tokio::spawn(std::future::pending::<()>());
+        other.dial = Some(pending.abort_handle());
+        let losing_key = (engine.config.source.port(), peer);
+        engine.flows.insert(losing_key, other);
+        engine.observations.insert(key, Observation { seq: Some(100), ack: 200, ..Default::default() });
+        let connected = tokio::time::timeout(Duration::from_secs(2), engine.rx.recv()).await?.unwrap();
+        engine.message(connected).await?;
+        assert_eq!(engine.flows[&key].phase, Phase::Established);
+        assert!(engine.flows[&key].writer.is_some());
+        assert!(!engine.flows.contains_key(&losing_key));
+        assert!(pending.await.unwrap_err().is_cancelled());
+        Ok(())
     }
     #[tokio::test]
     async fn packet_send_rejection_does_not_retire_the_shared_carrier() {
@@ -924,6 +966,7 @@ impl Flow {
             application: None,
             pending: None,
             ipv6_datagrams: None,
+            dial: None,
             reader: None,
             writer: None,
             pump: None,
@@ -958,6 +1001,9 @@ impl Flow {
 }
 impl Drop for Flow {
     fn drop(&mut self) {
+        if let Some(task) = self.dial.take() {
+            task.abort();
+        }
         if let Some(task) = self.reader.take() {
             task.abort();
         }
@@ -992,8 +1038,8 @@ enum Message {
     Client(SocketAddr, Vec<u8>),
     Output(FlowKey, u64, Vec<u8>),
     Connected(SocketAddr, Option<u64>, TcpStream),
-    ConnectFailed(SocketAddr,u64,String),
-    Closed(SocketAddr,u64),
+    ConnectFailed(FlowKey,u64,String),
+    Closed(FlowKey,u64),
 }
 struct Engine {
     round_counts: crate::round_counts::RoundCounts,
@@ -1083,7 +1129,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         dropped: 0,
         send_warning_at: None,
     };
-    if config.server && config.carrier == Carrier::TcpRaw {
+    if config.server && config.carrier == Carrier::TcpRaw && config.peer_port.is_none() {
         let listener = tcp_socket(config.source, config.protected_tcp_peer.is_some())?.listen(128)?;
         engine
             .tasks
@@ -1104,7 +1150,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         }));
     }
     event(
-        json!({"event":"ready","abi":1,"carrier":config.carrier.name(),"backend":device.name(),"role":if config.server{"server"}else{"client"},"pid":std::process::id(),"source":config.source.to_string(),"udp":engine.udp.as_ref().and_then(|s|s.local_addr().ok()).map(|s|s.to_string()),"synConfirmation":true,"roundSummary":1,"punchOptions":config.carrier==Carrier::Mimic,"multiSourcePort":config.carrier==Carrier::Mimic}),
+        json!({"event":"ready","abi":1,"carrier":config.carrier.name(),"backend":device.name(),"role":if config.server{"server"}else{"client"},"pid":std::process::id(),"source":config.source.to_string(),"udp":engine.udp.as_ref().and_then(|s|s.local_addr().ok()).map(|s|s.to_string()),"synConfirmation":true,"roundSummary":1,"punchOptions":true,"multiSourcePort":true}),
     );
     let work = async {
         let mut buffer = [0u8; 65535];
@@ -1300,8 +1346,10 @@ impl Engine {
         let QueuedPunch { peer, hello, round, probe, options } = req;
         let port = options.local_port.unwrap_or(self.config.source.port());
         let key = (port, peer);
+        let kernel = self.config.carrier == Carrier::TcpRaw;
         let blocked = !self.config.server
-            || self.config.carrier != Carrier::Mimic
+            || kernel && (!options.is_controlled_batch() || round.is_none()
+                || !peer.is_ipv4() || options.pacing_interval_ms < 15)
             || peer.is_ipv4() != self.config.source.is_ipv4()
             || self.config.source.ip().is_unspecified()
             || self.config.peer_ip.is_some_and(|ip| peer.ip() != IpAddr::V4(ip))
@@ -1335,7 +1383,7 @@ impl Engine {
             }
             cancelled = entry.cancel_pending && entry.established && !(reused && entry.winner == Some(key));
         }
-        let limit = if options.is_controlled_batch() { BATCH_LIMIT } else { LIMIT };
+        let limit = if kernel { 96 } else if options.is_controlled_batch() { BATCH_LIMIT } else { LIMIT };
         let skipped = blocked || (!reused && !cancelled && (self.flows.len() >= limit || options.max_syn_attempts == Some(0)));
         let stats = round.as_deref().map(|id| self.round_counts.command(id, peer, reused && !blocked && !cancelled, skipped)).unwrap_or_default();
         if cancelled {
@@ -1359,7 +1407,7 @@ impl Engine {
             return Ok(());
         }
         let local = SocketAddr::new(self.config.source.ip(), port);
-        let mut flow = Flow::new(local, peer, Phase::SynSent);
+        let mut flow = Flow::new(local, peer, if kernel { Phase::Kernel } else { Phase::SynSent });
         if let Some(id) = round.as_deref() {
             flow.track_round(id, stats);
         }
@@ -1371,6 +1419,17 @@ impl Engine {
         }
         flow.deadline = options.timeout_ms.map(Duration::from_millis);
         flow.pending = (!hello.is_empty()).then_some(hello);
+        if kernel {
+            // A busy receiver can run out of diagnostic rows. Kernel socket
+            // ownership still follows the collision round in that case.
+            flow.round_id = round;
+            let wait = Duration::from_millis(options.timeout_ms.unwrap_or(1450).min(1600));
+            flow.deadline = Some(wait + Duration::from_millis(250));
+            flow.dial = Some(self.kernel_connect(local, peer, flow.generation, probe, flow.stats.clone(), wait));
+            self.last_paced_syn = Some(Instant::now());
+            self.flows.insert(key, flow);
+            return Ok(());
+        }
         if let Some(prior_isn) = self.recent_isn(key) {
             flow.isn = prior_isn;
         }
@@ -1627,7 +1686,7 @@ impl Engine {
     }
     async fn incoming(&mut self, segment: Segment<'_>) -> io::Result<()> {
         if self.config.control_peer.read().unwrap().map(SocketAddr::V4) == Some(segment.remote) { return Ok(()); }
-        let multi_source = self.config.server && self.config.carrier == Carrier::Mimic && self.config.peer_port.is_some();
+        let multi_source = self.config.server && self.config.peer_port.is_some();
         let port_ok = if let Some(peer_port) = self.config.peer_port.filter(|_| multi_source) {
             segment.remote.port() == peer_port && segment.local.port() >= 1024
         } else {
@@ -1972,7 +2031,7 @@ impl Engine {
                 reject_probe(peer, probe, "submission_failed", None);
             }
         } else {
-            self.kernel_connect(peer, flow.generation, probe, flow.stats.clone());
+            self.kernel_connect(flow.local, peer, flow.generation, probe, flow.stats.clone(), Duration::from_secs(8));
         }
         self.flows.insert(key, flow);
         Ok(())
@@ -2043,7 +2102,7 @@ impl Engine {
                         let isn = flow.isn;
                         self.control(&mut flow, SYN, isn)?;
                     } else {
-                        self.kernel_connect(peer,flow.generation,None,flow.stats.clone());
+                        self.kernel_connect(flow.local, peer, flow.generation, None, flow.stats.clone(), Duration::from_secs(8));
                     }
                     self.flows.insert(key, flow);
                 }
@@ -2056,16 +2115,16 @@ impl Engine {
                     self.flows.insert(key, flow);
                 }
             }
-            Message::ConnectFailed(peer,generation,reason) => {
-                let key = self.flow_key(peer);
+            Message::ConnectFailed(key,generation,reason) => {
+                let (_, peer) = key;
                 event(json!({"event":"kernel-connect-failed","peer":peer.to_string(),"reason":reason}));
                 if self.flows.get(&key).is_some_and(|f|f.generation==generation&&f.writer.is_none()) {
                     self.flows.remove(&key);self.observations.remove(&key);
                     if !self.config.server{return Err(io::Error::other(reason));}
                 }
             },
-            Message::Closed(peer,generation) => {
-                let key = self.flow_key(peer);
+            Message::Closed(key,generation) => {
+                let (_, peer) = key;
                 if !self.flows.get(&key).is_some_and(|flow|flow.generation==generation){return Ok(());}
                 event(json!({"event":"kernel-stream-closed","peer":peer.to_string()}));
                 self.flows.remove(&key);
@@ -2074,7 +2133,8 @@ impl Engine {
                 }
             }
             Message::Connected(peer, generation, stream) => {
-                let key = self.flow_key(peer);
+                let local = stream.local_addr()?;
+                let key = (local.port(), peer);
                 if generation.is_some_and(|expected|!self.flows.get(&key).is_some_and(|flow|flow.generation==expected)) {return Ok(());}
 
                 // No kernel application data is sent. Abortive close avoids a
@@ -2085,7 +2145,6 @@ impl Engine {
                 if self.config.server && !self.flows.contains_key(&key) && !self.admit() {
                     return Ok(());
                 }
-                let local = stream.local_addr()?;
                 let mut flow = self
                     .flows
                     .remove(&key)
@@ -2108,7 +2167,7 @@ impl Engine {
                             break;
                         }
                     }
-                    let _ = tx.send(Message::Closed(peer,generation)).await;
+                    let _ = tx.send(Message::Closed(key,generation)).await;
                 }));
                 if let Some(observation) = self.observations.remove(&key) {
                     if let Some(seq) = observation.seq {
@@ -2128,39 +2187,44 @@ impl Engine {
         }
         Ok(())
     }
-    fn kernel_connect(&mut self,key:SocketAddr,generation:u64,mut probe:Option<String>, stats: crate::round_counts::Observations) {
-        let tx=self.tx.clone();let local=self.config.source;
-        let assisted=self.config.protected_tcp_peer.is_some();
-        self.tasks.push(tokio::spawn(async move{
+    fn kernel_connect(&mut self, local: SocketAddr, peer: SocketAddr, generation: u64, mut probe: Option<String>,
+        stats: crate::round_counts::Observations, wait: Duration,
+    ) -> tokio::task::AbortHandle {
+        let tx = self.tx.clone();
+        let assisted = local == self.config.source && self.config.protected_tcp_peer.is_some();
+        let task = tokio::spawn(async move {
             let result=async {
                 let socket=tcp_socket(local, assisted)?;
                 // Tokio calls the nonblocking system connect on the first poll.
                 // Report that submission only when the kernel accepted the open.
-                let mut connect = std::pin::pin!(socket.connect(key));
+                let mut connect = std::pin::pin!(socket.connect(peer));
                 let connect = std::future::poll_fn(|cx| {
                     let result = std::future::Future::poll(connect.as_mut(), cx);
                     if !matches!(&result, std::task::Poll::Ready(Err(_))) { stats.mark(crate::round_counts::SYN); }
                     if !matches!(&result, std::task::Poll::Ready(Err(_)))
                         && let Some(id) = probe.take()
                     {
-                        report_syn(key, id);
+                        report_syn(peer, id);
                     }
                     result
                 });
-                let stream=tokio::time::timeout(Duration::from_secs(8),connect).await
+                let stream=tokio::time::timeout(wait,connect).await
                     .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"kernel TCP handshake deadline"))??;
                 prepare_system(&stream)?;Ok::<_,io::Error>(stream)
             }.await;
             let message=match result{Ok(stream)=>{
                 stats.mark(crate::round_counts::RESPONSE);
-                Message::Connected(key,Some(generation),stream)
+                Message::Connected(peer,Some(generation),stream)
             },Err(error)=>{
                 if error.kind() == io::ErrorKind::TimedOut { stats.mark(crate::round_counts::TIMEOUT); }
-                reject_probe(key, probe, "kernel_connect", error.raw_os_error());
-                Message::ConnectFailed(key,generation,error.to_string())
+                reject_probe(peer, probe, "kernel_connect", error.raw_os_error());
+                Message::ConnectFailed((local.port(), peer),generation,error.to_string())
             }};
             let _=tx.send(message).await;
-        }));
+        });
+        let abort = task.abort_handle();
+        self.tasks.push(task);
+        abort
     }
     fn tick(&mut self) -> io::Result<()> {
         self.round_counts.flush(false);

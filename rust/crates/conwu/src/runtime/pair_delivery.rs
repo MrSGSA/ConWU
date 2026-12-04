@@ -107,12 +107,14 @@ pub(crate) struct CollisionPath {
 struct Winner {
     carrier: String,
     closed: CancellationToken,
+    socket: Option<std::net::SocketAddr>,
 }
 
 pub(crate) struct CollisionListener {
     pub network: String,
     pub path: CollisionPath,
     winner: watch::Sender<Option<Winner>>,
+    socket: Option<std::net::SocketAddr>,
 }
 
 impl CollisionListener {
@@ -121,7 +123,16 @@ impl CollisionListener {
             network: network.into(),
             path,
             winner: watch::channel(None).0,
+            socket: None,
         }
+    }
+
+    pub(crate) fn for_socket(&self, socket: std::net::SocketAddr) -> Self {
+        Self { network: self.network.clone(), path: self.path, winner: self.winner.clone(), socket: Some(socket) }
+    }
+
+    pub(crate) fn selected(&self) -> bool {
+        self.winner.borrow().as_ref().is_some_and(|winner| winner.socket == self.socket)
     }
 
     pub(super) fn claim(&self, carrier: &str, closed: &CancellationToken) -> bool {
@@ -139,6 +150,7 @@ impl CollisionListener {
             *winner = Some(Winner {
                 carrier: carrier.into(),
                 closed: closed.clone(),
+                socket: self.socket,
             });
             true
         });
@@ -148,7 +160,7 @@ impl CollisionListener {
     pub(crate) fn stop_unless_claimed(&self, stop: &CancellationToken) -> bool {
         // Serialize retirement with the reply path claiming the same listener.
         let winner = self.winner.borrow();
-        if winner.is_some() {
+        if winner.as_ref().is_some_and(|winner| self.socket.is_none() || self.socket == winner.socket) {
             return true;
         }
         stop.cancel();
@@ -163,6 +175,25 @@ impl CollisionListener {
             .expect("collision listener owns the sender");
         winner.as_ref().unwrap().closed.clone()
     }
+}
+
+#[tokio::test]
+async fn only_the_claimed_fake_tcp_socket_survives_candidate_retirement() {
+    let path = CollisionPath { round: Uuid::new_v4(), subround: Uuid::new_v4(), index: 0 };
+    let listener = CollisionListener::new("network", path);
+    let selected = listener.for_socket("127.0.0.1:24500".parse().unwrap());
+    let other = listener.for_socket("127.0.0.1:24501".parse().unwrap());
+    let winner = CancellationToken::new();
+    let loser = CancellationToken::new();
+    assert!(selected.claim("winner", &winner));
+    assert!(!other.claim("other candidate", &loser));
+    assert!(selected.selected());
+    assert!(selected.stop_unless_claimed(&winner));
+    assert!(!other.stop_unless_claimed(&loser));
+    assert!(loser.is_cancelled());
+    assert!(!winner.is_cancelled());
+    winner.cancel();
+    assert!(listener.claimed().await.is_cancelled());
 }
 
 pub(super) struct PendingDelivery {

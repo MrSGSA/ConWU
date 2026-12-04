@@ -245,6 +245,8 @@ pub struct MemberRequest {
     prediction: Option<port_prediction::PredictionSignal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     collision: Option<raw_collision::MemberSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "CollisionV2")]
+    collision_v2: Option<raw_collision::MemberSignal>,
 }
 fn signed(network: &str, r: &MemberRequest) -> Result<Vec<u8>> {
     c::signed_json(
@@ -266,6 +268,7 @@ impl MemberRequest {
             ready: true,
             prediction: None,
             collision: None,
+            collision_v2: None,
         };
         r.signature = c::sign(&p.signing_private, &signed(&p.pair.network, &r)?)?;
         Ok(r)
@@ -294,7 +297,9 @@ impl MemberRequest {
         if let Some(prediction) = &self.prediction {
             prediction.verify(network, self, member)?;
         }
-        if let Some(collision) = &self.collision {
+        let legacy = self.uses_legacy_collision_signal();
+        ensure!((self.collision.is_none() || legacy) && (self.collision_v2.is_none() || !legacy), "成员碰撞信令版本与承载不符");
+        if let Some(collision) = self.collision_signal() {
             collision.verify(network, self, member)?;
         }
         Ok(())
@@ -462,7 +467,8 @@ impl Room {
     }
 
     fn raw_collision_sync(&self) -> bool {
-        !self.collision_disabled() && self.raw_pair_roles_v1() && raw_collision::supported(&self.mode) && self.owner.raw_collision_sync
+        !self.collision_disabled() && self.probe_hash.is_some() && (self.raw_pair_roles_v1() || self.predicts())
+            && raw_collision::supported(&self.mode) && self.owner.raw_collision_sync
             && self.guest.as_ref().is_some_and(|guest| guest.raw_collision_sync)
     }
 
@@ -1012,7 +1018,7 @@ impl Assist {
         let raw_update = input.get("RawPairRoleUpdate");
         if let Some(update) = raw_update.or_else(|| input.get("PredictionUpdate")) {
             let mut update: PredictionUpdate = serde_json::from_value(update.clone())?;
-            if raw_update.is_some() {
+            if raw_update.is_some() || r.predicts() {
                 if r.collision_disabled() {
                     update.mapping_kind = None;
                     update.collision_port_hint = None;
@@ -2544,7 +2550,7 @@ impl Client {
         if status == reqwest::StatusCode::BAD_REQUEST
             && (input.get("RawPredictionRound").is_some() || input.get("RawPairRoleUpdate").is_some()
                 || input.get(raw_collision::UPDATE).is_some() || input.get(raw_collision::REPORT).is_some()
-                || input.get("Collision").is_some())
+                || input.get("Collision").is_some() || input.get("CollisionV2").is_some())
             && result["Error"] == RAW_ROUND_EXPIRED
         {
             let error = anyhow::Error::new(RawRoundExpired);

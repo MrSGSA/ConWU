@@ -44,11 +44,25 @@ pub(crate) const RECOVERY_BUDGET: Duration = Duration::from_secs(15);
 pub(crate) const ACTIVE_WINDOW: Duration = EIM_SPRAY_DELAY.saturating_add(WINDOW);
 
 pub(crate) fn supported(mode: &str) -> bool {
-    matches!(mode, "mimic" | "phantun")
+    conwu_core::code::supports_coordinated_direct_paths(mode)
 }
 
 pub(crate) fn enabled(state: &Value) -> bool {
-    state[CAPABILITY] == 1 && raw_pair_roles(state) && state["Mode"].as_str().is_some_and(supported)
+    state[CAPABILITY] == 1 && state["ProbeHash"].is_string()
+        && state["Mode"].as_str().is_some_and(|mode| {
+            supported(mode) && (raw_pair_roles(state)
+                || conwu_core::code::stream_mode(mode) && state["TcpPrediction"] == true)
+        })
+}
+
+pub(crate) fn advertise(message: &mut Value, mode: &str, disabled: bool) {
+    if disabled {
+        message[DISABLED] = json!(true);
+    } else if supported(mode) {
+        for capability in [CAPABILITY, EXTENDED_CAPABILITY, RECOVERY_CAPABILITY] {
+            message[capability] = json!(1);
+        }
+    }
 }
 
 pub(crate) fn recovery_enabled(state: &Value) -> bool {

@@ -49,6 +49,12 @@ pub async fn handover(
     .await
 }
 
+/// Open one nonblocking TCP connection from a reserved local address.
+pub async fn connect_bound(local: SocketAddr, peer: SocketAddr, reuse_address: bool) -> io::Result<TcpStream> {
+    let socket = bind_tcp(local, reuse_address)?;
+    tokio::net::TcpSocket::from_std_stream(socket.into()).connect(peer).await
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DialOptions {
     pub initial_delay: Duration,

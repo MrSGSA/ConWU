@@ -16,11 +16,12 @@ class SimultaneousOpen {
     std::uint64_t start_ = 0;
     bool peer_ = false;
     unsigned retry_ = 0;
+    unsigned attempts_;
     ShapePhase phase_ = ShapePhase::dormant;
     bool pending() const { return phase_ == ShapePhase::syn_sent || phase_ == ShapePhase::syn_received; }
     ShapePacket syn() const { return {iss_, peer_ ? irs_ + 1u : 0u, std::uint8_t(peer_ ? 0x12 : 0x02)}; }
 public:
-    explicit SimultaneousOpen(std::uint32_t iss) : iss_(iss) {}
+    explicit SimultaneousOpen(std::uint32_t iss, unsigned attempts = 5) : iss_(iss), attempts_(attempts > 5 ? 5 : attempts) {}
     ShapePhase phase() const { return phase_; }
     bool established() const { return phase_ == ShapePhase::established; }
     std::uint32_t iss() const { return iss_; }
@@ -35,7 +36,7 @@ public:
         if (!pending()) return {};
         if (now >= deadline()) { phase_ = ShapePhase::expired; return {}; }
         constexpr unsigned times[] = {0, 500, 1500, 3500, 6500};
-        if (retry_ < 5 && now - start_ >= times[retry_]) { ++retry_; return syn(); }
+        if (retry_ < attempts_ && now - start_ >= times[retry_]) { ++retry_; return syn(); }
         return {};
     }
     std::optional<ShapePacket> receive(const ShapePacket &p, std::uint64_t now) {

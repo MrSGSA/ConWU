@@ -12,12 +12,12 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy)]
-enum Participant<'a> {
+pub(super) enum Participant<'a> {
     Host(&'a str),
     Guest(&'a str, &'a ClientObservation, &'a Request),
 }
 
-type Joined = (Pipe, Ticket, SocketAddr);
+pub(super) type Joined = (Pipe, Ticket, SocketAddr);
 type Selected = (Joined, Option<CollisionPath>);
 
 #[derive(Default)]
@@ -52,6 +52,24 @@ fn first_pair_waits(plan: &SenderPlan, attempt: usize) -> (Duration, Duration) {
 fn role_wait(round_remaining: Duration) -> Duration {
     let reserve = STANDARD_ATTEMPT_WINDOW.min(round_remaining / 2);
     round_remaining - reserve
+}
+
+fn collision_capable(mode: &str, state: &Value, locally_disabled: bool) -> bool {
+    !locally_disabled && state[raw_collision::DISABLED] != true
+        && (matches!(mode, "mimic" | "phantun") || raw_collision::enabled(state))
+}
+
+#[test]
+fn newly_supported_raw_modes_require_a_negotiated_collision() {
+    for mode in ["faketcp", "tcpraw"] {
+        let mut state = serde_json::json!({"Mode":mode,"RawPairRoles":1,"ProbeHash":"bound"});
+        assert!(!collision_capable(mode, &state, false));
+        state[raw_collision::CAPABILITY] = serde_json::json!(1);
+        assert!(collision_capable(mode, &state, false));
+        assert!(!collision_capable(mode, &state, true));
+        state[raw_collision::DISABLED] = serde_json::json!(true);
+        assert!(!collision_capable(mode, &state, false));
+    }
 }
 
 impl Engine {
@@ -112,7 +130,7 @@ impl Engine {
             .filter(|window| !window.is_zero() && *window <= crate::assistance::prediction_window_limit(state))
             .context(RawRoundExpired)?;
         let round_deadline = time::Instant::now() + window;
-        let collision_capable = raw_collision::supported(mode) && !locally_disabled && state[raw_collision::DISABLED] != true;
+        let collision_capable = collision_capable(mode, state, locally_disabled);
         let collision_sync = collision_capable && raw_collision::enabled(state);
         if raw_collision::supported(mode) && !collision_capable { trace.stage("collision_disabled"); }
         let prediction_deadline = if collision_sync {
@@ -356,6 +374,7 @@ impl Engine {
         enum Carrier {
             Sprayer(crate::raw::Control),
             Opener(CandidateReceiver),
+            FakeTcp,
         }
         let Signal::Room { state, slot, .. } = session.signal else {
             anyhow::bail!("首配碰撞需要协调房间");
@@ -376,7 +395,9 @@ impl Engine {
             lease.host_opener.store(!is_sprayer && matches!(side, Participant::Host(_)), Ordering::Relaxed);
             ensure!(!is_sprayer || !lease.port_changed.load(Ordering::Relaxed), raw_collision::Reason::EndpointChanging.expired());
             // Start the potentially slow helper before advertising readiness.
-            let carrier = if is_sprayer {
+            let carrier = if mode == "faketcp" {
+                Carrier::FakeTcp
+            } else if is_sprayer {
                 let control = match side {
                     Participant::Host(_) => self.raw_controls.lock().unwrap()
                         .get(&(mode.into(), path.local.port())).cloned().context("主机缺少同源碰撞接收器")?,
@@ -415,7 +436,33 @@ impl Engine {
                 text: format!("{mode} 一维分层随机网格碰撞第 {}/{} 轮开始（角色：{}） round={} collision={sub_round}",
                     idx + 1, rounds.len(), if is_sprayer { "EIM 喷射端" } else { "EDM 开洞端" }, session.round),
             });
-            if let Carrier::Sprayer(control) = carrier {
+            if let Carrier::FakeTcp = carrier {
+                use super::fake_collision::FakeMatch;
+                if is_sprayer {
+                    tokio::select! {
+                        _ = stop.cancelled() => return Ok(None),
+                        _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
+                    }
+                }
+                match session.fake_pair_batch(self, side, state, collision, is_sprayer, peer_hint,
+                    &feedback, subround_end()).await?
+                {
+                    Some(FakeMatch::Guest(joined)) => {
+                        feedback.connected();
+                        trace.stage("collision_ticket_handoff");
+                        trace.close("ticket_handoff");
+                        return Ok(Some((joined, Some(collision))));
+                    }
+                    Some(FakeMatch::Host) => {
+                        feedback.connected();
+                        trace.stage("collision_host_carrier_retained");
+                        trace.close("listener_handoff");
+                        return Ok(None);
+                    }
+                    Some(FakeMatch::Member) => unreachable!(),
+                    None => {}
+                }
+            } else if let Carrier::Sprayer(control) = carrier {
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(None),
                     _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
@@ -752,7 +799,7 @@ impl Session<'_> {
                 attachment = Some(mapping.prepare_worker(peer, true, false, true, Some(self.round)).await?);
             }
             let punch = RawPunch {
-                mode, path: self.path, peer, client: guest.is_some(), fake,
+                mode, path: self.path, peer, client: guest.is_some(), fake: fake.map(Arc::as_ref),
                 control: receiver.as_ref().map(|r| &r.control), member: false, dual,
                 trace, attempt, stop: self.stop,
             };
