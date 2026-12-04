@@ -8,7 +8,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -212,6 +212,35 @@ mod tests {
         let local = "[2001:db8::1]:41421".parse().unwrap();
         let remote = "[2001:db8::2]:41420".parse().unwrap();
         let datagram: Vec<_> = (0..1344).map(|index| index as u8).collect();
+        let (mut sender, wire) = fixture(false, remote);
+        sender.config.source = local;
+        let mut flow = Flow::new(local, remote, Phase::Established);
+        sender.output(&mut flow, &datagram).unwrap();
+
+        let packets = wire.packets();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].len(), IPV6_MIN_MTU);
+        assert!(packets[1].len() <= IPV6_MIN_MTU);
+        let first = parse(&packets[0]).unwrap();
+        let last = parse(&packets[1]).unwrap();
+        assert_eq!(last.seq, first.seq.wrapping_add(first.payload.len() as u32));
+
+        let application = udp_endpoint().unwrap();
+        let udp = udp_endpoint().unwrap();
+        udp.connect(application.local_addr().unwrap()).await.unwrap();
+        let (mut receiver, _) = fixture(true, application.local_addr().unwrap());
+        receiver.config.source = remote;
+        let mut flow = Flow::new(remote, local, Phase::Established);
+        flow.udp = Some(Arc::new(udp));
+        let key = receiver.flow_key(local);
+        receiver.flows.insert(key, flow);
+        receiver.incoming(last).await.unwrap();
+        assert_eq!(
+            application.try_recv(&mut [0; 2048]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+        );
+        receiver.incoming(first).await.unwrap();
+        assert_eq!(receive(&application).await, datagram);
     }
 
     fn fixture(server: bool, target: SocketAddr) -> (Engine, Arc<Wire>) {
