@@ -1,12 +1,12 @@
 # ConWU
 
-1.6.0 改进了六种协议的协调配对与离线恢复，设备重新上线后可以自动恢复原网络。Windows 的 Projection 集成同窗串流、键鼠操作、双向文件互传和文本剪贴板同步。
+1.6.2 改进了 Phantun 和 Mimic 的首配及冷恢复，修复了常规首配连续交付凭据时的请求限流。Windows 的 Projection 集成同窗串流、键鼠操作、双向文件互传和文本剪贴板同步。
 
 当你异地串流美美游戏却碰上 UDP 限速时，可以试试ConWU。它在两台设备间建立直连通道，通过TCP打洞以及FakeTCP+HTTP(UDP2RAW）、Phantun、mimic、tcpraw、HTTPS与TCP等协议来规避运营商对UDP的限制！目前支持 Windows 和 Linux 双端。
 
 首次连接只需分享 16 位直连码，由主机批准。从机会自动获取网络设置，之后继续发现和更新入口。
 
-[下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.1.md) · [使用文档](docs/README.md)
+[下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.2.md) · [使用文档](docs/README.md)
 
 | 系统 | 下载与安装 |
 | --- | --- |
