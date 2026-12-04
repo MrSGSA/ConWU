@@ -281,8 +281,7 @@ impl MemberRequest {
                 && self.slot == member.slot
                 && self.device == member.device
                 && self.issued.abs_diff(unix_seconds()) <= 30
-                && conwu_core::code::valid_mode(&self.mode)
-                && self.mode != "udp",
+                && conwu_core::code::valid_mode(&self.mode),
             "协同请求无效或过期"
         );
         matches_source(&self.endpoint, source)?;
@@ -698,7 +697,6 @@ impl Assist {
                 short_code(&host_room)
                     && self::commitment(&commitment)
                     && conwu_core::code::valid_mode(&mode)
-                    && mode != "udp"
                     && rooms.len() < 128,
                 "辅助会话无效或容量已满"
             );
@@ -854,9 +852,6 @@ impl Assist {
         let generation_matches = gated && r.guest.as_ref().is_some_and(|g|
             input["HostAckFor"].as_str() == Some(r.generation.as_str()) && !g.endpoint.is_empty()
                 && input["AckEndpoint"].as_str() == Some(g.endpoint.as_str()));
-        let ready = ready && (!owner || r.mode != "faketcp" || input["ReadyFor"].as_str().is_none_or(|endpoint| {
-            !endpoint.is_empty() && r.guest.as_ref().is_some_and(|guest| guest.endpoint == endpoint)
-        }));
         let p = if owner {
             &mut r.owner
         } else {
@@ -888,7 +883,7 @@ impl Assist {
             r.attempts = 0;
             r.raw_prediction_requested = false;
             r.raw_multi_requested = false;
-            if r.mode == "faketcp" || gated {
+            if gated {
                 r.owner.ready = false;
                 if let Some(endpoint) = r.next_host_endpoint.take() {
                     r.owner.endpoint = endpoint;
@@ -1100,7 +1095,7 @@ impl Assist {
             if owner && !generation_matches && (gated || input.get("HostAckFor").is_some()) {
                 return Ok(room_state(&key, r, &r.owner));
             }
-            ensure!(owner && (r.mode == "faketcp" || generation_matches) && endpoint.is_empty(),
+            ensure!(owner && generation_matches && endpoint.is_empty(),
                 "主机端点更新不属于当前申请");
             matches_source(&offered, source)?;
             if guest_present {
@@ -1533,7 +1528,7 @@ mod tests {
         let service = Assist::default();
         let owner = "203.0.113.1".parse()?;
         let guest = "203.0.113.2".parse()?;
-        for mode in ["faketcp", "phantun", "mimic", "tcpraw", "tcp", "https"] {
+        for mode in ["phantun", "mimic", "tcp"] {
             let plan = ProbePlan::new(mode, "203.0.113.3:3479".parse()?);
             let hash = plan.hash()?;
             let host = service.request("create", &json!({"Endpoint":"203.0.113.1:44000",
@@ -1651,13 +1646,13 @@ mod tests {
         let owner = "203.0.113.1".parse()?;
         let other = "203.0.113.2".parse()?;
         let body = json!({"Endpoint":"203.0.113.1:44000","HostRoom":"123456","Commitment":"A".repeat(64),
-            "RequestId":conwu_core::id(),"Mode":"https"});
+            "RequestId":conwu_core::id(),"Mode":"tcp"});
         let stored = service.request("create", &body, owner)?;
         let same = service.request("create-retry", &body, owner)?;
         assert_eq!(stored["Room"], same["Room"]);
         assert_eq!(stored["Token"], same["Token"]);
         let mut changed = body;
-        changed["Mode"] = json!("tcp");
+        changed["Mode"] = json!("mimic");
         assert!(service.request("create-retry", &changed, owner).is_err());
         changed["Endpoint"] = json!("203.0.113.2:44000");
         assert!(service.request("create-retry", &changed, other).is_err());
@@ -1858,7 +1853,7 @@ mod tests {
     }
     #[test]
     fn expired_first_contact_rounds_resynchronize_with_a_bound_and_preserve_bindings() -> Result<()> {
-        for mode in ["faketcp", "phantun", "mimic", "tcpraw", "tcp", "https"] {
+        for mode in ["phantun", "mimic", "tcp"] {
             let service = Assist::default();
             let a = "203.0.113.1".parse()?;
             let b = "203.0.113.2".parse()?;
@@ -1892,7 +1887,7 @@ mod tests {
     }
     #[test]
     fn first_contact_is_source_bound_and_member_rounds_cover_all_carriers() -> Result<()> {
-        for mode in ["faketcp", "phantun", "mimic", "tcpraw", "tcp", "https"] {
+        for mode in ["phantun", "mimic", "tcp"] {
             let service = Assist::default();
             let a = "203.0.113.1".parse()?;
             let b = "203.0.113.2".parse()?;
@@ -1941,7 +1936,7 @@ mod tests {
 
     #[test]
     fn raw_port_retry_is_scoped_to_one_guest_round_and_carrier() -> Result<()> {
-        for mode in ["faketcp", "phantun", "mimic", "tcpraw", "tcp", "https"] {
+        for mode in ["phantun", "mimic", "tcp"] {
             let service = Assist::default();
             let owner_ip = "203.0.113.1".parse()?;
             let guest_ip = "203.0.113.2".parse()?;
@@ -2008,39 +2003,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn faketcp_invite_refreshes_the_host_port_between_guests() -> Result<()> {
-        let service = Assist::default();
-        let owner_ip = "203.0.113.1".parse()?;
-        let guest_ip = "203.0.113.2".parse()?;
-        let owner = service.request("create", &json!({
-            "Endpoint":"203.0.113.1:41000","HostRoom":"123456","Commitment":"A".repeat(64),"Mode":"faketcp","Ready":false
-        }), owner_ip)?;
-        let room = owner["Room"].as_str().unwrap();
-        let offer = |endpoint: &str| service.request(room, &json!({"Token":owner["Token"],"NextHostEndpoint":endpoint}), owner_ip);
-        let join = || service.request("join", &json!({
-            "Code":room,"RequestId":conwu_core::id(),"Commitment":"B".repeat(64),"Mode":"faketcp"
-        }), guest_ip);
-        assert!(offer("203.0.113.2:41001").is_err());
-        assert_eq!(offer("203.0.113.1:41001")?["HostEndpoint"], "203.0.113.1:41001");
-        let guest = join()?;
-        assert_eq!(guest["HostEndpoint"], "203.0.113.1:41001");
-        assert!(service.request(room, &json!({"Token":guest["Token"],"NextHostEndpoint":"203.0.113.2:41000"}), guest_ip).is_err());
-        assert_eq!(offer("203.0.113.1:41002")?["HostEndpoint"], guest["HostEndpoint"]);
-        service.request(room, &json!({"Token":guest["Token"],"Withdraw":true}), guest_ip)?;
-        assert_eq!(join()?["HostEndpoint"], "203.0.113.1:41002");
-        Ok(())
-    }
 
     #[test]
     fn withdrawing_a_guest_allows_a_fresh_attempt_with_the_same_code() -> Result<()> {
-        for mode in ["mimic", "faketcp", "tcp"] {
+        for mode in ["mimic", "phantun", "tcp"] {
             let service = Assist::default();
             let owner_ip = "203.0.113.1".parse()?;
             let guest_ip = "203.0.113.2".parse()?;
             let owner = service.request("create", &json!({
                 "Endpoint": "203.0.113.1:44000", "HostRoom": "123456",
-                "Commitment": "A".repeat(64), "Mode": mode, "Ready": mode != "faketcp",
+                "Commitment": "A".repeat(64), "Mode": mode, "Ready": true,
                 "TcpPrediction": true,
             }), owner_ip)?;
             let room = owner["Room"].as_str().unwrap();
@@ -2075,9 +2047,6 @@ mod tests {
             assert_ne!(second["Token"], first["Token"]);
             let second_endpoint = "203.0.113.2:44002";
             advertise(&second, second_endpoint)?;
-            if mode == "faketcp" {
-                assert_eq!(prepare(first_endpoint)?["Round"], waiting);
-            }
             let next = prepare(second_endpoint)?;
             assert_eq!(next["GuestEndpoint"], second_endpoint);
             assert_ne!(next["Round"], waiting);
@@ -2090,36 +2059,35 @@ mod tests {
 
     #[test]
     fn native_first_pair_accepts_delayed_roles_until_the_prediction_deadline() -> Result<()> {
-        for mode in ["tcp", "https"] {
-            let service = Assist::default();
-            let (a, b) = ("203.0.113.1".parse()?, "203.0.113.2".parse()?);
-            let host = service.request("create", &json!({"Endpoint":"203.0.113.1:44000","HostRoom":"123456",
-                "Commitment":"A".repeat(64),"Mode":mode,"TcpPrediction":true}), a)?;
-            let key = host["Room"].as_str().unwrap();
-            let guest = service.request("join", &json!({"Code":key,"RequestId":conwu_core::id(),
-                "Commitment":"B".repeat(64),"Mode":mode,"TcpPrediction":true}), b)?;
-            let state = service.request(key, &json!({"Token":guest["Token"],"Endpoint":"203.0.113.2:44001"}), b)?;
-            let round = serde_json::from_value(state["Round"].clone())?;
-            let started = Instant::now() - Duration::from_secs(10);
-            service.rooms.lock().unwrap().get_mut(key).unwrap().start = Some(started);
-            let retry = json!({"Token":host["Token"],"RetryRound":round});
-            let mut late = service.request(key, &retry, a)?;
-            assert!(matches!(Schedule::read(&late, Duration::from_millis(200))?,
-                Schedule::Ready(id, delay) if id == round && delay.is_zero()));
-            late["PredictionWindowMilliseconds"] = Value::Null;
-            assert!(matches!(Schedule::read_for_host(&late, Duration::ZERO, round, started)?, Schedule::Ready(id, _) if id == round));
-            assert!(matches!(Schedule::read_for_host(&late, Duration::ZERO, uuid::Uuid::nil(), started)?, Schedule::Expired(_)));
-            let expired = Instant::now() - TCP_PREDICTION_TTL - Duration::from_secs(1);
-            assert!(matches!(Schedule::read_for_host(&late, Duration::ZERO, round, expired)?, Schedule::Expired(_)));
-            for (participant, address, can_burst) in [(&host, a, true), (&guest, b, false)] {
-                let update = PredictionUpdate { round, can_burst, ..Default::default() };
-                assert_eq!(service.request(key, &json!({"Token":participant["Token"],"PredictionUpdate":update}), address)?["Round"], state["Round"]);
-            }
-            service.rooms.lock().unwrap().get_mut(key).unwrap().start = Some(expired);
-            let next = service.request(key, &retry, a)?;
-            assert_ne!(next["Round"], state["Round"]);
-            assert_eq!(service.request(key, &retry, a)?["Round"], next["Round"]);
+        let mode = "tcp";
+        let service = Assist::default();
+        let (a, b) = ("203.0.113.1".parse()?, "203.0.113.2".parse()?);
+        let host = service.request("create", &json!({"Endpoint":"203.0.113.1:44000","HostRoom":"123456",
+            "Commitment":"A".repeat(64),"Mode":mode,"TcpPrediction":true}), a)?;
+        let key = host["Room"].as_str().unwrap();
+        let guest = service.request("join", &json!({"Code":key,"RequestId":conwu_core::id(),
+            "Commitment":"B".repeat(64),"Mode":mode,"TcpPrediction":true}), b)?;
+        let state = service.request(key, &json!({"Token":guest["Token"],"Endpoint":"203.0.113.2:44001"}), b)?;
+        let round = serde_json::from_value(state["Round"].clone())?;
+        let started = Instant::now() - Duration::from_secs(10);
+        service.rooms.lock().unwrap().get_mut(key).unwrap().start = Some(started);
+        let retry = json!({"Token":host["Token"],"RetryRound":round});
+        let mut late = service.request(key, &retry, a)?;
+        assert!(matches!(Schedule::read(&late, Duration::from_millis(200))?,
+            Schedule::Ready(id, delay) if id == round && delay.is_zero()));
+        late["PredictionWindowMilliseconds"] = Value::Null;
+        assert!(matches!(Schedule::read_for_host(&late, Duration::ZERO, round, started)?, Schedule::Ready(id, _) if id == round));
+        assert!(matches!(Schedule::read_for_host(&late, Duration::ZERO, uuid::Uuid::nil(), started)?, Schedule::Expired(_)));
+        let expired = Instant::now() - TCP_PREDICTION_TTL - Duration::from_secs(1);
+        assert!(matches!(Schedule::read_for_host(&late, Duration::ZERO, round, expired)?, Schedule::Expired(_)));
+        for (participant, address, can_burst) in [(&host, a, true), (&guest, b, false)] {
+            let update = PredictionUpdate { round, can_burst, ..Default::default() };
+            assert_eq!(service.request(key, &json!({"Token":participant["Token"],"PredictionUpdate":update}), address)?["Round"], state["Round"]);
         }
+        service.rooms.lock().unwrap().get_mut(key).unwrap().start = Some(expired);
+        let next = service.request(key, &retry, a)?;
+        assert_ne!(next["Round"], state["Round"]);
+        assert_eq!(service.request(key, &retry, a)?["Round"], next["Round"]);
         Ok(())
     }
 
@@ -2237,7 +2205,7 @@ mod tests {
     #[test]
     fn synchronized_retry_requires_the_peer_and_releases_both_after_cooldown() -> Result<()> {
         let service = Assist::default();
-        let mut owner = Profile::create("https")?;
+        let mut owner = Profile::create("tcp")?;
         let peer = Profile::import(&owner.issue(None)?.export()?)?;
         let network = &owner.pair.network;
         let a_boot = uuid::Uuid::new_v4();
@@ -2613,11 +2581,6 @@ impl Client {
         let room = state["Room"].as_str()?;
         let input = json!({"Token":state["Token"],"RegisterIpv6":port});
         tokio::time::timeout(Duration::from_secs(2), alternate.room(room, &input)).await.ok()?.ok()
-    }
-
-    pub(crate) fn ipv6_source(&self) -> Option<IpAddr> {
-        let endpoint = if self.endpoint.is_ipv6() { self.endpoint } else { self.ipv6.as_ref()?.0 };
-        crate::discovery::local_route(endpoint).ok()
     }
 
     pub(crate) async fn create_pair_room(&self, mut input: Value) -> Result<(Value, u8)> {

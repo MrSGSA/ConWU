@@ -13,14 +13,13 @@ import sys
 import time
 
 parser=argparse.ArgumentParser();parser.add_argument("--component",type=Path,required=True);parser.add_argument("--child",action="store_true");parser.add_argument("--output",type=Path)
-parser.add_argument("--carrier",choices=["phantun","mimic","tcpraw"],default="phantun")
+parser.add_argument("--carrier",choices=["phantun","mimic"],default="phantun")
 args=parser.parse_args()
 if args.child:
     lease=socket.socket()
     if os.name=="nt":lease.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
     lease.bind(("0.0.0.0",0))
     port=lease.getsockname()[1]
-    if args.carrier=="tcpraw":lease.close()
     options=[] if args.carrier=="phantun" else ["--carrier",args.carrier]
     component=subprocess.Popen([str(args.component),"--server","--source","0.0.0.0:"+str(port),"--remote","127.0.0.1:49199","--parent",str(os.getpid()),*options],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
     line=component.stdout.readline()

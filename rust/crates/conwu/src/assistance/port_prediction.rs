@@ -896,7 +896,7 @@ mod tests {
 
     #[test]
     fn signed_offers_are_bound_to_the_current_member_round_and_sender() -> Result<()> {
-        for mode in ["tcp", "https", "faketcp", "phantun", "mimic", "tcpraw"] {
+        for mode in ["tcp", "phantun", "mimic"] {
             verify_signed_member_offer(mode).with_context(|| format!("{mode} 成员重连候选校验"))?;
         }
         Ok(())

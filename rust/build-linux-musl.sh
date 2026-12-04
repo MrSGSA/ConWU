@@ -16,9 +16,8 @@ cd "$conwu_root"
 cargo build --release --locked --offline --message-format=short --target x86_64-unknown-linux-musl --manifest-path rust/Cargo.toml --package conwu --features "${CONWU_LINUX_FEATURES:-local-install}"
 cargo build --release --locked --offline --message-format=short --target x86_64-unknown-linux-musl --manifest-path transport/phantun/Cargo.toml --workspace
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conwu-raw" "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conwu-phantun" out/rust-components-linux-musl/
-cmake -S . -B out/native-linux-static -DCMAKE_BUILD_TYPE=Release -DSTREAMLINK_LINUX_STATIC=ON
-cmake --build out/native-linux-static --target udp2raw-native --parallel "$CARGO_BUILD_JOBS"
-cp out/native-linux-static/udp2raw-native out/rust-components-linux-musl/
-file "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conwu" out/rust-components-linux-musl/*
-python3 rust/verify-linux-static.py "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conwu" out/rust-components-linux-musl/*
+app="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conwu"
+helpers=(out/rust-components-linux-musl/conwu-raw out/rust-components-linux-musl/conwu-phantun)
+file "$app" "${helpers[@]}"
+python3 rust/verify-linux-static.py "$app" "${helpers[@]}"
 "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/conwu" version

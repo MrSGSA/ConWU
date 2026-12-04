@@ -1,29 +1,19 @@
 use anyhow::{Context, Result, ensure};
-use conwu_core::{code::stream_mode, crypto as c};
-use futures_util::{SinkExt, StreamExt};
+use conwu_core::crypto as c;
 use rustls::{
     ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 use std::{
-    collections::VecDeque,
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
-};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message,
-        client::IntoClientRequest,
-        http::{HeaderValue, Request, Response},
-    },
 };
 use tokio_util::sync::CancellationToken;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -31,15 +21,6 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 pub(crate) const PINNED_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
 const MAX: usize = 2048;
-fn websocket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-    let mut c = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
-    c.max_message_size = Some(16384);
-    c.max_frame_size = Some(16384);
-    c.read_buffer_size = 16384;
-    c.write_buffer_size = 0;
-    c.max_write_buffer_size = 65536;
-    c
-}
 pub fn pinned_http(pin: &str) -> Result<reqwest::Client> {
     pinned_http_bootstrap(pin, false, None)
 }
@@ -100,7 +81,6 @@ pub struct Pipe {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: mpsc::Receiver<Vec<u8>>,
     pub cancel: CancellationToken,
-    pub pin: String,
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
@@ -329,47 +309,21 @@ impl ServerCertVerifier for PinVerifier {
             .supported_schemes()
     }
 }
-pub async fn connect(
-    mode: &str,
-    endpoint: SocketAddr,
-    pin: &str,
-    bootstrap: bool,
-    parent: &CancellationToken,
-) -> Result<Pipe> {
-    ensure!(
-        stream_mode(mode),
-        "selected carrier is not a TCP/TLS stream"
-    );
+pub async fn connect(endpoint: SocketAddr, parent: &CancellationToken) -> Result<Pipe> {
     let socket = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(endpoint))
         .await
         .context("TCP connection timeout")??;
-    client_socket(mode, socket, pin, bootstrap, parent).await
+    socket_pipe(socket, parent)
 }
-/// TCP active/passive open is independent of the TLS/WebSocket role. The host
-/// remains the protocol server even when it opens the NAT mapping itself.
-pub async fn connect_role(
-    mode: &str,
-    endpoint: SocketAddr,
-    pin: &str,
-    port: u16,
-    protocol_client: bool,
-    identity: &TlsIdentity,
-    parent: &CancellationToken,
-) -> Result<Pipe> {
+
+pub async fn connect_on_port(endpoint: SocketAddr, port: u16, parent: &CancellationToken) -> Result<Pipe> {
     let local = SocketAddr::new(crate::discovery::local_route(endpoint)?, port);
-    connect_role_from(mode, endpoint, pin, local, protocol_client, identity, parent).await
+    connect_from(endpoint, local, parent).await
 }
-pub async fn connect_role_from(
-    mode: &str,
-    endpoint: SocketAddr,
-    pin: &str,
-    local: SocketAddr,
-    protocol_client: bool,
-    identity: &TlsIdentity,
-    parent: &CancellationToken,
-) -> Result<Pipe> {
+
+pub async fn connect_from(endpoint: SocketAddr, local: SocketAddr, parent: &CancellationToken) -> Result<Pipe> {
     let socket = tcp_open_from(endpoint, local).await.map_err(TcpOpenError)?;
-    socket_role(mode, socket, pin, protocol_client, identity, parent).await
+    socket_pipe(socket, parent)
 }
 
 #[derive(Debug)]
@@ -387,20 +341,6 @@ impl std::error::Error for TcpOpenError {
     }
 }
 
-pub(crate) async fn socket_role(
-    mode: &str,
-    socket: TcpStream,
-    pin: &str,
-    protocol_client: bool,
-    identity: &TlsIdentity,
-    parent: &CancellationToken,
-) -> Result<Pipe> {
-    if protocol_client {
-        client_socket(mode, socket, pin, false, parent).await
-    } else {
-        accept(mode, socket, identity, parent).await
-    }
-}
 pub async fn tcp_open_from(endpoint: SocketAddr, local: SocketAddr) -> Result<TcpStream> {
     ensure!(endpoint.is_ipv4() == local.is_ipv4() && !local.ip().is_unspecified(), "同源 TCP 地址族或源地址无效");
     let socket = socket2::Socket::new(
@@ -423,129 +363,11 @@ pub async fn tcp_open_from(endpoint: SocketAddr, local: SocketAddr) -> Result<Tc
         .await
         .context("同端口 TCP 建连超时")??)
 }
-pub async fn client_socket(
-    mode: &str,
-    socket: TcpStream,
-    pin: &str,
-    bootstrap: bool,
-    parent: &CancellationToken,
-) -> Result<Pipe> {
-    let endpoint = socket.peer_addr()?;
+pub(crate) fn socket_pipe(socket: TcpStream, parent: &CancellationToken) -> Result<Pipe> {
     socket.set_nodelay(true)?;
-    if mode == "tcp" {
-        return Ok(tcp_pipe(socket, parent));
-    }
-    ensure!(pin.len() == 64 || bootstrap, "HTTPS peer is not paired");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinVerifier {
-            pin: pin.into(),
-            bootstrap,
-            whole_certificate: false,
-            provider,
-            first_pin: None,
-        }))
-        .with_no_client_auth();
-    let name = ServerName::try_from(endpoint.ip().to_string())?;
-    let socket = tokio::time::timeout(
-        Duration::from_secs(8),
-        tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, socket),
-    )
-    .await
-    .context("TLS handshake timeout")??;
-    let actual = socket
-        .get_ref()
-        .1
-        .peer_certificates()
-        .and_then(|v| v.first())
-        .ok_or_else(|| anyhow::anyhow!("missing peer certificate"))?;
-    let actual = certificate_pin(actual.as_ref())?;
-    let mut request = format!("wss://{endpoint}/conwu/stream").into_client_request()?;
-    request.headers_mut().insert(
-        "Sec-WebSocket-Protocol",
-        HeaderValue::from_static("conwu.stream.v1"),
-    );
-    request
-        .headers_mut()
-        .insert("X-ConWU-Datagram-Batch", HeaderValue::from_static("1"));
-    let (ws, response) = tokio::time::timeout(
-        Duration::from_secs(8),
-        tokio_tungstenite::client_async_with_config(request, socket, Some(websocket_config())),
-    )
-    .await
-    .context("HTTP upgrade timeout")??;
-    ensure!(
-        response
-            .headers()
-            .get("Sec-WebSocket-Protocol")
-            .is_some_and(|v| v == "conwu.stream.v1"),
-        "invalid ConWU WebSocket protocol"
-    );
-    let batch = response
-        .headers()
-        .get("X-ConWU-Datagram-Batch")
-        .is_some_and(|v| v == "1");
-    Ok(ws_pipe(ws, batch, parent, actual))
+    Ok(tcp_pipe(socket, parent))
 }
-pub async fn accept(
-    mode: &str,
-    socket: TcpStream,
-    identity: &TlsIdentity,
-    parent: &CancellationToken,
-) -> Result<Pipe> {
-    socket.set_nodelay(true)?;
-    if mode == "tcp" {
-        return Ok(tcp_pipe(socket, parent));
-    }
-    ensure!(mode == "https", "selected listener is not TCP/HTTPS");
-    let socket = tokio::time::timeout(
-        Duration::from_secs(8),
-        tokio_rustls::TlsAcceptor::from(identity.server.clone()).accept(socket),
-    )
-    .await??;
-    let batch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = batch.clone();
-    let callback = move |r: &Request<()>,
-                         mut response: Response<()>|
-          -> std::result::Result<Response<()>, Response<Option<String>>> {
-        if r.uri().path() != "/conwu/stream"
-            || r.headers()
-                .get("Sec-WebSocket-Protocol")
-                .is_none_or(|v| v != "conwu.stream.v1")
-        {
-            let mut error = Response::new(Some("ConWU stream endpoint required".into()));
-            *error.status_mut() = tokio_tungstenite::tungstenite::http::StatusCode::BAD_REQUEST;
-            return Err(error);
-        }
-        response.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            HeaderValue::from_static("conwu.stream.v1"),
-        );
-        if r.headers()
-            .get("X-ConWU-Datagram-Batch")
-            .is_some_and(|v| v == "1")
-        {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            response
-                .headers_mut()
-                .insert("X-ConWU-Datagram-Batch", HeaderValue::from_static("1"));
-        }
-        Ok(response)
-    };
-    let ws = tokio::time::timeout(
-        Duration::from_secs(8),
-        tokio_tungstenite::accept_hdr_async_with_config(socket, callback, Some(websocket_config())),
-    )
-    .await??;
-    Ok(ws_pipe(
-        ws,
-        batch.load(std::sync::atomic::Ordering::Relaxed),
-        parent,
-        String::new(),
-    ))
-}
+
 pub async fn listener(port: u16, ipv6: bool) -> Result<TcpListener> {
     let ip = if ipv6 {
         IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
@@ -633,127 +455,15 @@ fn tcp_pipe(socket: TcpStream, parent: &CancellationToken) -> Pipe {
         tx,
         rx,
         cancel,
-        pin: String::new(),
     }
 }
 fn push_frame(out: &mut Vec<u8>, frame: &[u8]) {
     out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
     out.extend_from_slice(frame);
 }
-fn ws_pipe<S>(ws: WebSocketStream<S>, batch: bool, parent: &CancellationToken, pin: String) -> Pipe
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (tx, mut outgoing, incoming, rx, cancel) = channels(parent);
-    let stop = cancel.clone();
-    let (mut writer, mut reader) = ws.split();
-    tokio::spawn(async move {
-        let _guard = stop.clone().drop_guard();
-        let mut pending = VecDeque::new();
-        'pipe: loop {
-            while let Some(frame) = pending.pop_front() {
-                match incoming.try_send(frame) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(frame)) => {
-                        pending.push_front(frame);
-                        break;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break 'pipe,
-                }
-            }
-            // Keep at most one decoded message outside the receive queue. The
-            // writer can continue while the receiver makes room for it.
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                permit = incoming.reserve(), if !pending.is_empty() => {
-                    let Ok(permit) = permit else { break };
-                    permit.send(pending.pop_front().unwrap());
-                }
-                item = reader.next(), if pending.is_empty() => match item {
-                    Some(Ok(Message::Binary(body))) if !body.is_empty() && body.len() <= 16384 => {
-                        if batch {
-                            let Ok(frames) = parse_batch(&body) else { break };
-                            pending.extend(frames);
-                        } else if body.len() <= MAX {
-                            pending.push_back(body.to_vec());
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        if !ws_send(&mut writer, Message::Pong(data), &stop).await {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    _ => break,
-                },
-                frame = outgoing.recv() => {
-                    let Some(frame) = frame else { break };
-                    if frame.is_empty() || frame.len() > MAX {
-                        break;
-                    }
-                    let body = if batch {
-                        let mut body = Vec::with_capacity(16384);
-                        push_frame(&mut body, &frame);
-                        for _ in 1..16 {
-                            if body.len() + MAX + 2 > 16384 {
-                                break;
-                            }
-                            match outgoing.try_recv() {
-                                Ok(frame) if !frame.is_empty() && frame.len() <= MAX => {
-                                    push_frame(&mut body, &frame);
-                                }
-                                _ => break,
-                            }
-                        }
-                        body
-                    } else {
-                        frame
-                    };
-                    if !ws_send(&mut writer, Message::Binary(body.into()), &stop).await {
-                        break;
-                    }
-                }
-            }
-        }
-        stop.cancel();
-        let _ = tokio::time::timeout(Duration::from_millis(100), writer.close()).await;
-    });
-    Pipe {
-        tx,
-        rx,
-        cancel,
-        pin,
-    }
-}
-async fn ws_send<S>(writer: &mut S, message: Message, stop: &CancellationToken) -> bool
-where
-    S: futures_util::Sink<Message> + Unpin,
-{
-    tokio::select! {_=stop.cancelled()=>false,r=tokio::time::timeout(Duration::from_secs(4),writer.send(message))=>matches!(r,Ok(Ok(())))}
-}
-fn parse_batch(body: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut frames = vec![];
-    let mut at = 0;
-    while at < body.len() {
-        ensure!(body.len() - at >= 2 && frames.len() < 16, "invalid batch");
-        let n = u16::from_be_bytes(body[at..at + 2].try_into()?) as usize;
-        at += 2;
-        ensure!(
-            (1..=MAX).contains(&n) && at + n <= body.len(),
-            "invalid batch datagram"
-        );
-        frames.push(body[at..at + n].to_vec());
-        at += n;
-    }
-    Ok(frames)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_tungstenite::tungstenite::protocol::Role;
 
     async fn verify_receive_backpressure(mut sender: Pipe, mut receiver: Pipe) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(6), async {
@@ -788,20 +498,5 @@ mod tests {
             tokio::try_join!(TcpStream::connect(listener.local_addr()?), listener.accept())?;
         let stop = CancellationToken::new();
         verify_receive_backpressure(tcp_pipe(client, &stop), tcp_pipe(server, &stop)).await
-    }
-
-    #[tokio::test]
-    async fn websocket_keeps_order_and_reverse_traffic_when_receive_queue_fills() -> Result<()> {
-        for batch in [false, true] {
-            let (client, server) = tokio::io::duplex(65536);
-            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-            let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-            let stop = CancellationToken::new();
-            verify_receive_backpressure(
-                ws_pipe(client, batch, &stop, String::new()),
-                ws_pipe(server, batch, &stop, String::new()),
-            ).await?;
-        }
-        Ok(())
     }
 }

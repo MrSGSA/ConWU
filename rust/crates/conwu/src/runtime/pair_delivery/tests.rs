@@ -52,9 +52,9 @@ async fn ordinary_tcp_pair_delivers_fourteen_chunks_and_receipt_in_one_burst() -
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let stop = engine.cancel.child_token();
-    let mut pipe = transport::connect("tcp", listener.local_addr()?, "", true, &stop).await?;
+    let mut pipe = transport::connect(listener.local_addr()?, &stop).await?;
     let (socket, peer) = listener.accept().await?;
-    let host = transport::accept("tcp", socket, &engine.identity, &engine.cancel).await?;
+    let host = transport::socket_pipe(socket, &engine.cancel)?;
     engine
         .tracker
         .spawn(engine.clone().serve(host, "tcp".into(), peer, None));

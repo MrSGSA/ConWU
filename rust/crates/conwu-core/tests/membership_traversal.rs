@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 #[test]
 fn rejoin_proof_is_bound_to_locator_commitment_and_current_membership() -> Result<()> {
-    let mut owner = Profile::create("faketcp")?;
+    let mut owner = Profile::create("phantun")?;
     let enrollment = owner.issue(None)?;
     let guest = Profile::import(&enrollment.export()?)?;
     let retained = Credential::retain(&guest).unwrap();
@@ -87,7 +87,7 @@ fn offer(owner: &Profile, peer: &Profile) -> Message {
 
 #[test]
 fn signed_inbox_is_atomic_rejects_conflicts_and_accepts_new_boot() -> Result<()> {
-    let mut owner = Profile::create("faketcp")?;
+    let mut owner = Profile::create("phantun")?;
     let peer = Profile::import(&owner.issue(None)?.export()?)?;
     let directory = owner.directory.as_ref().unwrap();
     let mut inbox = Inbox::default();
@@ -122,7 +122,7 @@ fn signed_inbox_is_atomic_rejects_conflicts_and_accepts_new_boot() -> Result<()>
             .is_err()
     );
     assert_eq!(inbox.snapshot(), before);
-    let another = Profile::create("faketcp")?;
+    let another = Profile::create("phantun")?;
     assert!(
         inbox
             .insert(
@@ -138,7 +138,7 @@ fn signed_inbox_is_atomic_rejects_conflicts_and_accepts_new_boot() -> Result<()>
 #[test]
 fn native_check_and_nomination_bind_the_actual_path() -> Result<()> {
     use conwu_core::path::{Context, NativeCheck, Nomination, Stage};
-    let mut owner = Profile::create("faketcp")?;
+    let mut owner = Profile::create("phantun")?;
     let peer = Profile::import(&owner.issue(None)?.export()?)?;
     let mut ready = offer(&owner, &peer);
     ready.stage = 3;

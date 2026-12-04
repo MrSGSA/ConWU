@@ -1,13 +1,11 @@
 use super::*;
 use crate::{
     assistance::{RawRoundExpired, raw_collision},
-    native_map::ReflexiveSyns,
-    raw::{CandidateReceiver, ClientObservation, Firewall},
+    raw::{CandidateReceiver, ClientObservation},
     runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, pair_delivery::{CollisionListener, CollisionPath}, rpc, validate_pair_ticket},
     transport::{PINNED_HTTP_TIMEOUT, Pipe},
 };
-use conwu_core::pairing::{Request, Ticket};
-use futures_util::FutureExt;
+use conwu_core::{code::raw_tcp_mode, pairing::{Request, Ticket}};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -56,21 +54,9 @@ fn role_wait(round_remaining: Duration) -> Duration {
 
 fn collision_capable(mode: &str, state: &Value, locally_disabled: bool) -> bool {
     !locally_disabled && state[raw_collision::DISABLED] != true
-        && (matches!(mode, "mimic" | "phantun") || raw_collision::enabled(state))
+        && raw_tcp_mode(mode)
 }
 
-#[test]
-fn newly_supported_raw_modes_require_a_negotiated_collision() {
-    for mode in ["faketcp", "tcpraw"] {
-        let mut state = serde_json::json!({"Mode":mode,"RawPairRoles":1,"ProbeHash":"bound"});
-        assert!(!collision_capable(mode, &state, false));
-        state[raw_collision::CAPABILITY] = serde_json::json!(1);
-        assert!(collision_capable(mode, &state, false));
-        assert!(!collision_capable(mode, &state, true));
-        state[raw_collision::DISABLED] = serde_json::json!(true);
-        assert!(!collision_capable(mode, &state, false));
-    }
-}
 
 impl Engine {
     pub(super) async fn raw_first_pair_host(
@@ -146,22 +132,6 @@ impl Engine {
                 trace.stage("collision_old_lease_drift_ignored");
                 true
             }, async { Ok(()) }, |_| async {
-                let mut reflexive = match side {
-                    Participant::Guest(_, observed, _) => observed.native_mapping().and_then(|mapping| {
-                        match mapping.reflexive_syns(peer) {
-                            Ok(syns) => {
-                                trace.stage("reflexive_receiver_ready");
-                                Some(syns)
-                            }
-                            Err(error) => {
-                                trace.stage("reflexive_receiver_unavailable");
-                                trace.error(&error);
-                                None
-                            }
-                        }
-                    }),
-                    Participant::Host(_) => None,
-                };
                 trace.stage("warmup");
                 let (local_mapping, local_hint) = if collision_capable {
                     entry.triage_profile(path, stun_servers, stop, &trace,
@@ -190,7 +160,7 @@ impl Engine {
                 };
                 let wants_sender = estimate.as_ref().is_some_and(|e| e.raw_pair_sender(path));
                 let sender_ready = match side {
-                    Participant::Guest(_, observed, _) if mode != "faketcp" => {
+                    Participant::Guest(_, observed, _) => {
                         match observed.first_pair_receiver(self, mode, peer, wants_sender).await {
                             Ok(ready) => receiver = ready,
                             Err(error) => {
@@ -203,8 +173,6 @@ impl Engine {
                         }
                         receiver.as_ref().is_some_and(|r| r.control.confirms_syn)
                     }
-                    Participant::Guest(_, observed, _) => observed.native_mapping().is_some(),
-                    Participant::Host(_) if mode == "faketcp" => self.faketcp_receiver(path.local.port()).is_ok(),
                     Participant::Host(_) => self.raw_controls.lock().unwrap().get(&(mode.into(), path.local.port()))
                         .is_some_and(|c| c.source == SocketAddr::V4(path.local) && c.confirms_syn),
                 };
@@ -246,7 +214,7 @@ impl Engine {
                                 peer, request, stop, 0, true, async { Ok(vec![peer]) }).await.map(Some)
                         }
                         (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
-                            vec![peer], request, stop, &trace, 0, reflexive.as_mut()).await.map(Some),
+                            vec![peer], request, stop, &trace, 0).await.map(Some),
                     }};
                     let registered = time::timeout_at(prediction_deadline, registered).await
                         .unwrap_or_else(|_| Err(RawRoundExpired.into()));
@@ -292,7 +260,7 @@ impl Engine {
                         } else { None };
                         scoped.as_ref().unwrap_or(&session).first_pair_attempt(self, side, state, mode, &entry,
                             estimate.as_ref(), &plan, burst, !matches!(&dual, DualAttempt::Normal),
-                            attempt, receiver.as_mut(), reflexive.as_mut()).await
+                            attempt, receiver.as_mut()).await
                     };
                     match time::timeout_at(deadline, step).await {
                         Ok(Ok(Some(joined))) => return Ok(Some((joined, None))),
@@ -374,7 +342,6 @@ impl Engine {
         enum Carrier {
             Sprayer(crate::raw::Control),
             Opener(CandidateReceiver),
-            FakeTcp,
         }
         let Signal::Room { state, slot, .. } = session.signal else {
             anyhow::bail!("首配碰撞需要协调房间");
@@ -395,9 +362,7 @@ impl Engine {
             lease.host_opener.store(!is_sprayer && matches!(side, Participant::Host(_)), Ordering::Relaxed);
             ensure!(!is_sprayer || !lease.port_changed.load(Ordering::Relaxed), raw_collision::Reason::EndpointChanging.expired());
             // Start the potentially slow helper before advertising readiness.
-            let carrier = if mode == "faketcp" {
-                Carrier::FakeTcp
-            } else if is_sprayer {
+            let carrier = if is_sprayer {
                 let control = match side {
                     Participant::Host(_) => self.raw_controls.lock().unwrap()
                         .get(&(mode.into(), path.local.port())).cloned().context("主机缺少同源碰撞接收器")?,
@@ -436,33 +401,7 @@ impl Engine {
                 text: format!("{mode} 一维分层随机网格碰撞第 {}/{} 轮开始（角色：{}） round={} collision={sub_round}",
                     idx + 1, rounds.len(), if is_sprayer { "EIM 喷射端" } else { "EDM 开洞端" }, session.round),
             });
-            if let Carrier::FakeTcp = carrier {
-                use super::fake_collision::FakeMatch;
-                if is_sprayer {
-                    tokio::select! {
-                        _ = stop.cancelled() => return Ok(None),
-                        _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
-                    }
-                }
-                match session.fake_pair_batch(self, side, state, collision, is_sprayer, peer_hint,
-                    &feedback, subround_end()).await?
-                {
-                    Some(FakeMatch::Guest(joined)) => {
-                        feedback.connected();
-                        trace.stage("collision_ticket_handoff");
-                        trace.close("ticket_handoff");
-                        return Ok(Some((joined, Some(collision))));
-                    }
-                    Some(FakeMatch::Host) => {
-                        feedback.connected();
-                        trace.stage("collision_host_carrier_retained");
-                        trace.close("listener_handoff");
-                        return Ok(None);
-                    }
-                    Some(FakeMatch::Member) => unreachable!(),
-                    None => {}
-                }
-            } else if let Carrier::Sprayer(control) = carrier {
+            if let Carrier::Sprayer(control) = carrier {
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(None),
                     _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
@@ -628,7 +567,8 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
     let running = super::tests::install_peer_with_listener(&host, profile, true, "tcp").await?;
     let id = running.config.read().unwrap().id.clone();
     let room = Host::new("建网端", None)?;
-    let local_stun = ["192.0.2.42:3478".to_owned()];
+    let host_stun = ["192.0.2.42:3478".to_owned()];
+    Arc::make_mut(&mut running.config.write().unwrap()).settings.tcp_stun = host_stun.to_vec();
     let host_endpoint: SocketAddr = "198.51.100.1:45000".parse()?;
     let guest_endpoint: SocketAddr = "192.0.2.1:45001".parse()?;
     let target = DirectCode { endpoint: host_endpoint, mode: mode.into(), room: room.ticket.code.clone(), punch: true, coordinator: true };
@@ -726,7 +666,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
                 assert_eq!(id, guest_id);
                 assert_eq!(profile.pair.mode, mode);
                 assert_eq!(settings.path_selection, format!("{mode}-only"));
-                assert_eq!(settings.tcp_stun, local_stun);
+                assert_eq!(settings.tcp_stun, host_stun);
                 let mut config = running.config.read().unwrap().as_ref().clone();
                 config.id = id.clone();
                 config.created_here = false;
@@ -747,7 +687,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
             guest.engine.finish_guest_pair(GuestPair {
                 id: &guest_id, target: &target, key: &key, node_private: &guest_private, rejoin_digest: None,
                 coordinated: true, collision: Some(path), stream_peer: None, observation: None,
-                stun_override: Some(&local_stun), stop: &probe_stop,
+                stop: &probe_stop,
             }, pipe, ticket).await
         };
         let (_, peer, ()) = tokio::try_join!(approve, install, finish)?;
@@ -783,27 +723,17 @@ impl Session<'_> {
         &self, engine: &Arc<Engine>, side: Participant<'_>, state: &Value, mode: &str,
         entry: &CachedEgress, estimate: Option<&Estimate>, plan: &SenderPlan, burst: bool, dual: bool, attempt: usize,
         receiver: Option<&mut CandidateReceiver>,
-        reflexive: Option<&mut ReflexiveSyns>,
     ) -> Result<Option<Joined>> {
         let peer = SocketAddr::V4(self.target);
         let trace = &self.trace;
-        let guest = match side { Participant::Guest(_, observed, _) => Some(observed), _ => None };
-        let fake = guest.and_then(ClientObservation::native_mapping);
-        let mut native_pipe = None;
         let mut punch_targets = !burst;
         let targets = if burst {
-            let mut attachment = None;
-            let mut guard = None;
-            if let Some(mapping) = fake {
-                guard = Some(Firewall::open(mode, false, self.path.local.into(), peer)?);
-                attachment = Some(mapping.prepare_worker(peer, true, false, true, Some(self.round)).await?);
-            }
             let punch = RawPunch {
-                mode, path: self.path, peer, client: guest.is_some(), fake: fake.map(Arc::as_ref),
-                control: receiver.as_ref().map(|r| &r.control), member: false, dual,
+                mode, path: self.path, peer,
+                control: receiver.as_ref().map(|r| &r.control), dual,
                 trace, attempt, stop: self.stop,
             };
-            let mut ports = match punch.candidates_on(engine, entry, estimate, self.path.mapped.port(), attachment.clone()).await {
+            let mut ports = match punch.candidates(engine, entry, estimate, self.path.mapped.port()).await {
                 Ok((ports, _)) => ports,
                 Err(error) if error.is::<ExitChanged>() => return Err(error),
                 Err(error) => { trace.error(&error); trace.stage("anchors_failed"); Vec::new() }
@@ -814,9 +744,6 @@ impl Session<'_> {
             self.signal(plan.can_burst, plan.role_hint,
                 Some(PredictionOffer { attempt: attempt as u8, ports }), None).await?;
             trace.stage("offer_published");
-            if let (Some(mapping), Some(worker)) = (fake, attachment) {
-                native_pipe = Some(mapping.leased_candidate_pipe(peer, worker, guard, self.stop).await?);
-            }
             vec![peer]
         } else {
             let mut offer = self.first_pair_offer(plan, attempt).await?
@@ -849,30 +776,13 @@ impl Session<'_> {
                 Ok(None)
             }
             Participant::Guest(_, observed, request) => {
-                let selected = if let Some(mut pipe) = native_pipe {
-                    let exchange = async move {
-                        let ticket = rpc(&mut pipe, &mut request.clone(), self.stop).await.map_err(|error| {
-                            if error.downcast_ref::<std::io::Error>().is_some_and(|e|
-                                matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe))
-                            { error.context(FirstContact::NoReply { mode: mode.into(), prediction: true }) } else { error }
-                        })?.ticket.context("主机未返回配对票据")?;
-                        validate_pair_ticket(&ticket, Some(state))?;
-                        Ok((pipe, ticket, peer))
-                    };
-                    if let Some(syns) = reflexive {
-                        let observed = engine.join_raw_candidates(observed, mode, state, peer, Vec::new(),
-                            request, self.stop, trace, attempt, Some(syns));
-                        futures_util::future::select_ok([exchange.boxed(), observed.boxed()]).await?.0
-                    } else {
-                        exchange.await?
-                    }
-                } else if let Some(prepared) = receiver {
+                let selected = if let Some(prepared) = receiver {
                     let mut lease = None; // The enclosing StunLease::during owns the observation.
                     engine.join_receiver_candidates(prepared, trace, &mut lease, state, peer, request, self.stop,
                         attempt, punch_targets, async { Ok(targets) }).await?
                 } else {
                     engine.join_raw_candidates(observed, mode, state, peer, targets, request, self.stop,
-                        trace, attempt, reflexive).await?
+                        trace, attempt).await?
                 };
                 trace.outer_path(OuterPath::read(selected.2));
                 trace.close("ticket_handoff");
@@ -901,7 +811,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
     let hash = "A".repeat(64);
     let state = serde_json::json!({
         "Room":"123456", "HostRoom":"234567", "Token":"B".repeat(64), "Commitment":"C".repeat(64),
-        "Mode":"faketcp", "RawPairRoles":1, "ProbeHash":hash, "Round":round,
+        "Mode":"phantun", "RawPairRoles":1, "ProbeHash":hash, "Round":round,
         "HostEndpoint":host, "GuestEndpoint":guest, "Expires":conwu_core::unix_seconds()+120,
     });
     let mut response = state.clone();
@@ -927,7 +837,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         let client = Client::open(&format!("http://{endpoint}/"), "", false).await?;
         let observation = tokio::sync::Mutex::new(None);
         let session = Session {
-            trace: Trace::new(round, "first_pair", "guest", "faketcp"), components: std::path::Path::new(""),
+            trace: Trace::new(round, "first_pair", "guest", "phantun"), components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state: &state, slot: 1, supports_dual: false },
             round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
             observation: &observation, target: "127.0.0.1:43000".parse()?, stop: &stop,

@@ -321,10 +321,6 @@ impl Reconnect {
         self.collision_peer_boot = peer_boot;
     }
 
-    pub(super) fn collision_active(&self) -> bool {
-        self.collision_peer_boot.is_some()
-    }
-
     pub(super) fn complete(&mut self, round: Uuid, request: &CancellationToken, outcome: RoundOutcome) {
         if request.is_cancelled() || self.round != Some(round) { return; }
         self.finished = Some(round);
@@ -474,7 +470,8 @@ mod tests {
                 assert_eq!(state.raw_source_port(&settings, "phantun", endpoint.parse()?)?, settings.source_port);
             }
         }
-        for mode in ["mimic", "faketcp", "tcpraw"] {
+        {
+            let mode = "mimic";
             for _ in 0..2 {
                 assert_eq!(state.raw_source_port(&settings, mode, public)?, settings.source_port);
             }
@@ -670,31 +667,30 @@ mod tests {
 
     #[tokio::test]
     async fn native_anchor_failure_and_empty_offer_use_the_same_short_then_capped_backoff() {
-        for mode in ["tcp", "https"] {
-            let (mut sender, mut dialer) = (Reconnect::default(), Reconnect::default());
-            for expected in [2, 4, 4, 8, 15, 15] {
-                let round = Uuid::new_v4();
-                for (side, role, reason) in [
-                    (&mut sender, "burst", "anchors_failed"), (&mut dialer, "dial", "empty_offer"),
-                ] {
-                    let (request, _) = side.report();
-                    assert!(side.begin(round, None, &request));
-                    let trace = Trace::new(round, "reconnect", role, mode);
-                    trace.attempt(0, role);
-                    if role == "burst" { trace.stage("middle_abandoned_after_anchors"); }
-                    trace.close(reason);
-                    assert!(trace.native_sampling_failed());
-                    side.complete(round, &request, RoundOutcome::NativeResample);
-                    assert_eq!(side.report().1, Some(round));
-                    assert_eq!(side.failures, 0);
-                    assert!(side.delay() <= Duration::from_secs(expected));
-                    assert!(side.delay() >= Duration::from_millis(expected * 1000 - 250));
-                    assert_eq!(side.fast_native_poll().is_some(), expected <= 4);
-                    assert!(!side.begin(Uuid::new_v4(), None, &request));
-                    side.due = Instant::now();
-                    assert_eq!(side.take_fast_native_poll(), expected <= 4);
-                    assert!(!side.take_fast_native_poll());
-                }
+        let mode = "tcp";
+        let (mut sender, mut dialer) = (Reconnect::default(), Reconnect::default());
+        for expected in [2, 4, 4, 8, 15, 15] {
+            let round = Uuid::new_v4();
+            for (side, role, reason) in [
+                (&mut sender, "burst", "anchors_failed"), (&mut dialer, "dial", "empty_offer"),
+            ] {
+                let (request, _) = side.report();
+                assert!(side.begin(round, None, &request));
+                let trace = Trace::new(round, "reconnect", role, mode);
+                trace.attempt(0, role);
+                if role == "burst" { trace.stage("middle_abandoned_after_anchors"); }
+                trace.close(reason);
+                assert!(trace.native_sampling_failed());
+                side.complete(round, &request, RoundOutcome::NativeResample);
+                assert_eq!(side.report().1, Some(round));
+                assert_eq!(side.failures, 0);
+                assert!(side.delay() <= Duration::from_secs(expected));
+                assert!(side.delay() >= Duration::from_millis(expected * 1000 - 250));
+                assert_eq!(side.fast_native_poll().is_some(), expected <= 4);
+                assert!(!side.begin(Uuid::new_v4(), None, &request));
+                side.due = Instant::now();
+                assert_eq!(side.take_fast_native_poll(), expected <= 4);
+                assert!(!side.take_fast_native_poll());
             }
         }
     }

@@ -34,7 +34,7 @@ try{
  $file=Join-Path $repo ('out/phantun-native/'+$target+'/release/conwu-phantun'+$(if($Platform -eq 'Windows'){'.exe'}else{''}))
  if(-not(Test-Path -LiteralPath $file)){throw 'Phantun output is missing.'}
  $raw=Join-Path (Split-Path -Parent $file) ('conwu-raw'+$(if($Platform -eq 'Windows'){'.exe'}else{''}))
- if(-not(Test-Path -LiteralPath $raw)){throw 'Optional Mimic/TCPRAW output is missing.'}
+ if(-not(Test-Path -LiteralPath $raw)){throw 'Mimic output is missing.'}
  Write-Output $file
 }finally{
  Pop-Location

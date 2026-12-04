@@ -68,11 +68,11 @@ async fn configuration_capacity_is_recoverable_and_reserves_pending_joins() -> R
         coordinator: false,
     };
     let joined = cmd(&app, json!({"method":"network","network":{
-        "action":"join-compact","code":code.issue()?,"name":"预留设置名额","tcpStun":["192.0.2.42:3478"]
+        "action":"join-compact","code":code.issue()?,"name":"预留设置名额"
     }})).await?;
     let id = joined["status"]["selectedNetworkId"].as_str().context("缺少申请编号")?;
     assert_eq!(app.db.read().unwrap().networks.iter().find(|network| network.id == id)
-        .unwrap().settings.tcp_stun, ["192.0.2.42:3478"]);
+        .unwrap().settings.tcp_stun, model::default_tcp_stun());
     assert_eq!(app.status("")["aggregate"]["networkCount"], 0);
     let error = cmd(&app, copy.clone()).await.unwrap_err().to_string();
     assert!(error.contains("设置数量超过限制"), "{error}");
@@ -592,69 +592,64 @@ async fn create_with_entry(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn approved_pair_uses_its_stream_when_no_new_connection_can_open() -> Result<()> {
     rustls::crypto::ring::default_provider().install_default().ok();
-    for mode in ["tcp", "https"] {
-        let host = app().await?;
-        let guest = app().await?;
-        let ip = local_ip()?;
-        let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0)).await?;
-        let id = create_with_entry(&host, "单连接配对", mode, false, Some(listener.local_addr()?)).await?;
-        let port = host.engine.current(&id).context("主机网络未启动")?
-            .config.read().unwrap().settings.listen_port;
-        let forward = tokio::spawn(async move {
-            let (mut client, _) = listener.accept().await?;
-            // The advertised endpoint serves just the original pairing socket.
-            drop(listener);
-            let mut server = tokio::net::TcpStream::connect(SocketAddr::new(ip, port)).await?;
-            tokio::io::copy_bidirectional(&mut client, &mut server).await
-        });
+    let mode = "tcp";
+    let host = app().await?;
+    let guest = app().await?;
+    let ip = local_ip()?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0)).await?;
+    let id = create_with_entry(&host, "单连接配对", mode, false, Some(listener.local_addr()?)).await?;
+    let port = host.engine.current(&id).context("主机网络未启动")?
+        .config.read().unwrap().settings.listen_port;
+    let forward = tokio::spawn(async move {
+        let (mut client, _) = listener.accept().await?;
+        // The advertised endpoint serves just the original pairing socket.
+        drop(listener);
+        let mut server = tokio::net::TcpStream::connect(SocketAddr::new(ip, port)).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut server).await
+    });
 
-        cmd(&host, json!({"method":"network","networkId":id,"network":{"action":"invite-compact"}})).await?;
-        let code = host.engine.pairing(&id)["code"].clone();
-        let joined = cmd(&guest, json!({"method":"network","network":{"action":"join-compact","code":code}})).await?;
-        let guest_id = joined["status"]["selectedNetworkId"].as_str().context("缺少从机网络编号")?;
-        wait("配对校验码", || host.engine.pairing(&id)["verification"].as_str().is_some_and(|s| s.len() == 6)).await?;
-        let pair = host.engine.pairing(&id);
-        cmd(&host, json!({"method":"network","networkId":id,"network":{
-            "action":"approve","candidate":pair["candidate"],"verification":pair["verification"]
-        }})).await?;
-        wait("已批准网络安装", || guest.engine.current(guest_id).is_some()).await?;
-        let a = host.engine.current(&id).unwrap();
-        let b = guest.engine.current(guest_id).unwrap();
-        wait("原配对连接完成双向路径验证", || {
-            a.metrics.read().unwrap().connected && b.metrics.read().unwrap().connected
-        }).await?;
-        assert!(!forward.is_finished(), "组网必须继续使用唯一的配对连接");
-        guest.engine.cancel_guest(guest_id);
+    cmd(&host, json!({"method":"network","networkId":id,"network":{"action":"invite-compact"}})).await?;
+    let code = host.engine.pairing(&id)["code"].clone();
+    let joined = cmd(&guest, json!({"method":"network","network":{"action":"join-compact","code":code}})).await?;
+    let guest_id = joined["status"]["selectedNetworkId"].as_str().context("缺少从机网络编号")?;
+    wait("配对校验码", || host.engine.pairing(&id)["verification"].as_str().is_some_and(|s| s.len() == 6)).await?;
+    let pair = host.engine.pairing(&id);
+    cmd(&host, json!({"method":"network","networkId":id,"network":{
+        "action":"approve","candidate":pair["candidate"],"verification":pair["verification"]
+    }})).await?;
+    wait("已批准网络安装", || guest.engine.current(guest_id).is_some()).await?;
+    let a = host.engine.current(&id).unwrap();
+    let b = guest.engine.current(guest_id).unwrap();
+    wait("原配对连接完成双向路径验证", || {
+        a.metrics.read().unwrap().connected && b.metrics.read().unwrap().connected
+    }).await?;
+    assert!(!forward.is_finished(), "组网必须继续使用唯一的配对连接");
+    guest.engine.cancel_guest(guest_id);
 
-        let ip_a = a.config.read().unwrap().profile.as_ref().unwrap().local_ip()?;
-        let ip_b = b.config.read().unwrap().profile.as_ref().unwrap().local_ip()?;
-        let outbound = packet(ip_a, ip_b, 0x70);
-        let inbound = packet(ip_b, ip_a, 0x71);
-        a.memory.as_ref().unwrap().inject(outbound.clone())?;
-        b.memory.as_ref().unwrap().inject(inbound.clone())?;
-        wait("原配对连接双向收发业务包", || {
-            a.metrics.read().unwrap().received > 0 && b.metrics.read().unwrap().received > 0
-        }).await?;
-        assert_eq!(a.memory.as_ref().unwrap().drain(), [inbound]);
-        assert_eq!(b.memory.as_ref().unwrap().drain(), [outbound]);
-        guest.engine.shutdown().await?;
-        host.engine.shutdown().await?;
-        let _ = tokio::time::timeout(Duration::from_secs(3), forward).await??;
-    }
+    let ip_a = a.config.read().unwrap().profile.as_ref().unwrap().local_ip()?;
+    let ip_b = b.config.read().unwrap().profile.as_ref().unwrap().local_ip()?;
+    let outbound = packet(ip_a, ip_b, 0x70);
+    let inbound = packet(ip_b, ip_a, 0x71);
+    a.memory.as_ref().unwrap().inject(outbound.clone())?;
+    b.memory.as_ref().unwrap().inject(inbound.clone())?;
+    wait("原配对连接双向收发业务包", || {
+        a.metrics.read().unwrap().received > 0 && b.metrics.read().unwrap().received > 0
+    }).await?;
+    assert_eq!(a.memory.as_ref().unwrap().drain(), [inbound]);
+    assert_eq!(b.memory.as_ref().unwrap().drain(), [outbound]);
+    guest.engine.shutdown().await?;
+    host.engine.shutdown().await?;
+    let _ = tokio::time::timeout(Duration::from_secs(3), forward).await??;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn desktop_pairing_and_packets_over_tcp_and_https() -> Result<()> {
+async fn desktop_pairing_and_packets_over_tcp() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
-    for (mode, lanes) in [
-        ("tcp", false),
-        ("https", false),
-        ("tcp", true),
-        ("https", true),
-    ] {
+    let mode = "tcp";
+    for lanes in [false, true] {
         let mut host = app().await?;
         let mut guest = app().await?;
         let hid = create(&host, "独立主网络", mode, lanes).await?;
@@ -1041,78 +1036,66 @@ fn malformed_inputs_do_not_become_endpoints() {
 async fn coordinated_stream_keeps_the_observed_ip_and_port_across_target_routes() -> Result<()> {
     rustls::crypto::ring::default_provider().install_default().ok();
     let host = app().await?;
-    for mode in ["tcp", "https"] {
-        let reflector = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let retained = transport::tcp_open_from(reflector.local_addr()?, "127.0.0.2:0".parse()?).await?;
-        let local = retained.local_addr()?;
-        let (_reflection, reflected_source) = reflector.accept().await?;
-        ensure!(reflected_source == local, "观察连接必须保留实际源地址");
-        let listening = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let destination = listening.local_addr()?;
-        ensure!(discovery::local_route(destination)? != local.ip(), "夹具必须覆盖观察源与目标默认选路不同的情况");
-        let stop = tokio_util::sync::CancellationToken::new();
-        let incoming = async {
-            let (socket, source) = listening.accept().await?;
-            ensure!(source == local, "协调探测必须同时复用观察时的源 IP 和端口");
-            transport::client_socket(mode, socket, &host.engine.identity.pin, false, &stop).await
-        };
-        let outgoing = transport::connect_role_from(mode, destination, "", local, false, &host.engine.identity, &stop);
-        let (mut peer, mut server) = tokio::try_join!(incoming, outgoing)?;
-        server.tx.send(vec![37; 1028]).await?;
-        ensure!(tokio::time::timeout(Duration::from_secs(2), peer.rx.recv()).await? == Some(vec![37; 1028]), "同源反向建连必须交付完整报文");
-        peer.tx.send(vec![53; 1028]).await?;
-        ensure!(tokio::time::timeout(Duration::from_secs(2), server.rx.recv()).await? == Some(vec![53; 1028]), "同源通道必须双向可用");
-        stop.cancel();
-    }
+    let reflector = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let retained = transport::tcp_open_from(reflector.local_addr()?, "127.0.0.2:0".parse()?).await?;
+    let local = retained.local_addr()?;
+    let (_reflection, reflected_source) = reflector.accept().await?;
+    ensure!(reflected_source == local, "观察连接必须保留实际源地址");
+    let listening = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let destination = listening.local_addr()?;
+    ensure!(discovery::local_route(destination)? != local.ip(), "夹具必须覆盖观察源与目标默认选路不同的情况");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let incoming = async {
+        let (socket, source) = listening.accept().await?;
+        ensure!(source == local, "协调探测必须同时复用观察时的源 IP 和端口");
+        transport::socket_pipe(socket, &stop)
+    };
+    let outgoing = transport::connect_from(destination, local, &stop);
+    let (mut peer, mut server) = tokio::try_join!(incoming, outgoing)?;
+    server.tx.send(vec![37; 1028]).await?;
+    ensure!(tokio::time::timeout(Duration::from_secs(2), peer.rx.recv()).await? == Some(vec![37; 1028]), "同源反向建连必须交付完整报文");
+    peer.tx.send(vec![53; 1028]).await?;
+    ensure!(tokio::time::timeout(Duration::from_secs(2), server.rx.recv()).await? == Some(vec![53; 1028]), "同源通道必须双向可用");
+    stop.cancel();
     host.engine.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn same_port_reverse_tcp_and_tls_roles() -> Result<()> {
+async fn same_port_reverse_tcp_roles() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
-    for mode in ["tcp", "https"] {
-        let host = app().await?;
-        let listening = transport::listener(0, false).await?;
-        let source = transport::listener(0, false).await?;
-        let port = source.local_addr()?.port();
-        let destination = SocketAddr::new(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            listening.local_addr()?.port(),
-        );
-        let stop = tokio_util::sync::CancellationToken::new();
-        let incoming = async {
-            let (socket, remote) = listening.accept().await?;
-            ensure!(remote.port() == port, "出站必须复用映射源端口");
-            transport::client_socket(mode, socket, &host.engine.identity.pin, false, &stop).await
-        };
-        let outgoing = transport::connect_role(
-            mode,
-            destination,
-            "",
-            port,
-            false,
-            &host.engine.identity,
-            &stop,
-        );
-        let (mut peer, mut server) = tokio::try_join!(incoming, outgoing)?;
-        server.tx.send(vec![37; 1028]).await?;
-        ensure!(
-            tokio::time::timeout(Duration::from_secs(2), peer.rx.recv()).await?
-                == Some(vec![37; 1028]),
-            "反向建立的传输应正确收发"
-        );
-        peer.tx.send(vec![53; 1028]).await?;
-        ensure!(
-            tokio::time::timeout(Duration::from_secs(2), server.rx.recv()).await?
-                == Some(vec![53; 1028]),
-            "反向传输应双向可用"
-        );
-        stop.cancel();
-        host.engine.shutdown().await?;
-    }
+    let host = app().await?;
+    let listening = transport::listener(0, false).await?;
+    let source = transport::listener(0, false).await?;
+    let port = source.local_addr()?.port();
+    let destination = SocketAddr::new(
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        listening.local_addr()?.port(),
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    let incoming = async {
+        let (socket, remote) = listening.accept().await?;
+        ensure!(remote.port() == port, "出站必须复用映射源端口");
+        transport::socket_pipe(socket, &stop)
+    };
+    let outgoing = transport::connect_on_port(destination, port, &stop);
+    let (mut peer, mut server) = tokio::try_join!(incoming, outgoing)?;
+    server.tx.send(vec![37; 1028]).await?;
+    ensure!(
+        tokio::time::timeout(Duration::from_secs(2), peer.rx.recv()).await?
+            == Some(vec![37; 1028]),
+        "反向建立的传输应正确收发"
+    );
+    peer.tx.send(vec![53; 1028]).await?;
+    ensure!(
+        tokio::time::timeout(Duration::from_secs(2), server.rx.recv()).await?
+            == Some(vec![53; 1028]),
+        "反向传输应双向可用"
+    );
+    stop.cancel();
+    host.engine.shutdown().await?;
     Ok(())
 }
 #[test]
@@ -1542,69 +1525,5 @@ fn update_cleanup_cannot_escape_the_owned_directory() -> Result<()> {
         );
     }
     ensure!(std::fs::read(sentinel)? == b"keep", "边界外文件须原样保留");
-    Ok(())
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "development oracle required; creates only isolated PFX fixture"]
-fn legacy_https_pfx_import_preserves_approved_identity() -> Result<()> {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
-    let oracle = std::env::var("CONWU_DOTNET_ORACLE")?;
-    let mut process = Command::new("dotnet")
-        .arg(oracle)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    process
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"op\":\"tls-fixture\"}\n")?;
-    let output = process.wait_with_output()?;
-    ensure!(output.status.success(), "开发对照程序未生成 fixture");
-    let reply: Value = serde_json::from_slice(&output.stdout)?;
-    ensure!(reply["ok"] == true, "PFX fixture 未创建");
-    let fixture = &reply["result"];
-    let base = project().join("out/lab").join(conwu_core::id());
-    let legacy = store::Store::open(&base.join("legacy"))?;
-    let target = store::Store::open(&base.join("rust"))?;
-    let node = conwu_core::crypto::new_private()?;
-    let mut profile = conwu_core::identity::Profile::create_for_device("https", &node, None)?;
-    profile.pair.transport_key_pin = Some(
-        fixture["pin"]
-            .as_str()
-            .context("fixture pin missing")?
-            .into(),
-    );
-    let settings = model::Settings {
-        path_selection: "https-only".into(),
-        ..Default::default()
-    };
-    let bytes = serde_json::to_vec(
-        &json!({"DeviceName":"TLS 迁移实验","NodeSigningPrivate":node,"Mesh":profile,"SavedNetworkSettings":settings,"Enabled":true}),
-    )?;
-    let bytes = store::dpapi(&bytes, true, b"StreamLink-profile-v2")?;
-    legacy.write("profile.dpapi", &bytes, false)?;
-    let protected = store::dpapi(
-        &serde_json::to_vec(&fixture["pfx"])?,
-        true,
-        b"ConWU-private-document-v1",
-    )?;
-    legacy.write("stream-tls.protected", &protected, false)?;
-    migration::import(&legacy.root, &target)?;
-    let restored = transport::TlsIdentity::load(&target)?;
-    ensure!(
-        restored.pin == fixture["pin"],
-        "导入应保留已批准的 TLS SPKI"
-    );
-    ensure!(
-        std::fs::read(legacy.root.join("stream-tls.protected"))? == protected,
-        "导入不能改写旧 PFX"
-    );
     Ok(())
 }

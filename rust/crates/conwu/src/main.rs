@@ -26,8 +26,6 @@ mod maintenance;
 mod managed;
 mod migration;
 mod model;
-mod native;
-mod native_map;
 mod pkarr;
 mod projection;
 mod platform;

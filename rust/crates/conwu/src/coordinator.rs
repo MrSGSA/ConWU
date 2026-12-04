@@ -579,7 +579,7 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
             get(move |Query(query): Query<HashMap<String,String>>| { let instance=health_instance.clone(); async move {
                 let challenge = query.get("challenge").filter(|s| s.len()==32 && s.bytes().all(|b|b.is_ascii_hexdigit())).cloned().unwrap_or_default();
                 let mut reply = axum::Json(
-                    json!({"ok":true,"mesh":true,"pairwise":true,"version":crate::model::VERSION,"meshProtocol":4,"pairNetworks":1,"nodeIdentity":1,"integratedCoordinator":1,"meshWatch":1,"meshTraversal":1,"punchAssist":1,"punchTcpStun":1,"punchModes":["faketcp","phantun","mimic","tcpraw","tcp","https"],"tcpAssist":1,"traversal":1,"nativeAbi":1,"relay":false,"instanceId":instance,"challenge":challenge}),
+                    json!({"ok":true,"mesh":true,"pairwise":true,"version":crate::model::VERSION,"meshProtocol":4,"pairNetworks":1,"nodeIdentity":1,"integratedCoordinator":1,"meshWatch":1,"meshTraversal":1,"punchAssist":1,"punchTcpStun":1,"punchModes":["phantun","mimic","tcp"],"tcpAssist":1,"traversal":1,"relay":false,"instanceId":instance,"challenge":challenge}),
                 ).into_response();
                 reply.headers_mut().insert("Cache-Control", "no-store".parse().unwrap());
                 reply

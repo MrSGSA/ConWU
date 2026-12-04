@@ -1,7 +1,6 @@
 pub(crate) mod diagnostics;
 mod hops;
 mod native_collision;
-mod fake_collision;
 pub(super) mod wire;
 mod raw_member;
 mod raw_first_pair;
@@ -61,8 +60,6 @@ const SYMMETRIC_SAMPLE_WAIT: Duration = Duration::from_millis(2200);
 const RAW_TAIL_DELAY: Duration = Duration::from_millis(4);
 const RAW_MEMBER_OFFER_WAIT: Duration = Duration::from_secs(6);
 const RAW_MEMBER_WINDOW: Duration = Duration::from_secs(8);
-const FAKETCP_MEMBER_WINDOW: Duration = Duration::from_secs(12);
-pub(super) const FAKETCP_MESH_WAIT: Duration = Duration::from_secs(4);
 const MIMIC_NO_PROGRESS: Duration = Duration::from_secs(7);
 const DUAL_FORECAST_WAIT: Duration = Duration::from_millis(3500);
 const DUAL_DRIFT_INTERVAL: Duration = Duration::from_millis(150);
@@ -101,9 +98,9 @@ impl RawMemberTiming {
                 publish: Duration::from_secs(4), mesh: Duration::from_secs(4),
             },
             _ => Self {
-                round: if mode == "faketcp" { FAKETCP_MEMBER_WINDOW } else { RAW_MEMBER_WINDOW },
+                round: RAW_MEMBER_WINDOW,
                 offer: RAW_MEMBER_OFFER_WAIT, publish: PUBLISH_WAIT,
-                mesh: if mode == "faketcp" { FAKETCP_MESH_WAIT } else { super::RAW_CANDIDATE_WAIT },
+                mesh: super::RAW_CANDIDATE_WAIT,
             },
         }
     }
@@ -1394,7 +1391,6 @@ impl Session<'_> {
         hint: Option<&PortHint>,
     ) -> Result<bool> {
         let mode = n.settings.mode()?;
-        let estimate = estimate.filter(|entry| mode != "faketcp" || entry.raw_pair_sender(self.path));
         let plan = tokio::select! {
             _ = self.stop.cancelled() => return Ok(false),
             plan = self.plan(estimate, PLAN_WAIT) => plan?,
@@ -1415,7 +1411,6 @@ impl Session<'_> {
             let _mimic_events = isolated.filter(|_| mode == "mimic").map(|receiver| raw_member::AttemptLog::new(
                 &receiver.control, self.target.into(), &self.trace, attempt,
             ));
-            let mut fresh = None;
             let mut target = self.target;
             let operation = async {
                 let dual = self.prepare_dual(&plan, sending, attempt).await?;
@@ -1426,14 +1421,8 @@ impl Session<'_> {
                 let aligned = !matches!(&dual, DualAttempt::Normal);
                 if let DualAttempt::Burst(anticipated) = &dual { target = *anticipated; }
                 if sending {
-                // The router may retain the previous member tuple even after the
-                // local receiver and helper have been replaced. Use a distinct
-                // STUN-bound sender port so the middle SYN allocates a new mapping.
-                if mode == "faketcp" {
-                    self.trace.stage("prepare_fresh_sender");
-                    fresh = Some(engine.faketcp_receiver(self.path.local.port())?.fresh_sender(engine).await?);
-                }
-                let mut recovery = if mode != "faketcp" && isolated.is_none() && let Some(observed) =
+                // A failed helper receipt can require a new same-source lease.
+                let mut recovery = if isolated.is_none() && let Some(observed) =
                     running.raw_sender_recovery.replacement(self.path, self.target.into()).await? {
                     self.trace.stage("prepare_fresh_sender");
                     let path = ObservedPath::new(observed.local, observed.mapped, observed.observer).context("无有效的恢复发送端映射")?;
@@ -1444,43 +1433,18 @@ impl Session<'_> {
                     Some((path, observed, receiver)) => (Some((*path, observed.tcp_observation())), Some(receiver)),
                     None => (None, None),
                 };
-                let (path, observation) = if let Some(mapping) = &fresh {
-                    let mapped = mapping.mapped();
-                    if mapped.ip() != IpAddr::V4(*self.path.mapped.ip()) { return Err(ExitChanged.into()); }
-                    let observer = mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
-                    let path = ObservedPath::new(mapping.local, mapped, observer)
-                        .context("FakeTCP 新发送端未取得公网映射")?;
-                    (path, mapping.observation())
-                } else { replacement.unwrap_or((self.path, self.observation)) };
+                let (path, observation) = replacement.unwrap_or((self.path, self.observation));
                 let control = isolated.map(|receiver| &receiver.control)
                     .or_else(|| receiver.as_ref().map(|receiver| &receiver.control)).cloned();
                 if isolated.is_some() {
                     self.trace.stage("prepare_fresh_sender");
                 }
-                let _capture = (mode == "faketcp").then(|| wire::Watch::open(
-                    self.components, path.local, *self.target.ip(),
-                    wire::PeerPorts::Burst(target.port()), &self.trace, attempt,
-                )).flatten();
-                let punch = RawPunch { mode, path, peer: target.into(), client: false, fake: fresh.as_deref(),
-                    control: control.as_ref(), member: true, dual: aligned, trace: &self.trace, attempt, stop: self.stop };
+                let punch = RawPunch { mode, path, peer: target.into(),
+                    control: control.as_ref(), dual: aligned, trace: &self.trace, attempt, stop: self.stop };
                 StunLease::during(observation, path.addresses(), next,
                     |status| self.trace.stun_lease(status), async { Ok(()) }, |_| async {
-                        let sample = async {
-                            let registered = path.mapped.port();
-                            let worker = match &fresh {
-                                Some(mapping) => Some(mapping.prepare_temporary_sender(target.into()).await?),
-                                None => None,
-                            };
-                            let first = punch.candidates_on(engine, entry, estimate, registered, worker).await;
-                            if !aligned && mode == "tcpraw" && (matches!(&first, Ok((_, false)))
-                                || first.as_ref().is_err_and(|error| error.is::<MissingFirstAnchor>()))
-                            {
-                                self.trace.stage("resample_anchors");
-                                return punch.candidates(engine, entry, estimate, registered).await;
-                            }
-                            first
-                        };
-                        let sampled = time::timeout(RAW_MEMBER_OFFER_WAIT, sample).await;
+                        let sampled = time::timeout(RAW_MEMBER_OFFER_WAIT,
+                            punch.candidates(engine, entry, estimate, path.mapped.port())).await;
                         let mut ports = match sampled {
                             Ok(Ok((ports, true))) => ports,
                             Ok(Ok((_, false))) => { self.trace.stage("anchors_incomplete"); Vec::new() },
@@ -1521,8 +1485,6 @@ impl Session<'_> {
                                 receiver.wait_bridge().await;
                             }
                         }
-                        // FakeTCP's burst worker is already the server for this round.
-                        // A normal dial could replace it with a worker in another role.
                         if let Some(receiver) = isolated {
                             receiver.control.punch(target.into(), &running.member_greeting(n.profile.as_ref().unwrap())?).await?;
                             if mode == "mimic" && attempt + 1 == attempts {
@@ -1534,8 +1496,7 @@ impl Session<'_> {
                                     }
                                 });
                             }
-                        } else if mode != "faketcp"
-                            && let Ok(Some(dial)) = engine.dial_reserved(&n.id, target.into(), running).await
+                        } else if let Ok(Some(dial)) = engine.dial_reserved(&n.id, target.into(), running).await
                         {
                             let authenticated = dial.authenticate_until(running, self.stop, next).await;
                             return Ok(authenticated || member_link_verified(running, None));
@@ -1574,25 +1535,6 @@ impl Session<'_> {
                     Ok(false)
                 }),
             };
-            if let Some(mapping) = fresh {
-                let route = if matches!(outcome, Ok(true)) && !self.stop.is_cancelled() {
-                    let target = SocketAddr::V4(target);
-                    running.peer.lock().unwrap().as_ref().and_then(|peer| {
-                        peer.routes.values().find(|route| {
-                            route.verified && route.endpoint == target && !route.cancel.is_cancelled()
-                        }).map(|route| route.cancel.clone())
-                    })
-                } else { None };
-                if let Some(route) = route {
-                    running.raw_reconnect_workers.spawn(async move {
-                        tokio::select! { _ = route.cancelled() => {}, _ = mapping.cancel.cancelled() => {} }
-                        mapping.finish().await;
-                    });
-                } else {
-                    mapping.finish().await;
-                    self.trace.stage("temporary_sender_stopped");
-                }
-            }
             if self.stop.is_cancelled() { return Ok(false); }
             match outcome {
                 Ok(true) => return Ok(true),
@@ -1633,11 +1575,6 @@ impl Session<'_> {
                 if let Some(receiver) = isolated {
                     let greeting = running.member_greeting(profile)?;
                     receiver.control.punch(peer, &greeting).await?;
-                } else if network.settings.mode()? == "faketcp" {
-                    let mapping = engine.faketcp_receiver(self.path.local.port())?;
-                    ensure!(mapping.local == SocketAddr::V4(self.path.local), "FakeTCP 同源接收器已改变");
-                    let greeting = running.member_greeting(profile)?;
-                    mapping.punch_registered(peer, !network.created_here, &greeting).await?;
                 } else if let Some(dial) = engine.dial_reserved(&network.id, peer, running).await? {
                     return Ok(dial.authenticate_until(running, self.stop, deadline).await);
                 }
@@ -1671,13 +1608,6 @@ impl Session<'_> {
         use futures_util::StreamExt;
 
         let mode = network.settings.mode()?;
-        let fake = (mode == "faketcp")
-            .then(|| engine.faketcp_receiver(self.path.local.port())).transpose()?;
-        let fake = fake.as_ref();
-        let _capture = fake.and_then(|_| wire::Watch::open(
-            self.components, self.path.local, *self.target.ip(),
-            wire::PeerPorts::Candidates(&ports), &self.trace, attempt,
-        ));
         let last_mimic_candidate = Mutex::new(None);
         let last_mimic_start = &last_mimic_candidate;
         let candidates = ports.into_iter().map(|port| SocketAddrV4::new(*self.target.ip(), port).into());
@@ -1689,16 +1619,6 @@ impl Session<'_> {
             }
             let deadline = time::Instant::now() + super::RAW_CANDIDATE_HELPER_WAIT;
             let open = async {
-                if let Some(mapping) = fake {
-                    let pipe = mapping.member_candidate_pipe(target, &running.cancel).await?;
-                    let guard = pipe.cancel.clone().drop_guard();
-                    let server = engine.clone();
-                    let id = network.id.clone();
-                    engine.tracker.spawn(async move {
-                        server.serve(pipe, "faketcp".into(), target, Some(id)).await;
-                    });
-                    return Ok((Some(guard), None));
-                }
                 if let Some(receiver) = isolated {
                     let control = &receiver.control;
                     // A peer's first SYN can establish this tuple before its candidate is scheduled.
@@ -1714,13 +1634,13 @@ impl Session<'_> {
                     }
                     let greeting = running.member_greeting(network.profile.as_ref().unwrap())?;
                     control.punch(target, &greeting).await?;
-                    return Ok((None, None));
+                    return Ok(None);
                 }
-                engine.dial_reserved(&network.id, target, running).await.map(|dial| (None, dial))
+                engine.dial_reserved(&network.id, target, running).await
             };
             match time::timeout_at(deadline, open).await {
-                Ok(Ok((guard, dial))) => {
-                    let started = guard.is_some() || dial.is_some();
+                Ok(Ok(dial)) => {
+                    let started = dial.is_some();
                     if started {
                         self.trace.socket(attempt, self.path.local.into(), target, "bridge_ready", None);
                     }
@@ -1734,7 +1654,6 @@ impl Session<'_> {
                         let stage = if ready { "mesh_verified" } else { "mesh_deadline" };
                         self.trace.socket(attempt, self.path.local.into(), target, stage, None);
                     }
-                    if ready && let Some(guard) = guard { guard.disarm(); }
                     ready
                 }
                 Ok(Err(error)) => {
@@ -1990,14 +1909,8 @@ impl Engine {
                 .then(|| ObservedPath::new(local, mapped, observer))
                 .flatten()
         };
-        let path = if mode == "faketcp" {
-            self.fake_mappings.read().unwrap().get(&n.settings.listen_port)
-                .filter(|m| !m.cancel.is_cancelled())
-                .and_then(|m| for_listener(m.local, m.observed_endpoint()?, m.observer?))
-        } else {
-            (*running.observed_tcp.read().unwrap()).into_iter().chain(observation.filter(|_| state["HostAckV1"] != 1))
-                .find_map(|p| for_listener(p.local, p.mapped, p.observer))
-        };
+        let path = (*running.observed_tcp.read().unwrap()).into_iter().chain(observation.filter(|_| state["HostAckV1"] != 1))
+            .find_map(|p| for_listener(p.local, p.mapped, p.observer));
         if raw_pair_roles(state) {
             let Some(path) = path.filter(|p| SocketAddr::V4(p.mapped) == report) else {
                 self.pair_log("WARN", format!("首配主机 round={round} stage=host_endpoint_drift registered_port={} observed_port={:?}",
@@ -2005,8 +1918,7 @@ impl Engine {
                 running.refresh.notify_one();
                 anyhow::bail!("主机同源端点漂移，已请求刷新观测并重新协调");
             };
-            let mapping = (mode == "faketcp").then(|| self.faketcp_receiver(path.local.port())).transpose()?;
-            let observation = mapping.as_ref().map_or(&running.tcp_observation, |m| m.observation());
+            let observation = &running.tcp_observation;
             self.raw_first_pair_host(id, mode, path, observation, client, state, round, peer, &n.settings.tcp_stun, stop).await?;
             return Ok(());
         }
@@ -2037,12 +1949,10 @@ impl Engine {
             let trace = &log.trace;
             let prediction = match path {
                 Some(path) => {
-                    let mapping = (mode == "faketcp").then(|| self.fake_mappings.read().unwrap()
-                        .get(&path.local.port()).cloned()).flatten();
-                    let observation = mapping.as_ref().map_or(&running.tcp_observation, |mapping| mapping.observation());
+                    let observation = &running.tcp_observation;
                     StunLease::during(observation, path.addresses(), time::Instant::now() + Duration::from_secs(3),
                         |status| trace.stun_lease(status), async { Ok(()) }, |_| self.raw_host_candidates(RawPunch {
-                            mode, path, peer, client: false, fake: None, control: None, member: false, dual: false, trace, attempt: 0, stop,
+                            mode, path, peer, control: None, dual: false, trace, attempt: 0, stop,
                         }, report.port())).await
                 }
                 None => Err(anyhow::anyhow!("当前监听端口缺少同源 TCP STUN 观测")),
@@ -2315,11 +2225,6 @@ impl Engine {
             return Ok(false);
         }
         let mode = network.settings.mode()?;
-        let fake = if mode == "faketcp" {
-            Some(self.fake_mappings.read().unwrap().get(&path.local.port())
-                .filter(|mapping| mapping.local == SocketAddr::V4(path.local) && !mapping.cancel.is_cancelled())
-                .cloned().context("FakeTCP 同源接收器已变化")?)
-        } else { None };
         trace.stage("check_egress");
         let egress = Egress::read(path).await.inspect_err(|e| { trace.error(e); trace.close("egress_failed"); })?;
         let entry = self.tcp_prediction.entry(egress);
@@ -2334,7 +2239,7 @@ impl Engine {
             plan_hash: (network.settings.tcp_stun.len() == 1).then(|| ProbePlan::new(&profile.pair.mode, path.observer.into()).hash()).transpose()?,
             mapping_kind: None, local_port_hint: None,
             path,
-            observation: fake.as_ref().map_or(&running.tcp_observation, |mapping| mapping.observation()),
+            observation: &running.tcp_observation,
             target,
             stop: &stop,
         };
@@ -2397,9 +2302,6 @@ impl Engine {
             biased;
             reason = cancelled => {
                 stop.cancel();
-                if mode == "faketcp" && let Err(error) = operation.await {
-                    trace.error(&error);
-                }
                 trace.close(reason);
                 return Ok(false);
             }
@@ -2433,13 +2335,12 @@ impl Engine {
                 && current.profile.as_ref().and_then(remote_member).as_ref() == Some(peer),
             "TCP 预测期间网络设置已改变"
         );
-        let profile = current.profile.as_ref().context("TCP 预测成员身份缺失")?;
         let mode = current.settings.mode()?.to_owned();
         let endpoint = stream.peer_addr()?;
-        if let Some(l) = &log { l.trace.stage(if mode == "https" { "tls_handshake" } else { "tcp_transport" }); }
+        if let Some(l) = &log { l.trace.stage("tcp_transport"); }
         let pipe = tokio::select! {
             _ = running.cancel.cancelled() => return Ok(()),
-            result = transport::socket_role(&mode, stream, profile.pair.transport_key_pin.as_deref().unwrap_or(""), !current.created_here, &self.identity, &running.cancel) => result.inspect_err(|e| if let Some(l) = &log { l.trace.error(e); l.trace.close("transport_failed"); })?,
+            result = async { transport::socket_pipe(stream, &running.cancel) } => result.inspect_err(|e| if let Some(l) = &log { l.trace.error(e); l.trace.close("transport_failed"); })?,
         };
         let engine = self.clone();
         let id = current.id.clone();
@@ -2454,10 +2355,6 @@ pub(super) fn watch_fallback(components: &std::path::Path, local: SocketAddr, pe
     wire::Watch::open(components, local, *peer.ip(), wire::PeerPorts::Candidates(ports), trace, 0)
 }
 
-enum RawProbe {
-    Fake(crate::native::ArmedSyn),
-    Carrier(crate::raw::Control),
-}
 
 #[derive(Debug)]
 struct MissingSynReceipt;
@@ -2470,26 +2367,12 @@ impl std::fmt::Display for MissingSynReceipt {
 
 impl std::error::Error for MissingSynReceipt {}
 
-async fn submit_faketcp_burst<A>(
-    first: impl FnOnce() -> A,
-    middle: impl std::future::Future<Output = Result<u64>>,
-    last: impl FnOnce() -> A,
-) -> Result<(A, u64, A)> {
-    let first = first();
-    let middle = middle.await.context("未确认 FakeTCP 发出 TCP SYN")?;
-    let last = last();
-    Ok((first, middle, last))
-}
-
 #[derive(Clone, Copy)]
 struct RawPunch<'a> {
     mode: &'a str,
     path: ObservedPath,
     peer: SocketAddr,
-    client: bool,
-    fake: Option<&'a crate::native_map::Mapping>,
     control: Option<&'a crate::raw::Control>,
-    member: bool,
     dual: bool,
     trace: &'a Trace,
     attempt: usize,
@@ -2500,36 +2383,13 @@ impl RawPunch<'_> {
     async fn candidates(&self, engine: &Engine, egress: &CachedEgress,
         estimate: Option<&Estimate>, registered: u16,
     ) -> Result<(Vec<u16>, bool)> {
-        self.candidates_on(engine, egress, estimate, registered, None).await
-    }
-
-    async fn candidates_on(&self, engine: &Engine, egress: &CachedEgress,
-        estimate: Option<&Estimate>, registered: u16, worker: Option<Arc<crate::native::Attachment>>,
-    ) -> Result<(Vec<u16>, bool)> {
-        let Self { mode, path, peer, client, fake, trace, attempt, stop, .. } = *self;
+        let Self { mode, path, peer, trace, attempt, stop, .. } = *self;
         ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()),
             "对端与 TCP STUN 使用不同的本机出口");
-        let probe = if mode == "faketcp" {
-            let shared;
-            let mapping = if let Some(mapping) = fake {
-                mapping
-            } else {
-                shared = engine.faketcp_receiver(path.local.port())?;
-                &shared
-            };
-            ensure!(mapping.local == SocketAddr::V4(path.local), "FakeTCP 同源接收器已改变");
-            let worker = match worker {
-                Some(worker) => worker,
-                None => mapping.prepare_worker(peer, client, false, true, (!self.member).then(|| trace.round())).await?,
-            };
-            RawProbe::Fake(worker.arm_syn().await?)
-        } else {
-            let control = self.control.cloned().or_else(|| engine.raw_controls.lock().unwrap()
-                .get(&(mode.to_owned(), path.local.port())).cloned())
-                .filter(|control| control.source == SocketAddr::V4(path.local) && control.confirms_syn)
-                .context("未取得支持 SYN 确认的同源承载")?;
-            RawProbe::Carrier(control)
-        };
+        let control = self.control.cloned().or_else(|| engine.raw_controls.lock().unwrap()
+            .get(&(mode.to_owned(), path.local.port())).cloned())
+            .filter(|control| control.source == SocketAddr::V4(path.local) && control.confirms_syn)
+            .context("未取得支持 SYN 确认的同源承载")?;
         trace.stage("anchor_burst");
         let [first, last] = egress.reserve_raw_anchors(path.local, estimate.and_then(|estimate| estimate.pools))
             .inspect_err(|_| trace.stage("adjacent_ports_unavailable"))?;
@@ -2547,42 +2407,30 @@ impl RawPunch<'_> {
             };
             trace.socket(attempt, source.into(), path.observer.into(), stage, io);
         };
-        let (observation, timing) = match probe {
-            RawProbe::Fake(syn) => {
-                let (first, middle_us, last) = submit_faketcp_burst(first, syn.submit(), last).await?;
-                let timing = BurstTiming { first_us: first.submitted_us, middle_us, last_us: last.submitted_us };
-                trace.burst_timing(attempt, timing, None);
-                ensure!(timing.first_us <= timing.middle_us && timing.middle_us <= timing.last_us,
-                    "FakeTCP 三连发的提交时间顺序无效");
-                (observe_anchor_pair(first, last, ports, *path.mapped.ip(), stop, report_anchor).await?, timing)
-            }
-            RawProbe::Carrier(control) => {
-                let first = first();
-                let wait = if self.member && mode == "tcpraw" { Duration::from_secs(2) } else { Duration::from_millis(750) };
-                let middle = control.round_probe(peer, wait, trace.round(), mode == "mimic");
-                tokio::pin!(middle);
-                let sent = tokio::select! {
-                    biased;
-                    result = &mut middle => Some(result),
-                    _ = time::sleep(RAW_TAIL_DELAY) => None,
-                };
-                let last = last();
-                let (first_us, last_us) = (first.submitted_us, last.submitted_us);
-                let middle = async {
-                    match sent { Some(result) => result, None => middle.await }
-                        .context("未确认同源承载发出 TCP SYN")
-                };
-                let (observation, middle_us) = tokio::join!(
-                    observe_anchor_pair(first, last, ports, *path.mapped.ip(), stop, report_anchor), middle,
-                );
-                let observation = observation?;
-                trace.anchors(attempt, observation);
-                let middle_us = if observation.p2.is_some() {
-                    middle_us.context(MissingSynReceipt)?
-                } else { middle_us? };
-                (observation, BurstTiming { first_us, middle_us, last_us })
-            }
+        let first = first();
+        let wait = Duration::from_millis(750);
+        let middle = control.round_probe(peer, wait, trace.round(), mode == "mimic");
+        tokio::pin!(middle);
+        let sent = tokio::select! {
+            biased;
+            result = &mut middle => Some(result),
+            _ = time::sleep(RAW_TAIL_DELAY) => None,
         };
+        let last = last();
+        let (first_us, last_us) = (first.submitted_us, last.submitted_us);
+        let middle = async {
+            match sent { Some(result) => result, None => middle.await }
+                .context("未确认同源承载发出 TCP SYN")
+        };
+        let (observation, middle_us) = tokio::join!(
+            observe_anchor_pair(first, last, ports, *path.mapped.ip(), stop, report_anchor), middle,
+        );
+        let observation = observation?;
+        trace.anchors(attempt, observation);
+        let middle_us = if observation.p2.is_some() {
+            middle_us.context(MissingSynReceipt)?
+        } else { middle_us? };
+        let timing = BurstTiming { first_us, middle_us, last_us };
         let span = estimate.and_then(|e| bracket_stride_span(e.domain, observation, &e.regime));
         trace.anchors(attempt, observation);
         trace.burst_timing(attempt, timing, span);

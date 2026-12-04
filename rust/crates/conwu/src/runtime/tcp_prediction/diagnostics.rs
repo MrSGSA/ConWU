@@ -424,7 +424,7 @@ impl Trace {
     }
     pub(in crate::runtime) fn native_sampling_failed(&self) -> bool {
         let data = self.inner.lock().unwrap();
-        data.flow == "reconnect" && matches!(data.transport.as_str(), "tcp" | "https")
+        data.flow == "reconnect" && data.transport == "tcp"
             && (data.stages_ms.contains_key("middle_abandoned_after_anchors")
                 || data.stages_ms.contains_key("middle_finished_with_failed_anchors") || data.close_reason == "empty_offer")
             && data.attempts.values().all(|attempt| attempt.ordered_ports.is_empty())
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn native_steps_retain_submit_ttl_and_wait_errors_independently() -> io::Result<()> {
         use socket2::{Domain, Socket, Type};
-        let trace = Trace::new(Uuid::new_v4(), "first_pair", "member", "https");
+        let trace = Trace::new(Uuid::new_v4(), "first_pair", "member", "tcp");
         let attempt = ConnectAttempt {
             socket: Socket::new(Domain::IPV4, Type::STREAM, None)?,
             start_error: Some(io::Error::from_raw_os_error(10061)),

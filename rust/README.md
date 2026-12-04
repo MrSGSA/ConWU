@@ -1,10 +1,10 @@
 # ConWU Rust 迁移与替换验收
 
-源码版本为 `1.6.0`。隔离验证见 [VALIDATION.md](VALIDATION.md)，本版改动见 [1.6.0 版本说明](../docs/releases/1.6.0.md)。
+当前开发版为 1.6.3。 [隔离验证](VALIDATION.md)
 
 ConWU 自有核心、后台、配置存储、配对、发现、系统管理和更新逻辑已迁至 Rust，继续使用现有 HTML / CSS / JavaScript 界面。日常运行不启动 .NET；`compat/ConWU.DotnetOracle` 只用于开发时的协议对照。
 
-第三方 FakeTCP C++ 承载、XDP C++ API 适配层、Wintun、WinDivert 和 Microsoft XDP 保留各自实现与许可。Windows Mimic 默认使用 WinDivert 和用户态 Rust 协议处理；XDP 保留为显式开发选项，启动失败会回退 WinDivert。协议栈仍在用户态。
+XDP C++ API 适配层、Wintun、WinDivert 和 Microsoft XDP 保留各自实现与许可。Windows Mimic 默认使用 WinDivert 和用户态 Rust 协议处理；XDP 保留为显式开发选项，启动失败会回退 WinDivert。协议栈仍在用户态。
 
 ## 构建身份
 
@@ -39,20 +39,17 @@ conwu migrate --from <旧资料目录> --data <新的独立目录>
 
 当前公开的双机网络是迁移基线。已退役的直接 UDP、自动协议回退、旧短配对码和多成员治理不重新启用。历史源码中的端口预测、备用路径、UDP 探索等研究开关仍需独立迁移验证；遇到这些启用项会明确拒绝导入。
 
-## 六协议
+## 连接协议
 
 | 协议 | Windows | Linux |
 | --- | --- | --- |
 | TCP | 系统 socket、三连接分流 | 系统 socket、三连接分流 |
-| HTTPS | rustls TLS + WebSocket、三连接分流 | 相同 |
 | Phantun | Rust helper + WinDivert | Rust helper + raw socket |
 | Mimic | Rust helper + WinDivert（XDP 可选实验） | Rust helper + AF_PACKET / raw socket |
-| TCPRAW | 系统 TCP 握手 + Rust helper + WinDivert | 系统 TCP 握手 + Rust helper + raw socket |
-| FakeTCP + HTTP | 独立 udp2raw 原生组件 | 独立 udp2raw 原生组件 |
 
-Windows 使用官方 Wintun 与 WinDivert；默认 Mimic 路径不依赖 XDP 队列。Linux 使用 TUN，原始承载需要 `ip`、`nft` 和 raw socket 权限。TCP / HTTPS 支持 IPv6 外层和 36 位 IPv6 直连码，其余四种承载当前限 IPv4。
+Windows 使用官方 Wintun 与 WinDivert；默认 Mimic 路径不依赖 XDP 队列。Linux 使用 TUN，原始承载需要 `ip`、`nft` 和 raw socket 权限。纯 TCP 支持 36 位 IPv6 直连码。Phantun 和 Mimic 的配对码使用 IPv4。
 
-Mimic 的 WinDivert 路径独立处理入站所有权、窄范围 RST 抑制、同端口 STUN 放行与对端端口学习，不借用 TCPRAW 的监听方式。MSI 不再为默认路径强制安装、检查或重绑 XDP；原驱动和 `install-xdp.ps1` 诊断工具保留。开发时可用 `CONWU_MIMIC_IO=xdp` 选择 XDP 实验，不能把驱动 Running 等同于队列可用。已有入口设置按协议显示地址族范围，出码默认优先 IPv4，TCP / HTTPS 可显式选择 IPv6。
+Mimic 的 WinDivert 路径独立处理入站所有权、窄范围 RST 抑制、同端口 STUN 放行与对端端口学习。MSI 不再为默认路径强制安装、检查或重绑 XDP；原驱动和 `install-xdp.ps1` 诊断工具保留。开发时可用 `CONWU_MIMIC_IO=xdp` 选择 XDP 实验，不能把驱动 Running 等同于队列可用。已有入口设置按协议显示地址族范围，出码默认优先 IPv4，纯 TCP 可显式选择 IPv6。
 
 从 .NET 导入的 Windows 网络继续使用原有网卡所有权作用域、代次记录及类型，以便首次升级失败时原版仍可接回同一虚拟 IP；双方共享排他锁，不能同时运行同一网络。此兼容路径只读取和维护原有的网卡记录，不启动 .NET。
 
@@ -72,7 +69,7 @@ Windows 自带更新成功路径及故障包回退、Linux systemd 更新成功�
 
 ## 开发构建
 
-当前验收使用 Rust 1.95、MSVC / Windows SDK，以及 Linux musl 工具链。原生 FakeTCP 使用 CMake / C++。通用 Cargo 命令：
+当前验收使用 Rust 1.95、MSVC / Windows SDK，以及 Linux musl 工具链。Windows 安装器组件使用 CMake / C++。通用 Cargo 命令：
 
 ```text
 cargo test --locked --manifest-path rust/Cargo.toml --workspace --all-features
@@ -104,10 +101,10 @@ WSL 构建可通过 `CONWU_LINUX_TOOLCHAIN_ROOT`、`CONWU_LINUX_CARGO_HOME`、`C
 
 用户使用日用 UU 会话时，同机不运行重负载构建、NAT 压测或 Wintun 重建。`windows-linux-lab.py` 会先通过 `live_session.py` 只读核对生产 SCM PID、控制管道和当前 UU 流量；有活跃会话或状态读取失败时，在创建测试网卡前退出。不会自动断开用户会话以继续验收。
 
-协调首配和受管重连可在双方协商能力后进行一维端口碰撞。Phantun 和 Mimic 使用原有用户态批次，TCP、HTTPS 与 TCPRAW 用限量、节流的内核连接。FakeTCP 在有限数量的原生工作器间轮转候选，保留通过票据或成员认证的工作器。每个网络均可通过 `disableSymmetricCollision` 关闭碰撞。
+协调首配和受管重连可在双方协商能力后进行一维端口碰撞。Phantun 和 Mimic 使用用户态批次。纯 TCP 使用限量、节流的系统 TCP 连接。每个网络均可通过 `disableSymmetricCollision` 关闭碰撞。
 
 独立 TCP 生日碰撞原型默认关闭。Linux root 可在日用会话空闲时运行 `bash rust/birthday-nat-lab.sh --enabled`，结果保存到 `out/lab/birthday-*`。固定 GitHub 来源、首轮结果和理论边界见 [NAT 穿透实验](../docs/NAT穿透实验.md)。
 
 `python rust/test-web-presentation.py --app <候选程序>` 使用独立内存网卡后台及 Playwright 验证自动刷新下的概览、日志、输入框和弹窗文本选择，以及 IPv4 默认出码和显式 IPv6 出码。需预先安装 Python Playwright 与 Edge；测试不接触日用网络。`--source-assets` 只用于编译前检查工作区界面，正式验收不加此选项，以核对候选程序实际内嵌的界面。
 
-Linux root 可使用 `bash rust/native-nat-lab.sh --app <lab-api 实验程序> --components <原生组件目录> tcp https phantun mimic tcpraw faketcp` 验证双 NAT 协调路径，需要网络与挂载命名空间权限。包装器在独立挂载命名空间内将 `/run` 的命名空间句柄保存在当前仓库，并为本仓库的 `out/tmp-linux` 提供临时 Linux 文件系统，以支持 WSL／NTFS 上的 FakeTCP Unix socket；不会改变其他进程的挂载视图。实验为两端分别建立 SNAT 路由器和只允许 conntrack 回包的入站过滤，协调节点位于第三个独立命名空间；禁用网关映射，检查配对审批、完整双向报文和从机后台重启复连，结束后删除本轮命名空间。合成地址和内存网卡均留在隔离环境，日志、拓扑与防火墙证据写入 `out/lab/native-*`；该夹具不模拟所有目标相关映射或随机端口分配，也不替代校园网实测。
+Linux root 可使用 `bash rust/native-nat-lab.sh --app <lab-api 实验程序> --components <原生组件目录> tcp phantun mimic` 验证双 NAT 协调路径，需要网络与挂载命名空间权限。包装器在独立挂载命名空间内将 `/run` 的命名空间句柄保存在当前仓库，并为本仓库的 `out/tmp-linux` 提供临时 Linux 文件系统；不会改变其他进程的挂载视图。实验为两端分别建立 SNAT 路由器和只允许 conntrack 回包的入站过滤，协调节点位于第三个独立命名空间；禁用网关映射，检查配对审批、完整双向报文和从机后台重启复连，结束后删除本轮命名空间。合成地址和内存网卡均留在隔离环境，日志、拓扑与防火墙证据写入 `out/lab/native-*`；该夹具不模拟所有目标相关映射或随机端口分配，也不替代校园网实测。

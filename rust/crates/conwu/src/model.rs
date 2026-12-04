@@ -72,7 +72,7 @@ impl Default for Settings {
             service: String::new(),
             certificate_pin: String::new(),
             manual_endpoint: String::new(),
-            path_selection: "faketcp-only".into(),
+            path_selection: "phantun-only".into(),
             listen_port: 44680,
             source_port: 44691,
             stream_flow_lanes: false,
@@ -104,8 +104,8 @@ impl Settings {
     pub fn mode(&self) -> Result<&str> {
         let m = self.path_selection.strip_suffix("-only").unwrap_or("");
         ensure!(
-            conwu_core::code::valid_mode(m) && m != "udp",
-            "请选择当前六种固定连接协议"
+            conwu_core::code::valid_mode(m),
+            "请选择 Phantun、Mimic 或 TCP"
         );
         Ok(m)
     }
@@ -495,7 +495,6 @@ pub struct PendingDeparture {
     pub notice: conwu_core::departure::Notice,
     pub owner_key: String,
     pub mode: String,
-    pub pin: String,
     pub entries: Vec<Entry>,
     pub bootstrap: Vec<String>,
     #[serde(default = "default_gateways")]

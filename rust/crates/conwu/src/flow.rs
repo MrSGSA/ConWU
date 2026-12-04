@@ -49,7 +49,6 @@ pub struct Group {
     issued: i64,
     client: bool,
     remote: SocketAddr,
-    pin: String,
     state: Mutex<State>,
     negotiated_flag: AtomicBool,
     active_flag: AtomicBool,
@@ -94,7 +93,7 @@ impl Drop for Locked<'_> {
 }
 impl Group {
     pub fn mode(&self) -> &str {
-        if self.identity.https { "https" } else { "tcp" }
+        "tcp"
     }
     fn lock_state(&self) -> Locked<'_> {
         Locked {
@@ -180,7 +179,6 @@ impl Group {
             issued,
             client,
             remote,
-            pin: pipe.pin.clone(),
             negotiated_flag: AtomicBool::new(false),
             active_flag: AtomicBool::new(false),
             connections: AtomicUsize::new(1),
@@ -364,20 +362,7 @@ impl Group {
     }
     async fn open_aux(self: &Arc<Self>, lane: usize) -> Result<()> {
         let engine = self.engine.upgrade().context("engine stopped")?;
-        let mode = if self.identity.https { "https" } else { "tcp" };
-        let mut pipe = transport::connect_role(
-            mode,
-            self.remote,
-            &self.pin,
-            0,
-            (if self.client {
-                self.identity.client
-            } else {
-                self.identity.server
-            }) != 1,
-            &engine.identity,
-            &self.cancel,
-        )
+        let mut pipe = transport::connect_on_port(self.remote, 0, &self.cancel)
         .await?;
         let request = {
             let s = self.lock_state();

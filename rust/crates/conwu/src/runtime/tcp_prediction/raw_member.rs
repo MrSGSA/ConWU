@@ -149,12 +149,8 @@ impl Session<'_> {
         if !plan.directed {
             self.trace.stage("collision_fallback_after_prediction");
         }
-        let outcome = if network.settings.mode()? == "faketcp" {
-            self.run_fake_member_collision(engine, running, network, channel, &plan, peer_hint.as_ref(), deadline).await
-        } else {
-            self.run_member_collision(engine, running, network, isolated, channel, &plan,
-                peer_hint.as_ref(), deadline).await
-        };
+        let outcome = self.run_member_collision(engine, running, network, isolated, channel, &plan,
+            peer_hint.as_ref(), deadline).await;
         let reason = if self.stop.is_cancelled() {
             Some(Reason::Cancelled)
         } else {
@@ -680,8 +676,8 @@ mod tests {
             trace.attempt(0, "burst");
             {
                 let _events = AttemptLog::new(&control, peer, &trace, 0);
-                let punch = RawPunch { mode: "mimic", path, peer, client: false, fake: None,
-                    control: Some(&control), member: true, dual: false, trace: &trace, attempt: 0, stop: &stop };
+                let punch = RawPunch { mode: "mimic", path, peer,
+                    control: Some(&control), dual: false, trace: &trace, attempt: 0, stop: &stop };
                 let (ports, complete) = punch.candidates(&app.engine, &entry, None, path.mapped.port()).await?;
                 assert!(complete && ports.contains(&path.mapped.port()));
             }
@@ -699,7 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_member_retry_with_new_helper_transfers_authenticated_packets_and_releases_on_cold_stop() -> Result<()> {
-        for mode in ["phantun", "tcpraw"] {
+        for mode in ["phantun", "mimic"] {
             verify_raw_member_retry(mode).await.with_context(|| format!("验证 {mode} 重连数据面"))?;
         }
         Ok(())

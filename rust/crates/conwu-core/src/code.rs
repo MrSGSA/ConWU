@@ -10,19 +10,16 @@ pub struct DirectCode {
     pub coordinator: bool,
 }
 pub fn valid_mode(mode: &str) -> bool {
-    matches!(
-        mode,
-        "faketcp" | "phantun" | "mimic" | "tcpraw" | "tcp" | "https" | "udp"
-    )
-}
-pub fn stream_mode(mode: &str) -> bool {
-    matches!(mode, "tcp" | "https")
-}
-pub fn supports_coordinated_direct_paths(mode: &str) -> bool {
     stream_mode(mode) || raw_tcp_mode(mode)
 }
+pub fn stream_mode(mode: &str) -> bool {
+    mode == "tcp"
+}
+pub fn supports_coordinated_direct_paths(mode: &str) -> bool {
+    valid_mode(mode)
+}
 pub fn raw_tcp_mode(mode: &str) -> bool {
-    matches!(mode, "faketcp" | "phantun" | "mimic" | "tcpraw")
+    matches!(mode, "phantun" | "mimic")
 }
 pub fn valid_endpoint(e: &SocketAddr) -> bool {
     if e.port() == 0 {
@@ -107,29 +104,18 @@ impl DirectCode {
                 && self.room.bytes().all(|b| b.is_ascii_digit()),
             "invalid direct-code endpoint or room"
         );
-        let header = match self.mode.as_str() {
-            "faketcp" => 2,
-            "udp" => 3,
-            "tcp" => 4,
-            "https" => 5,
-            "phantun" => 6,
-            "mimic" => 7,
-            "tcpraw" => 8,
+        let (header, coordinated) = match self.mode.as_str() {
+            "tcp" => (4, 14),
+            "phantun" => (6, 12),
+            "mimic" => (7, 10),
             _ => anyhow::bail!("unknown carrier"),
         };
         let mut out = vec![];
         match self.endpoint.ip() {
             IpAddr::V4(ip) => {
                 let h = if self.coordinator {
-                    ensure!(!self.punch && self.mode != "udp", "invalid assistance mode");
-                    match header {
-                        2 => 11,
-                        4 => 14,
-                        5 => 15,
-                        6 => 12,
-                        7 => 10,
-                        _ => 13,
-                    }
+                    ensure!(!self.punch, "invalid assistance mode");
+                    coordinated
                 } else if self.punch {
                     ensure!(
                         header == 7,
@@ -145,7 +131,7 @@ impl DirectCode {
             IpAddr::V6(ip) => {
                 ensure!(
                     stream_mode(&self.mode) && !self.punch && !self.coordinator,
-                    "IPv6 direct code requires TCP/HTTPS without IPv4 assistance flags"
+                    "IPv6 direct code requires TCP without IPv4 assistance flags"
                 );
                 bits(1, 4, &mut out);
                 bits(header, 4, &mut out);
@@ -205,27 +191,19 @@ impl DirectCode {
         let header = take(&value, &mut at, 4) as u8;
         let (mode, address, punch, coordinator) = if value.len() == 180 {
             ensure!(header == 1, "unsupported IPv6 code version");
-            let mode = take(&value, &mut at, 4);
-            ensure!(matches!(mode, 4 | 5), "unsupported IPv6 carrier");
+            ensure!(take(&value, &mut at, 4) == 4, "unsupported IPv6 carrier");
             (
-                if mode == 4 { "tcp" } else { "https" },
+                "tcp",
                 IpAddr::V6((take(&value, &mut at, 128) as u128).into()),
                 false,
                 false,
             )
         } else {
-            ensure!(
-                (2..=15).contains(&header),
-                "unsupported direct-code version"
-            );
             let mode = match header {
-                2 | 11 => "faketcp",
-                3 => "udp",
                 4 | 14 => "tcp",
-                5 | 15 => "https",
                 6 | 12 => "phantun",
                 7 | 9 | 10 => "mimic",
-                _ => "tcpraw",
+                _ => anyhow::bail!("unsupported direct-code carrier"),
             };
             (
                 mode,
@@ -256,12 +234,9 @@ mod tests {
     #[test]
     fn wire_vectors() {
         for (endpoint, mode, text) in [
-            ("203.0.113.10:42000", "faketcp", "5JR0-E45A-840Y-4G12"),
-            (
-                "[2606:4700:4700::1111]:443",
-                "https",
-                "2MK0-CHR0-8W00-0000-0000-0000-248G-3ERY-4G2V",
-            ),
+            ("203.0.113.10:42000", "phantun", "DJR0-E45A-840Y-4G1R"),
+            ("203.0.113.10:42000", "mimic", "FJR0-E45A-840Y-4G5X"),
+            ("[2606:4700:4700::1111]:443", "tcp", "2GK0-CHR0-8W00-0000-0000-0000-248G-3ERY-4G1Z"),
         ] {
             let c = DirectCode {
                 endpoint: endpoint.parse().unwrap(),
@@ -276,8 +251,20 @@ mod tests {
     }
 
     #[test]
+    fn retired_codes_are_rejected() {
+        assert!(DirectCode::import("5JR0-E45A-840Y-4G12").is_err());
+        assert!(DirectCode::import("7JR0-E45A-840Y-4G57").is_err());
+        assert!(DirectCode::import("BJR0-E45A-840Y-4G5G").is_err());
+        assert!(DirectCode::import("HJR0-E45A-840Y-4G0V").is_err());
+        assert!(DirectCode::import("QJR0-E45A-840Y-4G4K").is_err());
+        assert!(DirectCode::import("VJR0-E45A-840Y-4G44").is_err());
+        assert!(DirectCode::import("ZJR0-E45A-840Y-4G49").is_err());
+        assert!(DirectCode::import("2MK0-CHR0-8W00-0000-0000-0000-248G-3ERY-4G2V").is_err());
+    }
+
+    #[test]
     fn locator_only_room_keeps_sixteen_symbols() -> Result<()> {
-        for mode in ["tcp", "https", "phantun", "faketcp", "mimic", "tcpraw"] {
+        for mode in ["tcp", "phantun", "mimic"] {
             let code = DirectCode { endpoint: "0.0.0.0:1145".parse()?, mode: mode.into(),
                 room: "123456".into(), punch: false, coordinator: true };
             let text = code.issue()?;

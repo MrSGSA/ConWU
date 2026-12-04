@@ -948,10 +948,10 @@ mod tests {
 
     #[test]
     fn video_datagrams_follow_packet_carriers() {
-        for mode in ["faketcp", "phantun", "mimic", "tcpraw", "udp"] {
+        for mode in ["phantun", "mimic"] {
             assert!(supports_video_datagrams(mode), "{mode}");
         }
-        for mode in ["tcp", "https", "unknown"] {
+        for mode in ["tcp", "unknown"] {
             assert!(!supports_video_datagrams(mode), "{mode}");
         }
     }

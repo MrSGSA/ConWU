@@ -21,10 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 PRODUCT = "{2B716DCB-5CD7-4EEC-91E4-749BC09027A1}"
 VERSION = tomllib.loads((ROOT / "rust/Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
 OUTPUT = ROOT / "out/rust-experiment"
-SOURCE_INPUTS = ["rust", "transport", "third-party", "tests", "scripts", "src", "installer", "packaging",
-                 ".cargo/config.toml", "CMakeLists.txt", "LICENSE", "README.md", "docs",
-                 "Directory.Build.props", "Directory.Build.targets", "global.json", "NuGet.Config",
-                 "ConWU.sln", "ConWU.slnx", "StreamLink.sln"]
+SOURCE_INPUTS = ["rust", "transport", "third-party", "tests", "scripts", "src/ConWU.App/Assets",
+                 "src/ConWU.Web/wwwroot", "installer", "packaging", ".cargo/config.toml",
+                 "CMakeLists.txt", "LICENSE", "README.md", "docs"]
+LEGACY_SOURCE_INPUTS = ("rust/compat/", "tests/ConWU.MobileTests/", "scripts/Build-Android.ps1",
+                        "scripts/Test-AndroidClient.py")
 PROJECTION_ASSETS = {
     "sunshine": (
         "Sunshine-Windows-AMD64-lite.zip",
@@ -83,6 +84,8 @@ def sources():
     result = subprocess.run(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', *SOURCE_INPUTS],
                             cwd=ROOT, capture_output=True, check=True)
     for name in sorted(set(result.stdout.decode('utf-8').split('\0')) - {''}):
+        if name.startswith(LEGACY_SOURCE_INPUTS):
+            continue
         item = ROOT / name
         if not item.is_file():
             continue
@@ -90,6 +93,15 @@ def sources():
             continue
         files[name] = (read(item), 0o755 if item.suffix == ".sh" else 0o644)
     return files
+
+
+def build_info(path, *arguments):
+    command = [str(path)]
+    if os.name == 'nt' and path.suffix != '.exe':
+        path = path.resolve()
+        command = ['wsl', '-d', 'ArchLinux', '-u', 'root', '--',
+                   '/mnt/' + path.drive[0].lower() + path.as_posix()[2:]]
+    return json.loads(subprocess.check_output(command + list(arguments), text=True, encoding='utf-8'))
 
 
 def dependencies(platform, linux_target, include_desktop, projection, projection_cargo_home):
@@ -268,12 +280,8 @@ def main():
     executable = "conwu.exe" if args.platform == "windows" else "conwu"
     target_dir = args.target_directory or ROOT / ("out/rust-target" if args.platform == "windows" else "out/rust-target-linux")
     app = (args.app or target_dir / "release" / executable).resolve()
-    command = [str(app)]
-    if args.platform == 'linux' and os.name == 'nt':
-        command = ['wsl', '-d', 'ArchLinux', '-u', 'root', '--', '/mnt/' + app.drive[0].lower() + app.as_posix()[2:]]
-    if args.validation_instance:
-        command += ['--validation-instance', args.validation_instance]
-    info = json.loads(subprocess.check_output(command + ['build-info'], text=True, encoding='utf-8'))
+    identity_args = ['--validation-instance', args.validation_instance] if args.validation_instance else []
+    info = build_info(app, *identity_args, 'build-info')
     if info['version'] != release_version or info['product'] != product or info['labApi'] or info['production'] != args.production:
         raise ValueError('Executable build identity/features do not match this package')
     if args.production and not info['localInstall']:
@@ -297,13 +305,17 @@ def main():
         files['install.py'] = (read(ROOT / 'rust/install-linux.py'), 0o644)
         files['uninstall.sh'] = (read(ROOT / 'rust/uninstall-linux.sh'), 0o755)
     native_dir = args.component_root or ROOT / ("out/native" if args.platform == "windows" else "out/rust-components-linux-musl")
-    for name in ("conwu-raw", "conwu-phantun", "udp2raw-native"):
+    for name in ("conwu-raw", "conwu-phantun"):
         basename = name + (".exe" if args.platform == "windows" else "")
-        directory = target_dir / "release" if args.platform == "windows" and name != "udp2raw-native" else native_dir
-        files[component_prefix + basename] = (read(directory / basename), 0o755)
+        directory = target_dir / "release" if args.platform == "windows" else native_dir
+        worker = directory / basename
+        payload = read(worker)
+        if name == "conwu-raw" and build_info(worker, "--conwu-info").get("carriers") != ["mimic-v1-zero-padding"]:
+            raise ValueError("The conwu-raw helper must support only Mimic")
+        files[component_prefix + basename] = (payload, 0o755)
     if args.platform == 'linux':
         subprocess.run(['python', str(ROOT / 'rust/verify-linux-static.py'), str(app)] +
-            [str(native_dir / name) for name in ('conwu-raw', 'conwu-phantun', 'udp2raw-native')], check=True)
+            [str(native_dir / name) for name in ('conwu-raw', 'conwu-phantun')], check=True)
     if args.platform == "windows":
         dlls = {
             "wintun.dll": "wintun/bin/amd64/wintun.dll",
@@ -324,12 +336,9 @@ def main():
         files[component_prefix + 'install-xdp.ps1'] = (b'\xef\xbb\xbf' + read(ROOT / 'rust/install-xdp.ps1'), 0o644)
     licenses = {
         "LICENSE": "LICENSE",
-        "udp2raw-LICENSE.md": "transport/udp2raw/LICENSE.md",
-        "libev-LICENSE": "transport/udp2raw/libev/LICENSE",
         "Phantun-LICENSE-MIT": "transport/phantun/LICENSE-MIT",
         "Phantun-LICENSE-APACHE": "transport/phantun/LICENSE-APACHE",
         "Mimic-GPL-2.0": "transport/phantun/conwu-raw/LICENSE",
-        "TCPRAW-LICENSE": "transport/phantun/conwu-raw/TCPRAW-LICENSE",
         "XDP-SDK-LICENSE": "transport/phantun/conwu-raw/native/xdp-sdk/LICENSE",
         "Wintun-LICENSE": "third-party/wintun/LICENSE.txt",
         "WinDivert-LICENSE": "third-party/windivert/LICENSE",

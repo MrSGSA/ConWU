@@ -37,10 +37,9 @@ def wait(label, condition, timeout=45):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('modes', nargs='*', choices=['tcp', 'https', 'mimic', 'phantun', 'tcpraw', 'faketcp'])
+    parser.add_argument('modes', nargs='*', choices=['tcp', 'mimic', 'phantun'])
     parser.add_argument('--dependency-root', type=Path, default=ROOT.parent / 'ConWU-Converged/out/dependency-cache')
     parser.add_argument('--restart', action='store_true')
-    parser.add_argument('--managed', action='store_true', help='Require the signed SLF1/SLN1 path; test builds only')
     parser.add_argument('--assisted', action='store_true', help='Require the same-source coordinated pairing branch; test builds only')
     parser.add_argument('--app', type=Path, default=ROOT / 'out/rust-target/debug/conwu.exe')
     parser.add_argument('--raw-app', type=Path, default=ROOT / 'out/rust-target/release/conwu-raw.exe')
@@ -48,16 +47,11 @@ def main():
     parser.add_argument('--public-fixture', action='store_true', help='Temporary documentation-address aliases on the owned WSL virtual link')
     parser.add_argument('--wsl-mtu', type=int, choices=[1500], help='Temporarily set the owned WSL test path to standard Ethernet MTU, then restore it')
     args = parser.parse_args()
-    if args.managed:
-        args.public_fixture = True
-        args.modes = args.modes or ['faketcp']
-        if any(mode != 'faketcp' for mode in args.modes):
-            raise ValueError('The forced managed SLF1/SLN1 gate applies to FakeTCP')
     if os.name != 'nt':
         raise RuntimeError('Run this gate on Windows with the ArchLinux WSL distribution')
     from live_session import require_idle
     require_idle()
-    if args.managed or args.assisted:
+    if args.assisted:
         for command in ([str(args.app), 'build-info'], ['wsl', '-d', 'ArchLinux', '-u', 'root', '--', args.linux_app, 'build-info']):
             if not json.loads(subprocess.check_output(command, text=True))['labApi']:
                 raise ValueError('Forced coverage requires explicit lab-api builds on both sides')
@@ -70,17 +64,15 @@ def main():
     candidates = {
         'conwu-raw.exe': args.raw_app,
         'conwu-phantun.exe': ROOT / 'out/rust-target/release/conwu-phantun.exe',
-        'udp2raw-native.exe': ROOT / 'out/native/udp2raw-native.exe',
         'wintun.dll': args.dependency_root / 'wintun/bin/amd64/wintun.dll',
         'WinDivert.dll': args.dependency_root / 'WinDivert-2.2.2-A/x64/WinDivert.dll',
         'WinDivert64.sys': args.dependency_root / 'WinDivert-2.2.2-A/x64/WinDivert64.sys',
         'xdpapi.dll': args.dependency_root / 'xdp-1.4.0/unpacked/runtime/native/xdpapi.dll',
     }
-    modes = args.modes or ['tcp', 'https', 'phantun', 'mimic', 'tcpraw', 'faketcp']
+    modes = args.modes or ['tcp', 'phantun', 'mimic']
     for name, source in candidates.items():
-        if name=='conwu-raw.exe' and not any(m in ('mimic','tcpraw') for m in modes): continue
+        if name=='conwu-raw.exe' and 'mimic' not in modes: continue
         if name=='conwu-phantun.exe' and 'phantun' not in modes: continue
-        if name=='udp2raw-native.exe' and 'faketcp' not in modes: continue
         if name=='xdpapi.dll' and os.environ.get('CONWU_MIMIC_IO')!='xdp': continue
         if source.is_symlink() or not source.is_file():
             raise ValueError('Missing/linked component: ' + str(source))
@@ -98,8 +90,6 @@ def main():
     executable = folder / 'conwu-lab.exe'
     shutil.copyfile(args.app, executable)
     linux_environment = []
-    if args.managed:
-        linux_environment.append('CONWU_LAB_FORCE_MANAGED=1')
     commands = [
         [str(executable), 'run', '--data', str(folder / 'windows'), '--components', str(components), '--no-open', '--no-tray'],
         ['wsl', '-d', 'ArchLinux', '-u', 'root', '--', 'env', *linux_environment, args.linux_app, 'run',
@@ -161,8 +151,6 @@ try {
         log = (folder / ('process-' + str(index) + '.log')).open('ab')
         logs.append(log)
         environment = os.environ.copy()
-        if args.managed:
-            environment['CONWU_LAB_FORCE_MANAGED'] = '1'
         if args.assisted and index == 0:
             environment['CONWU_LAB_FORCE_ASSISTANCE'] = '1'
         processes[index] = subprocess.Popen(commands[index], stdout=log, stderr=log, env=environment,
@@ -220,24 +208,24 @@ try {
                 'eth0', 'mtu', str(args.wsl_mtu)], check=True, capture_output=True)
         start(0)
         start(1)
-        if args.assisted or args.managed:
+        if args.assisted:
             rpc(1, {'method': 'save-settings', 'settingsBatch': {'device': {'settings': {'coordinator': {'enabled': True, 'listenUrl': 'https://0.0.0.0:1145'}}}}})
             pin = rpc(1, {'method': '_status'})['status']['coordinator']['certificatePin']
-        for offset, mode in enumerate(args.modes or ['tcp', 'https', 'phantun', 'mimic', 'tcpraw', 'faketcp']):
+        for offset, mode in enumerate(args.modes or ['tcp', 'phantun', 'mimic']):
             begin = time.monotonic()
             listen = 48900 + offset * 10
             settings = rpc(1, {'method': '_status'})['status']['networkDefaults']
             settings.update(pathSelection=mode + '-only', connectionSource='existing', discoveryMode='existing',
                             listenPort=listen, sourcePort=listen + 1,
                             existingEntries=[{'peerSlot': 0, 'source': linux_ip + ':' + str(listen)}])
-            if args.assisted or args.managed:
+            if args.assisted:
                 settings.update(connectionSource='custom', discoveryMode='coordinator', service='https://' + linux_ip + ':1145', certificatePin=pin, existingEntries=[], tcpStun=[linux_ip + ':1145'], disableGatewayMapping=True)
             config = rpc(1, {'method': 'configuration', 'configuration': {
                 'action': 'save', 'id': '', 'name': 'Cross ' + mode, 'expectedRevision': 0, 'settings': settings}})
             created = rpc(1, {'method': 'network', 'network': {
                 'action': 'create-direct', 'name': 'Cross ' + mode, 'configurationId': config['configurationId'], 'mode': mode}})
             host = created['status']['selectedNetworkId']
-            if args.assisted or args.managed:
+            if args.assisted:
                 wait('same-source candidate ' + mode, lambda: row(1, host)['entryPreparation']['state'] == 'Ready', timeout=60)
             invitation = rpc(1, {'method': 'network', 'networkId': host, 'network': {'action': 'invite-compact', 'expectedNetwork': host}})
             code = next(n['status']['pairing']['code'] for n in invitation['status']['networks'] if n['id'] == host)
@@ -248,9 +236,7 @@ try {
             rpc(1, {'method': 'network', 'networkId': host, 'network': {
                 'action': 'approve', 'verification': pending['verification'], 'candidate': pending['candidate']}})
             wait('direct ' + mode, lambda: row(1, host)['directPeers'] == 1 and row(0, guest)['directPeers'] == 1,
-                 timeout=120 if args.managed else 45)
-            if args.managed:
-                wait('authenticated SLN1 selection ' + mode, lambda: (row(1, host).get('managedTraversal') or {}).get('selected') and (row(0, guest).get('managedTraversal') or {}).get('selected'))
+                 timeout=75 if args.assisted else 45)
             h, g = row(1, host), row(0, guest)
             for value in (g['virtualIp'], h['virtualIp']):
                 ipaddress.IPv4Address(value)
@@ -279,12 +265,12 @@ try {
                     timeout=max(150, (offset + 1) * 90))
                 ping(0, h['virtualIp'])
             result = {'mode': mode, 'windowsAdapter': g['adapter'], 'linuxAdapter': h['adapter'],
-                      'managed': args.managed, 'assisted': args.assisted,
+                      'assisted': args.assisted,
                       'pairing': True, 'bidirectionalTun': True, 'reconnect': True,
                       'restart': args.restart, 'seconds': round(time.monotonic() - begin, 2)}
             results.append(result)
             print(json.dumps(result), flush=True)
-            prefix = 'managed-' if args.managed else 'assisted-' if args.assisted else ''
+            prefix = 'assisted-' if args.assisted else ''
             (ROOT / ('out/' + prefix + 'windows-linux-lab-result.json')).write_text(json.dumps(results, indent=2), encoding='utf-8')
     except Exception:
         for index in range(2):

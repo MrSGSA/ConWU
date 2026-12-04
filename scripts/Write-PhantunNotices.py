@@ -30,7 +30,7 @@ destination.mkdir(parents=True,exist_ok=True)
 for name in ["LICENSE-MIT","LICENSE-APACHE","README.md"]:shutil.copy2(source/name,destination/name)
 raw_notices=args.directory.resolve()/"licenses/raw-carriers"
 raw_notices.mkdir(parents=True,exist_ok=True)
-for name in ["LICENSE","TCPRAW-LICENSE","README.md"]:shutil.copy2(source/"conwu-raw"/name,raw_notices/name)
+for name in ["LICENSE","README.md"]:shutil.copy2(source/"conwu-raw"/name,raw_notices/name)
 packages=[]
 for package in sorted(metadata["packages"],key=lambda p:(p["name"],p["version"])):
  if package["id"] not in reachable:continue
@@ -50,5 +50,5 @@ for base in [sysroot/"share/doc/rust",sysroot/"lib/rustlib"]:
  for notice in base.glob("*"):
   if notice.is_file() and re.match(r"^(LICENSE|COPYRIGHT-library|THIRD.PARTY)",notice.name,re.I):
    target=destination/"rust-runtime";target.mkdir(exist_ok=True);shutil.copy2(notice,target/notice.name)
-(destination/"dependencies.json").write_text(json.dumps({"component":"ConWU.PacketCarriers","components":["ConWU.Phantun","ConWU.RawCarriers"],"wire":"Phantun 0.8; Mimic zero-padding; TCPRAW kernel handshake","target":args.target,"packages":packages},ensure_ascii=False,indent=2),encoding="utf-8")
+(destination/"dependencies.json").write_text(json.dumps({"component":"ConWU.PacketCarriers","components":["ConWU.Phantun","ConWU.RawCarriers"],"wire":"Phantun 0.8; Mimic zero-padding","target":args.target,"packages":packages},ensure_ascii=False,indent=2),encoding="utf-8")
 print(json.dumps({"noticePackages":len(packages),"destination":str(destination)}))

@@ -18,8 +18,6 @@ pub struct Pairing {
     pub service: String,
     pub certificate_pin: String,
     pub mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport_key_pin: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -66,20 +64,6 @@ impl Pairing {
             !self.direct_bootstrap || self.direct,
             "bootstrap requires direct enrollment"
         );
-        ensure!(
-            self.transport_key_pin
-                .as_ref()
-                .is_none_or(|p| p.is_empty() || self.mode == "https"),
-            "TLS pin cannot be attached to another carrier"
-        );
-        if self.mode == "https" {
-            if let Some(pin) = &self.transport_key_pin {
-                ensure!(
-                    pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "invalid TLS identity"
-                );
-            }
-        }
         Ok(())
     }
     pub fn key(&self, purpose: &str) -> [u8; 32] {
@@ -302,7 +286,6 @@ impl Profile {
                 service: String::new(),
                 certificate_pin: String::new(),
                 mode: mode.into(),
-                transport_key_pin: None,
                 direct: true,
                 direct_bootstrap: true,
             },

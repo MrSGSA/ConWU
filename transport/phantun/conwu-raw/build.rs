@@ -16,7 +16,7 @@ fn main() {
     for library in ["ntdll", "ws2_32", "iphlpapi", "delayimp"] {
         println!("cargo:rustc-link-lib={library}");
     }
-    // The default Mimic/TCPRAW adapters use WinDivert. Delay loading still
+    // The default Mimic adapter uses WinDivert. Delay loading still
     // allows standalone XDP diagnostics before loading the capture DLL.
     println!("cargo:rustc-link-arg=/DELAYLOAD:WinDivert.dll");
 }

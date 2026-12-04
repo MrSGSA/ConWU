@@ -61,7 +61,7 @@ impl App {
         let tls = TlsIdentity::load(&store)?;
         let pkarr = pkarr::Client::open(store.clone())?;
         let (events, receiver) = mpsc::channel(128);
-        let engine = Engine::new(store.clone(), tls, events, components, memory, pkarr);
+        let engine = Engine::new(tls, events, components, memory, pkarr);
         *engine.device_name.write().unwrap() = db.device_name.clone();
         *engine.node_private.write().unwrap() = db.node_private.clone();
         let (commands, queue) = mpsc::channel(64);
@@ -295,15 +295,6 @@ impl App {
         }
         out["coordinator"] = crate::coordinator::status();
         out["uuTakeover"] = crate::uu::status(self);
-        out["nativeTransport"] = json!(
-            self.engine
-                .fake_mappings
-                .read()
-                .unwrap()
-                .values()
-                .map(|m| m.status())
-                .collect::<Vec<_>>()
-        );
         out
     }
     pub(crate) fn punch_diagnostics(&self, selected_round: Option<&str>) -> Result<Value> {
@@ -1058,7 +1049,7 @@ impl App {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let mut attempts = 0;
-            let mut profile = loop {
+            let profile = loop {
                 let candidate = Profile::create_for_device(
                     settings.mode()?,
                     &next.node_private,
@@ -1079,9 +1070,6 @@ impl App {
                     "虚拟网段已被另一条网络占用，请选择不同网段"
                 );
             };
-            if profile.pair.mode == "https" {
-                profile.pair.transport_key_pin = Some(self.engine.identity.pin.clone());
-            }
             // New networks get their own listener. Legacy compatible listeners
             // can still be shared, but implicit sharing makes changes ambiguous.
             if !settings.existing_only() {
@@ -1106,17 +1094,6 @@ impl App {
                     .source_port
                     .checked_add(2)
                     .context("没有空闲的本机源端口")?;
-            }
-            let prepare_faketcp = settings.mode()? == "faketcp"
-                && settings.discovery_mode == "coordinator" && !settings.existing_only()
-                && settings.manual_endpoint.is_empty();
-            if prepare_faketcp {
-                // Prepare a usable receiver before creating the virtual adapter.
-                if let Err(error) = self.engine.prepare_faketcp_entry(&settings).await {
-                    if !discovery::stun_address_in_use(&error) { return Err(error); }
-                    settings.listen_port = self.fresh_listen_port(&next, settings.listen_port, settings.source_port)?;
-                    self.engine.prepare_faketcp_entry(&settings).await?;
-                }
             }
             if let Some(configuration) = next
                 .configurations
@@ -1154,12 +1131,6 @@ impl App {
             next.networks.push(n.clone());
             let install = async { validate_bindings(&next)?; self.engine.install(n.clone()).await };
             if let Err(error) = install.await {
-                if prepare_faketcp {
-                    let key = ("faketcp".to_owned(), n.settings.listen_port);
-                    if let Err(cleanup) = self.engine.release_unused_listener(&key).await {
-                        self.log("WARN", &format!("未保存网络的接收器仍在释放：{cleanup}"));
-                    }
-                }
                 return Err(error);
             }
             if let Err(error) = self.commit(next) {
@@ -1175,10 +1146,10 @@ impl App {
             let mut coordinator = None;
             let mut coordinated_only = action["coordinatedOnly"] == true;
             let codes = if kind == "join-entry" {
-                let mode = action["mode"].as_str().unwrap_or("faketcp");
+                let mode = action["mode"].as_str().unwrap_or("phantun");
                 ensure!(
-                    conwu_core::code::valid_mode(mode) && mode != "udp",
-                    "请选择当前六种协议"
+                    conwu_core::code::valid_mode(mode),
+                    "请选择 Phantun、Mimic 或 TCP"
                 );
                 let entry = crate::model::Entry {
                     peer_slot: 0,
@@ -1226,21 +1197,11 @@ impl App {
             };
             let code = &codes[0];
             ensure!(!coordinated_only || code.coordinator, "仅协调配对需要协调配对码");
-            ensure!(
-                code.mode != "udp",
-                "此版本不再接入直接 UDP 网络，请使用当前六种协议的直连码"
-            );
             let mut next = self.db.read().unwrap().clone();
             ensure!(next.networks.len() < 32, "网络数量超过限制");
             let id = conwu_core::id();
             let cid = conwu_core::id();
             let mut settings = Settings::default();
-            let local_stun = action.get("tcpStun")
-                .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
-                .transpose()?;
-            if let Some(servers) = &local_stun {
-                settings.tcp_stun.clone_from(servers);
-            }
             let disable_collision = action.get("disableSymmetricCollision")
                 .map(|value| value.as_bool().context("碰撞设置必须为布尔值"))
                 .transpose()?.unwrap_or_default();
@@ -1287,7 +1248,7 @@ impl App {
             let retained = next.rejoin_credentials.last().cloned();
             self.commit(next)?;
             self.engine
-                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, local_stun, disable_collision);
+                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, disable_collision);
             return Ok(Value::Null);
         }
         if kind == "resolve-entries" {
@@ -1357,13 +1318,11 @@ impl App {
                     .filter(|e| e.peer_slot == 0)
                     .cloned()
                     .collect::<Vec<_>>();
-                let mut faketcp_stun_endpoint = None;
                 let mut endpoints = if local.is_empty() {
                     self.engine
                         .current(id)
                         .map(|r| {
                             let metrics = r.metrics.read().unwrap();
-                            faketcp_stun_endpoint = metrics.faketcp_stun_endpoint;
                             metrics.local_endpoints
                                 .iter()
                                 .filter_map(|s| s.parse().ok())
@@ -1407,12 +1366,10 @@ impl App {
                 if assisted {
                     let candidate = endpoints.into_iter()
                         .find(|endpoint| endpoint.is_ipv4() && discovery::public(endpoint.ip()));
-                    let follow_stun = local.is_empty() && n.settings.manual_endpoint.is_empty()
-                        && (candidate.is_none() || candidate == faketcp_stun_endpoint);
-                    match self.engine.assist_code(id, candidate, follow_stun, &name, &node).await {
+                    match self.engine.assist_code(id, candidate, &name, &node).await {
                         Err(error) if discovery::stun_source_unavailable(&error) => {
                             self.rotate_unpaired_listener(&n).await?;
-                            self.engine.assist_code(id, None, true, &name, &node).await?;
+                            self.engine.assist_code(id, None, &name, &node).await?;
                         }
                         result => result?,
                     }
@@ -1582,7 +1539,6 @@ impl App {
                         notice,
                         owner_key: p.owner_key.clone(),
                         mode: p.pair.mode.clone(),
-                        pin: p.pair.transport_key_pin.clone().unwrap_or_default(),
                         entries,
                         bootstrap: n.bootstrap.clone(),
                         pkarr_gateways: n.settings.pkarr_gateways.clone(),
@@ -1809,7 +1765,7 @@ impl App {
         for endpoint in targets {
             let token = self.engine.cancel.child_token();
             let result = if conwu_core::code::stream_mode(&n.mode) {
-                crate::transport::connect(&n.mode, endpoint, &n.pin, false, &token).await
+                crate::transport::connect(endpoint, &token).await
             } else {
                 crate::raw::connect_ref(&self.engine, &n.mode, endpoint, 0, &token, "退出通知").await
             };
@@ -1871,15 +1827,6 @@ fn validate_bindings(db: &Database) -> Result<()> {
                     a.settings.mode()? == b.settings.mode()?,
                     "同一个端口不能监听不同协议"
                 );
-                if a.settings.mode()? == "https" {
-                    ensure!(
-                        a.created_here == b.created_here
-                            && (a.created_here
-                                || a.profile.as_ref().unwrap().pair.transport_key_pin
-                                    == b.profile.as_ref().unwrap().pair.transport_key_pin),
-                        "HTTPS 不同主机身份需要独立监听端口"
-                    );
-                }
                 if !conwu_core::code::stream_mode(a.settings.mode()?) {
                     ensure!(
                         a.settings.existing_only() == b.settings.existing_only()

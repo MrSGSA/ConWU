@@ -10,7 +10,7 @@ runtime="$(mktemp -d "$conwu_root/out/lab/.nat-runtime-XXXXXXXX")"
 # Namespace handles are workspace files, and cleanup only removes empty dirs.
 trap 'rmdir "$runtime/netns" "$runtime" 2>/dev/null || true' EXIT
 if (($# == 0)); then
-  set -- tcp https phantun mimic tcpraw faketcp
+  set -- tcp phantun mimic
 fi
 strategy=--assisted
 if [[ ${1:-} == --host-igd ]]; then

@@ -121,22 +121,18 @@ impl Round {
     ) -> Result<usize> {
         let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
         let gentle = self.level == Level::Gentle;
-        let (count, pacing) = if control.uses_kernel_connects() {
-            kernel_budget(self.level, sprayer)
+        let count = if sprayer { collision::STRATA_COUNT } else { collision::EDM_OPEN_PORTS };
+        let (count, pacing) = if gentle {
+            (count / 2, Duration::from_millis(8))
         } else {
-            let count = if sprayer { collision::STRATA_COUNT } else { collision::EDM_OPEN_PORTS };
-            if gentle { (count / 2, Duration::from_millis(8)) } else { (count, collision::PACING_INTERVAL) }
+            (count, collision::PACING_INTERVAL)
         };
         let ports = if sprayer {
             collision::stratified_grid_ports_with_hint(seed, count, hint)
         } else {
             collision::opener_local_ports_count(seed, source_port, count)
         };
-        let mut options = PhantunPunchOptions::collision(sprayer, if gentle || control.uses_kernel_connects() { 1 } else { opener_attempts }, pacing);
-        if control.uses_kernel_connects() {
-            options.timeout_ms = Some(1450);
-            options.retry_interval_ms = None;
-        }
+        let options = PhantunPunchOptions::collision(sprayer, if gentle { 1 } else { opener_attempts }, pacing);
         let mut queued = 0;
         for port in ports {
             if gentle && queued == count / 2 {

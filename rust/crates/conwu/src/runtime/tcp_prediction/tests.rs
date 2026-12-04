@@ -297,11 +297,6 @@ async fn phantun_first_pair_learns_an_unlisted_port_from_the_current_ticket() ->
     first_pair_learns_current_ticket("phantun").await
 }
 
-#[tokio::test]
-async fn tcpraw_first_pair_learns_an_unlisted_port_from_the_current_ticket() -> Result<()> {
-    first_pair_learns_current_ticket("tcpraw").await
-}
-
 async fn first_pair_learns_current_ticket(mode: &str) -> Result<()> {
     use conwu_core::pairing::{Reply, Request, Ticket, decode, encode};
     let app = crate::tests::app().await?;
@@ -356,38 +351,37 @@ async fn first_pair_learns_current_ticket(mode: &str) -> Result<()> {
 #[tokio::test]
 async fn native_member_anchor_failure_drops_live_middle_before_publishing_empty_offer() -> Result<()> {
     use tokio::io::AsyncReadExt;
-    for mode in ["tcp", "https"] {
-        let listener = TcpListener::bind((LOCAL, 0)).await?;
-        let (connection, (mut peer, _)) = tokio::try_join!(
-            TcpStream::connect(listener.local_addr()?), listener.accept(),
-        )?;
-        let mut middle = std::pin::pin!(Some(async move {
-            let _connection = connection;
-            std::future::pending::<std::io::Result<TcpStream>>().await
-        }));
-        let trace = Trace::new(Uuid::new_v4(), "reconnect", "burst", mode);
-        trace.attempt(0, "burst");
-        trace.stage("anchors_failed");
-        let mut signalled = false;
-        let offer = async {
-            let mut byte = [0];
-            assert_eq!(time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??, 0);
-            signalled = true;
-            Ok(())
-        };
-        let started = time::Instant::now();
-        assert!(finish_native_offer(middle.as_mut(), true, &trace, offer).await?.is_none());
-        assert!(signalled && middle.is_none() && started.elapsed() < OPEN_WAIT);
-        assert!(trace.native_sampling_failed());
-        assert!(trace.snapshot()["attempts"]["0"]["ordered_ports"].as_array().unwrap().is_empty());
-    }
+    let mode = "tcp";
+    let listener = TcpListener::bind((LOCAL, 0)).await?;
+    let (connection, (mut peer, _)) = tokio::try_join!(
+        TcpStream::connect(listener.local_addr()?), listener.accept(),
+    )?;
+    let mut middle = std::pin::pin!(Some(async move {
+        let _connection = connection;
+        std::future::pending::<std::io::Result<TcpStream>>().await
+    }));
+    let trace = Trace::new(Uuid::new_v4(), "reconnect", "burst", mode);
+    trace.attempt(0, "burst");
+    trace.stage("anchors_failed");
+    let mut signalled = false;
+    let offer = async {
+        let mut byte = [0];
+        assert_eq!(time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??, 0);
+        signalled = true;
+        Ok(())
+    };
+    let started = time::Instant::now();
+    assert!(finish_native_offer(middle.as_mut(), true, &trace, offer).await?.is_none());
+    assert!(signalled && middle.is_none() && started.elapsed() < OPEN_WAIT);
+    assert!(trace.native_sampling_failed());
+    assert!(trace.snapshot()["attempts"]["0"]["ordered_ports"].as_array().unwrap().is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn tcpraw_missing_receipt_keeps_anchors_and_recovers_on_a_new_sender() -> Result<()> {
+async fn phantun_missing_receipt_keeps_anchors_and_recovers_on_a_new_sender() -> Result<()> {
     let app = crate::tests::app().await?;
-    let profile = Profile::create("tcpraw")?;
+    let profile = Profile::create("phantun")?;
     let (_, observer, stop, task, _) =
         crate::coordinator::prediction_fixture(app.clone(), &profile, |source| async move { Some(source) }).await?;
     let _stop = stop.clone().drop_guard();
@@ -396,12 +390,12 @@ async fn tcpraw_missing_receipt_keeps_anchors_and_recovers_on_a_new_sender() -> 
     let peer = SocketAddr::from((LOCAL, socket_port()?));
     let original = ObservedPath { local, mapped: local, observer };
     let entry = Cache::default().entry(Egress { local: LOCAL, public: LOCAL, interface: 1, observer });
-    let trace = Trace::new(Uuid::new_v4(), "reconnect", "burst", "tcpraw");
+    let trace = Trace::new(Uuid::new_v4(), "reconnect", "burst", "phantun");
     let policy = SenderRecovery::default();
     assert!(policy.replacement(original, peer).await?.is_none());
     let old_control = crate::raw::Control::test_probe_control(local.into(), false);
-    let punch = RawPunch { mode: "tcpraw", path: original, peer, client: false, fake: None,
-        control: Some(&old_control), member: true, dual: false, trace: &trace, attempt: 0, stop: &stop };
+    let punch = RawPunch { mode: "phantun", path: original, peer,
+        control: Some(&old_control), dual: false, trace: &trace, attempt: 0, stop: &stop };
     let failure = punch.candidates(&app.engine, &entry, None, local.port()).await.unwrap_err();
     assert!(failure.is::<MissingSynReceipt>());
     let data = trace.snapshot();
@@ -459,30 +453,6 @@ fn socket_port() -> Result<u16> {
         .port())
 }
 
-#[tokio::test]
-async fn faketcp_tail_waits_for_the_confirmed_middle_syn() -> Result<()> {
-    let sent = Mutex::new(Vec::new());
-    let timestamp = |label| {
-        let mut sent = sent.lock().unwrap();
-        sent.push(label);
-        sent.len() as u64
-    };
-    let (first, middle, last) = submit_faketcp_burst(
-        || timestamp("anchor1"),
-        async {
-            time::sleep(Duration::from_millis(20)).await;
-            Ok(timestamp("syn"))
-        },
-        || timestamp("anchor2"),
-    ).await?;
-    assert!(first <= middle && middle <= last);
-    assert_eq!(*sent.lock().unwrap(), ["anchor1", "syn", "anchor2"]);
-    let failed = submit_faketcp_burst(|| (), async { anyhow::bail!("driver refused SYN") },
-        || panic!("tail must not be sent if the middle SYN failed")).await;
-    assert!(failed.is_err());
-    Ok(())
-}
-
 #[test]
 fn mimic_member_allows_delayed_candidates_and_mesh_authentication() {
     let mimic = RawMemberTiming::for_mode("mimic");
@@ -490,12 +460,10 @@ fn mimic_member_allows_delayed_candidates_and_mesh_authentication() {
     assert!(mimic.offer >= RAW_MEMBER_OFFER_WAIT + lag);
     assert!(mimic.publish > lag && mimic.mesh > lag);
     assert!(mimic.round >= mimic.offer + super::super::RAW_CANDIDATE_HELPER_WAIT + mimic.mesh);
-    for mode in ["faketcp", "phantun", "tcpraw"] {
-        let timing = RawMemberTiming::for_mode(mode);
-        assert_eq!(timing.offer, RAW_MEMBER_OFFER_WAIT);
-        assert_eq!(timing.publish, PUBLISH_WAIT);
-        assert_eq!(timing.round, if mode == "faketcp" { FAKETCP_MEMBER_WINDOW } else { RAW_MEMBER_WINDOW });
-    }
+    let phantun = RawMemberTiming::for_mode("phantun");
+    assert_eq!(phantun.offer, RAW_MEMBER_OFFER_WAIT);
+    assert_eq!(phantun.publish, PUBLISH_WAIT);
+    assert_eq!(phantun.round, RAW_MEMBER_WINDOW);
 }
 
 #[test]
@@ -801,10 +769,9 @@ async fn first_managed_watch_waits_for_the_directory_and_local_publication() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coordinated_tcp_prediction_delivers_authenticated_loopback_traffic() -> Result<()> {
-    for mode in ["tcp", "https"] {
-        verify_later_stream_candidate(mode).await
-            .with_context(|| format!("{mode} 未完成后续候选验证"))?;
-    }
+    let mode = "tcp";
+    verify_later_stream_candidate(mode).await
+        .with_context(|| format!("{mode} 未完成后续候选验证"))?;
     Ok(())
 }
 
@@ -820,9 +787,6 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     let host = crate::tests::app().await?;
     let client_app = crate::tests::app().await?;
     let mut owner = Profile::create(mode)?;
-    if mode == "https" {
-        owner.pair.transport_key_pin = Some(host.engine.identity.pin.clone());
-    }
     let guest = Profile::import(&owner.issue(None)?.export()?)?;
     let a = install_peer(&host, owner.clone(), true).await?;
     let b = install_peer(&client_app, guest.clone(), false).await?;

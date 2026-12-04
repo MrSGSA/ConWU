@@ -7,13 +7,12 @@ pub struct Identity {
     pub network: String,
     pub client: u8,
     pub server: u8,
-    pub https: bool,
     pub key: Zeroizing<[u8; 32]>,
 }
 impl Identity {
     pub fn new(profile: &Profile, client: u8, server: u8) -> Result<Self> {
         ensure!(
-            client != server
+            profile.pair.mode == "tcp" && client != server
                 && [client, server].contains(&profile.member.slot)
                 && profile.directory.as_ref().is_some_and(|d| d.pairwise),
             "invalid flow roles"
@@ -43,7 +42,6 @@ impl Identity {
             network: profile.pair.network.clone(),
             client,
             server,
-            https: profile.pair.mode == "https",
             key: c::hkdf(&*shared, &[], info.as_bytes()),
         })
     }
@@ -61,7 +59,7 @@ impl Identity {
         f[4] = 1;
         f[5] = kind;
         f[6] = lane;
-        f[7] = if self.https { 2 } else { 1 };
+        f[7] = 1;
         f[8..24].copy_from_slice(&hex::decode(&self.network).unwrap());
         f[24] = self.client;
         f[25] = self.server;

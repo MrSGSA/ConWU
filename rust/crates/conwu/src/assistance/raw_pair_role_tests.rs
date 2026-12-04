@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn six_attempts_require_fresh_host_ack_for_every_carrier() -> Result<()> {
-    for mode in ["faketcp", "phantun", "mimic", "tcpraw", "tcp", "https"] {
+    for mode in ["tcp", "phantun", "mimic"] {
         let service = Assist::default();
         let owner = "192.0.2.1".parse()?;
         let peer = "198.51.100.1".parse()?;
@@ -58,7 +58,7 @@ fn six_attempts_require_fresh_host_ack_for_every_carrier() -> Result<()> {
 
 #[test]
 fn hosts_without_a_negotiated_generation_keep_legacy_scheduling() -> Result<()> {
-    for mode in ["tcp","https","phantun","mimic","tcpraw","faketcp"] {
+    for mode in ["tcp", "phantun", "mimic"] {
         for (host_support,guest_support) in [(false,true),(true,false),(false,false)] {
             let service = Assist::default();
             let owner = "192.0.2.1".parse()?;
@@ -115,12 +115,9 @@ fn late_endpoint_refresh_cannot_change_a_new_guest_or_exhaust_its_budget() -> Re
 fn probe_hashes_match_the_160n_wire_format() -> Result<()> {
     let observer = "192.0.2.2:3478".parse()?;
     for (mode, hash) in [
-        ("faketcp", "3de2e50464c73713597c448becc2a214f1555f520047e38e21bdebe68f1c20de"),
         ("phantun", "8e722e64eb6103df2dd4a8dfc06927b9437bd968373ab8586987ceaa9d616fca"),
         ("mimic", "d309cfa28fffbfd1b8cc084596f2a7acc764f7bd79e76981f69afc4e4706c49e"),
-        ("tcpraw", "0d8a93c77e6f295a075dd58ed2af007fc5dfd13ac9c3c06cd093ad9e5f3d289c"),
         ("tcp", "52079f2e40ac4026aab043e340130bf76f320c0021a417adffdc61f42b4bdfa9"),
-        ("https", "5feba603d64b86e44580d17ca4422a13b75bde914da97edf0e3577ed3e3faa32"),
     ] {
         let plan = ProbePlan::new(mode, observer);
         assert_eq!(plan.hash()?, hash, "{mode}");
@@ -140,7 +137,7 @@ struct Pair {
 
 #[test]
 fn product_room_messages_and_offers_match_both_first_pair_directions() -> Result<()> {
-    for mode in ["faketcp", "phantun", "mimic", "tcpraw"] {
+    for mode in ["phantun", "mimic"] {
         for burst_slot in 0..2 {
             let pair = Pair::open(mode, [Some(1); 2])?;
             let peers = [&pair.host, &pair.guest];
@@ -316,8 +313,7 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
     for (mode, mapping) in [
         ("mimic", Unknown), ("phantun", Unknown),
         ("mimic", EdmSameIp), ("phantun", EdmSameIp),
-        ("tcp", Unknown), ("https", Unknown), ("faketcp", Unknown), ("tcpraw", Unknown),
-        ("tcp", EdmSameIp), ("https", EdmSameIp), ("faketcp", EdmSameIp), ("tcpraw", EdmSameIp),
+        ("tcp", Unknown), ("tcp", EdmSameIp),
     ] {
         let pair = Pair::open_with_collision(mode, [Some(1); 2], [true; 2])?;
         assert!(raw_collision::enabled(&pair.host) && raw_collision::enabled(&pair.guest));
@@ -370,7 +366,7 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         assert!(invoke(0, pair.round, Some(offer.id)).unwrap_err().is::<RawRoundExpired>());
     }
 
-    for mode in ["mimic", "phantun", "tcp", "https", "faketcp", "tcpraw"] {
+    for mode in ["tcp", "phantun", "mimic"] {
         let pair = Pair::open_with_collision(mode, [Some(1); 2], [true, false])?;
         assert!(!raw_collision::enabled(&pair.host) && !raw_collision::enabled(&pair.guest));
         assert_eq!(prediction_window_limit(&pair.host), TCP_PREDICTION_TTL);
@@ -554,7 +550,7 @@ fn raw_pair_polling_can_omit_the_mapping_but_cannot_change_the_declaration() -> 
 #[test]
 fn mixed_peers_keep_the_160n_room_and_legacy_offer() -> Result<()> {
     for versions in [[None, None], [None, Some(1)], [Some(1), None], [Some(1), Some(2)]] {
-        let pair = Pair::open("faketcp", versions)?;
+        let pair = Pair::open("phantun", versions)?;
         assert!(pair.host.get("RawPairRoles").is_none());
         assert!(pair.guest.get("RawPairRoles").is_none());
         assert_eq!(pair.guest["RawHostPrediction"], true);
@@ -581,16 +577,14 @@ fn raw_roles_are_scoped_to_the_authenticated_room_participants() -> Result<()> {
     assert!(legacy_guest.get("RawPairRoles").is_none());
     assert_eq!(legacy_guest["RawMultiCandidate"], true);
     assert!(pair.service.request(&pair.room, &message, pair.addresses[1]).is_err());
-    for mode in ["tcp", "https"] {
-        let native = Pair::open(mode, [Some(1), Some(1)])?;
-        assert!(native.host.get("RawPairRoles").is_none());
-    }
+    let native = Pair::open("tcp", [Some(1), Some(1)])?;
+    assert!(native.host.get("RawPairRoles").is_none());
     Ok(())
 }
 
 #[test]
 fn raw_roles_bind_the_sender_offer_and_retries_to_the_current_room_round() -> Result<()> {
-    for mode in ["faketcp", "phantun", "mimic", "tcpraw"] {
+    for mode in ["phantun", "mimic"] {
         for sender in 0..2 {
             let pair = Pair::open(mode, [Some(1), Some(1)])?;
             assert_eq!(pair.host["RawPairRoles"], 1);

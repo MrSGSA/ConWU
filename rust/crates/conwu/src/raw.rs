@@ -24,9 +24,6 @@ const BRIDGE_QUEUE: usize = 128;
 const MAX_DATAGRAM: usize = 2048;
 const BRIDGE_RECEIVE_BUFFER: usize = 256 * 1024;
 pub(crate) const HELPER_EXIT_BUDGET: Duration = Duration::from_secs(6);
-// The padding must leave room in a 1280-byte packet for IP, TCP, and worker framing.
-pub(crate) const FAKETCP_HEARTBEAT_LEN: &str = "1144";
-
 #[derive(Clone, Debug)]
 pub(crate) struct LocalCarrierError {
     mode: String,
@@ -86,7 +83,6 @@ pub(crate) fn round_summary(carrier: &str, data: &Value) -> Option<crate::runtim
 fn round_summary_log(carrier: &str, data: &Value) -> Option<(uuid::Uuid, String)> {
     let round = uuid::Uuid::parse_str(data["round"].as_str().filter(|s| conwu_core::valid_id(s))?).ok()?;
     let mut text = format!("首配工作器 carrier={carrier} round={round}");
-    if carrier == "tcpraw" { text.push_str(" firstSynBasis=kernel_connect_submission"); }
     for key in ["commands", "reused", "skipped", "firstSyn", "response", "rst", "timeout"] {
         let n = data[key].as_u64()?;
         text.push_str(&format!(" {key}={n}"));
@@ -149,7 +145,6 @@ pub struct Control {
     round_summary: bool,
     phantun_punch_options: bool,
     multi_source_port: bool,
-    kernel_punch: bool,
 }
 
 struct CollisionBatch {
@@ -188,7 +183,7 @@ impl Control {
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
             bridge_socket: Default::default(), collision_batches: Default::default(),
             handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
-            phantun_punch_options: false, multi_source_port: false, kernel_punch: false }
+            phantun_punch_options: false, multi_source_port: false }
     }
     pub(crate) fn visit_handshakes(&self, ip: IpAddr, since: i64, mut visit: impl FnMut(SocketAddr, &'static str, i64, Option<u32>)) {
         for (&(peer, stage), &(at, injected)) in self.handshake_stages.lock().unwrap().iter() {
@@ -261,9 +256,6 @@ impl Control {
     }
     pub(crate) fn supports_multi_source_port(&self) -> bool {
         self.multi_source_port
-    }
-    pub(crate) fn uses_kernel_connects(&self) -> bool {
-        self.kernel_punch
     }
 
     pub(crate) fn track_collision(
@@ -348,7 +340,6 @@ pub async fn prepare_observer(
         .lock()
         .unwrap()
         .get(&(mode.into(), port))
-        .filter(|_| mode != "tcpraw")
         .cloned()
     {
         let key = format!("{table}/{remote}");
@@ -390,7 +381,7 @@ pub async fn prepare_observer(
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Capture {
     Exact,
     LearnPort,
@@ -434,12 +425,11 @@ async fn spawn(
     purpose: &'static str,
     stop: &CancellationToken,
 ) -> Result<(Helper, SocketAddr, Option<Control>)> {
+    ensure!(conwu_core::code::raw_tcp_mode(mode), "无法启动未知原始承载");
     let executable = engine.components.join(format!(
         "{}{}",
         if mode == "phantun" {
             "conwu-phantun"
-        } else if mode == "faketcp" {
-            "udp2raw-native"
         } else {
             "conwu-raw"
         },
@@ -458,79 +448,6 @@ async fn spawn(
         .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
-    if mode == "faketcp" {
-        if !stun.is_empty() {
-            let mut observers = vec![];
-            for server in stun.iter().take(8) {
-                observers.extend(
-                    crate::discovery::endpoint(server)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(SocketAddr::is_ipv4)
-                        .map(|s| s.to_string()),
-                );
-            }
-            cmd.env(
-                "CONWU_TCP_OBSERVERS",
-                observers.into_iter().take(32).collect::<Vec<_>>().join(";"),
-            );
-        }
-        let bridge = if server {
-            source
-        } else {
-            SocketAddr::from(([127, 0, 0, 1], free_udp()?))
-        };
-        cmd.args([
-            if server { "-s" } else { "-c" },
-            "-l",
-            &bridge.to_string(),
-            "-r",
-            &remote.to_string(),
-            "-k",
-            conwu_core::pairing::CARRIAGE_KEY,
-            "--raw-mode",
-            "faketcp",
-            "--fix-gro",
-            "--seq-mode",
-            "3",
-            "--hb-len",
-            FAKETCP_HEARTBEAT_LEN,
-            "--fake-http",
-            "test.ustc.edu.cn",
-            "--log-level",
-            "2",
-            "--disable-color",
-        ]);
-        cmd.env("STREAMLINK_DIRECT_RENDEZVOUS", "1");
-        cmd.env("STREAMLINK_ALLOW_DRIVER_INSTALL", "0");
-        if !server {
-            cmd.args([
-                "--source-ip",
-                &source.ip().to_string(),
-                "--source-port",
-                &source.port().to_string(),
-            ]);
-        }
-        let mut child = cmd.spawn()?;
-        let stdout = child.stdout.take();
-        tokio::spawn(async move {
-            if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(_)) = lines.next_line().await {}
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        ensure!(child.try_wait()?.is_none(), "FakeTCP 组件启动失败");
-        return Ok((
-            Helper {
-                process: child,
-                commands: None,
-            },
-            bridge,
-            None,
-        ));
-    }
     cmd.args([
         if server { "--server" } else { "--client" },
         "--source",
@@ -793,9 +710,8 @@ async fn spawn(
         source,
         confirms_syn: ready["synConfirmation"] == true,
         round_summary: ready["roundSummary"] == 1,
-        phantun_punch_options: matches!(mode, "phantun" | "mimic" | "tcpraw") && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
-        multi_source_port: matches!(mode, "phantun" | "mimic" | "tcpraw") && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
-        kernel_punch: mode == "tcpraw",
+        phantun_punch_options: conwu_core::code::raw_tcp_mode(mode) && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
+        multi_source_port: conwu_core::code::raw_tcp_mode(mode) && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
     });
     Ok((
         Helper {
@@ -857,24 +773,7 @@ pub(crate) async fn connect_direct_from(
     parent: &CancellationToken,
     purpose: &'static str,
 ) -> Result<Pipe> {
-    if mode != "faketcp" {
-        return connect_from(engine, mode, remote, source, parent, purpose, None).await;
-    }
-    let stop = parent.child_token();
-    let cleanup = stop.clone().drop_guard();
-    let mapping = crate::native_map::Mapping::bind_direct(engine, source, None, remote, &stop)?;
-    let (send, receive) = oneshot::channel();
-    engine.tracker.spawn(async move {
-        let result = mapping.client_pipe(remote, false, &stop).await;
-        let pipe_stop = result.as_ref().ok().map(|pipe| pipe.cancel.clone());
-        if send.send(result).is_ok() && let Some(pipe_stop) = pipe_stop {
-            pipe_stop.cancelled().await;
-        }
-        mapping.finish().await;
-    });
-    let pipe = receive.await??;
-    cleanup.disarm();
-    Ok(pipe)
+    connect_from(engine, mode, remote, source, parent, purpose, None).await
 }
 
 async fn connect_from(
@@ -886,7 +785,6 @@ async fn connect_from(
     purpose: &'static str,
     released: Option<CancellationToken>,
 ) -> Result<Pipe> {
-    ensure!(remote.is_ipv4() || matches!(mode, "phantun" | "mimic" | "tcpraw"), "此原始承载当前只支持 IPv4");
     ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
     if source.port() == 0 {
         let port = if source.is_ipv4() {
@@ -921,73 +819,44 @@ async fn connect_from(
 
 pub(crate) struct Ipv6Listener {
     socket: Arc<UdpSocket>,
-    backend: Ipv6Backend,
-}
-
-enum Ipv6Backend {
-    Worker { child: Helper, control: Control, firewall: Firewall, reservation: Option<socket2::Socket> },
-    FakeTcp(Arc<crate::native_map::Mapping>),
+    child: Helper,
+    control: Control,
+    _firewall: Firewall,
+    _reservation: socket2::Socket,
 }
 
 impl Ipv6Listener {
-    pub(crate) async fn open(engine: &Engine, mode: &str, port: u16, preferred: Option<IpAddr>, stop: &CancellationToken) -> Result<Self> {
+    pub(crate) async fn open(engine: &Engine, mode: &str, port: u16, stop: &CancellationToken) -> Result<Self> {
         let socket = bind_bridge().await?;
         let target = socket.local_addr()?;
-        if mode == "faketcp" {
-            let paths = crate::discovery::direct_paths::DirectPaths::local(port, preferred, None);
-            let source = paths.ipv6.or_else(|| paths.lan.into_iter().find(SocketAddr::is_ipv6))
-                .context("FakeTCP 未发现可用的本机 IPv6 地址")?;
-            crate::native_map::Mapping::check_ipv6_component(engine).await?;
-            let mapping = crate::native_map::Mapping::bind_direct(engine, source, Some(target), target, stop)?;
-            return Ok(Self { socket, backend: Ipv6Backend::FakeTcp(mapping) });
-        }
         let source = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port);
-        // TCPRAW owns the port through the worker's kernel listener.
-        let reservation = if mode == "tcpraw" {
-            None
-        } else {
-            let socket = socket2::Socket::new(
-                socket2::Domain::IPV6,
-                socket2::Type::STREAM,
-                Some(socket2::Protocol::TCP),
-            )?;
-            socket.set_only_v6(true)?;
-            socket.bind(&source.into())?;
-            Some(socket)
-        };
+        let reservation = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        reservation.set_only_v6(true)?;
+        reservation.bind(&source.into())?;
         let firewall = Firewall::open(mode, true, source, target)?;
         let (child, _, control) = spawn(
             engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收", stop,
         ).await?;
         let control = control.context("IPv6 承载组件未提供会话状态")?;
-        Ok(Self { socket, backend: Ipv6Backend::Worker { child, control, firewall, reservation } })
+        Ok(Self { socket, child, control, _firewall: firewall, _reservation: reservation })
     }
 
     pub(crate) fn address(&self) -> IpAddr {
-        match &self.backend {
-            Ipv6Backend::Worker { .. } => Ipv6Addr::UNSPECIFIED.into(),
-            Ipv6Backend::FakeTcp(mapping) => mapping.local.ip(),
-        }
+        Ipv6Addr::UNSPECIFIED.into()
     }
 
     pub(crate) async fn serve(self, engine: &Arc<Engine>, mode: &str, stop: &CancellationToken) {
-        let Self { socket, backend } = self;
-        match backend {
-            Ipv6Backend::Worker { child, control, firewall: _firewall, reservation: _reservation } => {
-                let mut child = Some(child);
-                serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
-                    &CancellationToken::new(), &engine.tracker, None, None).await;
-                stop.cancel();
-                if let Some(child) = child {
-                    child.finish().await;
-                }
-            }
-            Ipv6Backend::FakeTcp(mapping) => {
-                serve_listener(engine, mode, socket, &mut None, Some(&mapping.peers), stop,
-                    &mapping.cancel, &engine.tracker, None, None).await;
-                stop.cancel();
-                mapping.finish().await;
-            }
+        let Self { socket, child, control, _firewall, _reservation } = self;
+        let mut child = Some(child);
+        serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
+            &engine.tracker, None, None).await;
+        stop.cancel();
+        if let Some(child) = child {
+            child.finish().await;
         }
     }
 }
@@ -997,8 +866,6 @@ pub struct ClientObservation {
     pub mapped: SocketAddr,
     pub observer: SocketAddr,
     tcp: tokio::sync::Mutex<Option<crate::discovery::TcpObservation>>,
-    native: Option<Arc<crate::native_map::Mapping>>,
-    guard: Option<Firewall>,
 }
 
 pub(crate) struct CandidateReceiver {
@@ -1148,9 +1015,8 @@ impl CandidateReceiver {
             let _finished = worker_finished.drop_guard();
             let _firewall = firewall;
             let bridges = TaskTracker::new();
-            let mapping_failed = CancellationToken::new();
             let listen = serve_listener(&server, &mode, socket, &mut child, Some(&peers), &worker_stop,
-                &mapping_failed, &bridges, collision_listener.as_ref(), member.as_deref());
+                &bridges, collision_listener.as_ref(), member.as_deref());
             let winner_closed = async {
                 if let Some(collision) = &collision_listener {
                     collision.claimed().await.cancelled().await;
@@ -1179,11 +1045,8 @@ impl Drop for CandidateReceiver {
 }
 
 impl ClientObservation {
-    pub(crate) fn native_mapping(&self) -> Option<&Arc<crate::native_map::Mapping>> {
-        self.native.as_ref()
-    }
     pub(crate) fn tcp_observation(&self) -> &tokio::sync::Mutex<Option<crate::discovery::TcpObservation>> {
-        self.native.as_ref().map_or(&self.tcp, |mapping| mapping.observation())
+        &self.tcp
     }
 
     pub(crate) async fn retain_stun(&self) -> Result<crate::discovery::StunLease> {
@@ -1235,7 +1098,7 @@ impl ClientObservation {
     pub(crate) async fn first_pair_receiver(
         &self, engine: &Engine, mode: &str, peer: SocketAddr, wants_sender: bool,
     ) -> Result<Option<CandidateReceiver>> {
-        if cfg!(any(target_os = "linux", windows)) && matches!(mode, "mimic" | "phantun" | "tcpraw")
+        if cfg!(any(target_os = "linux", windows)) && conwu_core::code::raw_tcp_mode(mode)
             && let IpAddr::V4(ip) = peer.ip()
         {
             match self.receiver_with_capture(engine, mode, peer, Capture::Peer(ip)).await {
@@ -1260,7 +1123,7 @@ impl ClientObservation {
         let socket = bind_bridge().await?;
         let peer_scope = capture.peer_scope();
         let guard = Firewall::open_for_scope(mode, true, self.local, peer, peer_scope, capture.peer_port())?;
-        if mode != "tcpraw" && capture.peer_port().is_none() { guard.protect(self.local, self.observer)?; }
+        if capture.peer_port().is_none() { guard.protect(self.local, self.observer)?; }
         let (child, _, control) = spawn(engine, mode, true, self.local, socket.local_addr()?,
             &[self.observer.to_string()], capture, "同源配对接收器", &engine.cancel).await?;
         Ok(CandidateReceiver { socket, control: control.context("同源接收器缺少控制句柄")?,
@@ -1273,13 +1136,10 @@ impl ClientObservation {
         mode: &str,
         remote: SocketAddr,
         only_candidate: bool,
-        parent: &CancellationToken, round: uuid::Uuid,
+        parent: &CancellationToken, _round: uuid::Uuid,
     ) -> Result<Pipe> {
         ensure!(remote != self.observer && remote != self.local, "原始 TCP 候选与本地观察端点冲突");
         let guard = Firewall::open(mode, false, self.local, remote)?;
-        if let Some(mapping) = &self.native {
-            return mapping.candidate_pipe(remote, guard, only_candidate, parent, round).await;
-        }
         let capture = if only_candidate && cfg!(windows) && mode == "mimic" {
             Capture::LearnPort
         } else {
@@ -1294,25 +1154,6 @@ impl ClientObservation {
             mapped: observed.mapped,
             observer: observed.observer,
             tcp: tokio::sync::Mutex::new(Some(observed)),
-            native: None,
-            guard: None,
-        }
-    }
-    pub async fn start(&self, peer: SocketAddr, coordinated: bool, parent: &CancellationToken) -> Result<Option<Pipe>> {
-        if let Some(mapping) = &self.native {
-            return Ok(Some(mapping.client_pipe(peer, coordinated, parent).await?));
-        }
-        Ok(None)
-    }
-}
-impl Drop for ClientObservation {
-    fn drop(&mut self) {
-        if let Some(mapping) = self.native.take() {
-            let guard = self.guard.take();
-            tokio::spawn(async move {
-                let _guard = guard;
-                mapping.finish().await;
-            });
         }
     }
 }
@@ -1323,29 +1164,17 @@ pub async fn observe_client(
     require_keepalive: bool,
     parent: &CancellationToken,
 ) -> Result<ClientObservation> {
-    if mode == "faketcp" {
-        let mapping = crate::native_map::Mapping::open(
-            engine,
-            free_tcp()?,
-            None,
-            observers,
-            parent,
-        )
-        .await?;
-        return Ok(ClientObservation {
-            local: mapping.local,
-            mapped: mapping.mapped(),
-            observer: mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?,
-            tcp: tokio::sync::Mutex::new(None),
-            native: Some(mapping),
-            guard: None,
-        });
-    }
     let port = free_tcp()?;
-    let observed = if require_keepalive {
-        crate::discovery::observe_tcp_with_keepalive(port, observers, engine, mode).await?
-    } else {
-        crate::discovery::observe_tcp(port, observers, engine, mode).await?
+    let observe = async {
+        if require_keepalive {
+            crate::discovery::observe_tcp_with_keepalive(port, observers, engine, mode).await
+        } else {
+            crate::discovery::observe_tcp(port, observers, engine, mode).await
+        }
+    };
+    let observed = tokio::select! {
+        _ = parent.cancelled() => anyhow::bail!("加入已取消"),
+        result = observe => result?,
     };
     Ok(ClientObservation::tcp(observed))
 }
@@ -1358,19 +1187,14 @@ impl ClientObservation {
         remote: SocketAddr,
         coordinated: bool,
         parent: &CancellationToken,
-    ) -> Result<Option<Pipe>> {
-        if let Some(mapping) = &self.native {
-            self.guard = Some(Firewall::open(mode, false, self.local, remote)?);
-            mapping.prepare(remote, true, coordinated).await?;
-            return Ok(None);
-        }
+    ) -> Result<Pipe> {
         let capture = if cfg!(windows) && coordinated && mode == "mimic" {
             Capture::LearnPort
         } else {
             Capture::Exact
         };
         let guard = Firewall::open(mode, false, self.local, remote)?;
-        self.helper_pipe(engine, mode, remote, guard, capture, parent).await.map(Some)
+        self.helper_pipe(engine, mode, remote, guard, capture, parent).await
     }
 
     async fn helper_pipe(
@@ -1497,7 +1321,6 @@ fn udp_pipe_with_helper(
         tx,
         rx,
         cancel,
-        pin: String::new(),
     }
 }
 pub async fn listen(
@@ -1508,33 +1331,10 @@ pub async fn listen(
     autonomous: bool,
     stop: CancellationToken,
     finished: CancellationToken,
-    require_observation: bool,
-) -> Result<Option<LocalCarrierError>> {
+) -> Result<()> {
     let socket = bind_bridge().await?;
     let target = socket.local_addr()?;
-    let (mapping, observation_error) = if mode == "faketcp" && autonomous {
-        let open = || crate::native_map::Mapping::open(engine, port, Some(target), stun, &stop);
-        let mapping = if require_observation {
-            crate::assistance::retry_pair_step("准备 FakeTCP 同源接收器", |error| {
-                !crate::discovery::stun_address_in_use(error) && crate::discovery::transient_observer(error)
-            }, |_| open()).await
-        } else { open().await };
-        match mapping {
-            Ok(mapping) => (Some(mapping), None),
-            Err(error) if require_observation => return Err(error),
-            Err(error) => {
-                // An unavailable STUN server must not disable the ordinary
-                // FakeTCP receiver reachable through UPnP or a public address.
-                tracing::warn!(%error, "FakeTCP 同源观察暂未建立，保留普通入口监听");
-                (None, Some(LocalCarrierError { mode: mode.into(), source: Arc::new(error) }))
-            }
-        }
-    } else {
-        (None, None)
-    };
-    let source = if let Some(mapping) = &mapping {
-        mapping.local
-    } else if autonomous {
+    let source = if autonomous {
         let route_target = if let Some(server) = stun.first() {
             crate::discovery::endpoint(server)
                 .await
@@ -1550,37 +1350,13 @@ pub async fn listen(
         SocketAddr::from(([0, 0, 0, 0], port))
     };
     let guard = Firewall::open(mode, true, source, target)?;
-    let (mut child, control) = if let Some(mapping) = &mapping {
-        let observer = mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
-        let mut observers = engine.raw_observers.lock().unwrap();
-        ensure!(observers.len() < 256, "本机观察服务保护表超过限制");
-        guard.protect(source, observer)?;
-        observers.insert(format!("{}/{}", guard.name, observer));
-        (None, None)
-    } else {
-        let (child, _, control) = spawn(
-            engine,
-            mode,
-            true,
-            source,
-            target,
-            if autonomous { stun } else { &[] },
-            Capture::Exact,
-            "网络接收",
-            &stop,
-        )
-        .await?;
-        (Some(child), control)
-    };
+    let (helper, _, control) = spawn(
+        engine, mode, true, source, target, if autonomous { stun } else { &[] },
+        Capture::Exact, "网络接收", &stop,
+    ).await?;
+    let mut child = Some(helper);
     let key = (mode.to_owned(), port);
-    let peer_addresses = mapping
-        .as_ref()
-        .map(|m| m.peers.clone())
-        .or_else(|| control.as_ref().map(|c| c.peers.clone()));
-    let mapping_failed = mapping
-        .as_ref()
-        .map(|m| m.cancel.clone())
-        .unwrap_or_else(CancellationToken::new);
+    let peer_addresses = control.as_ref().map(|control| control.peers.clone());
     engine
         .raw_tables
         .lock()
@@ -1594,27 +1370,16 @@ pub async fn listen(
             .unwrap()
             .insert(key.clone(), control);
     }
-    if let Some(mapping) = &mapping {
-        engine
-            .fake_mappings
-            .write()
-            .unwrap()
-            .insert(port, mapping.clone());
-    }
     let engine = engine.clone();
     let tracker = engine.tracker.clone();
     tracker.spawn(async move {
         let _finished = finished.drop_guard();
         let guard = guard;
         serve_listener(&engine, &key.0, socket, &mut child, peer_addresses.as_ref(), &stop,
-            &mapping_failed, &engine.tracker, None, None).await;
+            &engine.tracker, None, None).await;
         stop.cancel();
         if let Some(child) = child {
             child.finish().await;
-        }
-        if let Some(mapping) = mapping {
-            mapping.finish().await;
-            engine.fake_mappings.write().unwrap().remove(&port);
         }
         let mut tables = engine.raw_tables.lock().unwrap();
         if tables.get(&key) == Some(&guard.name) {
@@ -1625,14 +1390,7 @@ pub async fn listen(
         let prefix = format!("{}/", guard.name);
         engine.raw_observers.lock().unwrap().retain(|entry| !entry.starts_with(&prefix));
     });
-    Ok(observation_error)
-}
-pub(crate) async fn serve_fake_candidate(
-    engine: &Arc<Engine>, socket: Arc<UdpSocket>, peers: crate::native_map::PeerAddresses,
-    stop: CancellationToken, collision: Option<Arc<CollisionListener>>, member: Option<&str>,
-) {
-    serve_listener(engine, "faketcp", socket, &mut None, Some(&peers), &stop,
-        &CancellationToken::new(), &engine.tracker, collision.as_ref(), member).await;
+    Ok(())
 }
 
 async fn serve_listener(
@@ -1642,7 +1400,6 @@ async fn serve_listener(
     child: &mut Option<Helper>,
     peer_addresses: Option<&Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>>,
     stop: &CancellationToken,
-    mapping_failed: &CancellationToken,
     tracker: &TaskTracker,
     collision: Option<&Arc<CollisionListener>>,
     member: Option<&str>,
@@ -1652,7 +1409,6 @@ async fn serve_listener(
     loop {
         let result = tokio::select! {
             _ = stop.cancelled() => break,
-            _ = mapping_failed.cancelled() => break,
             _ = wait_for_helper(child) => break,
             result = socket.recv_from(&mut buffer) => result,
         };
@@ -1679,7 +1435,7 @@ async fn serve_listener(
         let (outgoing, mut to_remote) = mpsc::channel::<Vec<u8>>(BRIDGE_QUEUE);
         let (incoming, rx) = mpsc::channel(BRIDGE_QUEUE);
         let token = stop.child_token();
-        let pipe = Pipe { tx: outgoing, rx, cancel: token.clone(), pin: String::new() };
+        let pipe = Pipe { tx: outgoing, rx, cancel: token.clone() };
         forward_datagram(&incoming, &buffer[..n]);
         peers.insert(from, incoming);
 
@@ -1734,7 +1490,7 @@ pub(crate) async fn open_collision_opener(
     peer: SocketAddrV4,
     observer: SocketAddr,
 ) -> Result<CandidateReceiver> {
-    ensure!(matches!(mode, "phantun" | "mimic" | "tcpraw"), "该承载不支持多源口碰撞");
+    ensure!(conwu_core::code::raw_tcp_mode(mode), "该承载不支持多源口碰撞");
     let socket = bind_bridge().await?;
     let capture = Capture::RemoteEndpoint(peer);
     let guard = Firewall::open_for_scope(mode, true, local, peer.into(), capture.peer_scope(), capture.peer_port())?;
@@ -1767,11 +1523,6 @@ pub(crate) fn free_tcp_excluding(excluded: &[u16]) -> Result<u16> {
         reserved.push(socket);
     }
 }
-fn free_udp() -> Result<u16> {
-    Ok(std::net::UdpSocket::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
-}
 pub(crate) struct Firewall {
     name: String,
     #[cfg(windows)]
@@ -1798,7 +1549,7 @@ impl Firewall {
     }
 
     pub(crate) fn open_for_scope(
-        mode: &str,
+        _mode: &str,
         server: bool,
         local: SocketAddr,
         remote: SocketAddr,
@@ -1810,7 +1561,7 @@ impl Firewall {
         {
             run("nft", &["add", "table", "inet", &name])?;
             let firewall = Self { name };
-            let hook = if mode == "tcpraw" { "output" } else { "input" };
+            let hook = "input";
             run(
                 "nft",
                 &[
@@ -1840,70 +1591,41 @@ impl Firewall {
                 firewall.name.clone(),
                 hook.into(),
             ];
-            if mode == "tcpraw" {
-                let (family, hop) = if local.is_ipv6() { ("ip6", "hoplimit") } else { ("ip", "ttl") };
+            let (family, address_field) = if local.is_ipv4() {
+                ("ipv4", "ip")
+            } else {
+                ("ipv6", "ip6")
+            };
+            if let (Some(peer), Some(port)) = (peer_scope, peer_port) {
                 rule.extend([
-                    family.into(),
-                    hop.into(),
-                    "1".into(),
+                    "meta".into(), "nfproto".into(), "ipv4".into(),
+                    "ip".into(), "daddr".into(), local.ip().to_string(),
+                    "ip".into(), "saddr".into(), peer.to_string(),
+                    "tcp".into(), "sport".into(), port.to_string(),
+                ]);
+            } else {
+            rule.extend([
+                "meta".into(), "nfproto".into(), family.into(),
+                "tcp".into(), "dport".into(), local.port().to_string(),
+            ]);
+            if local.is_ipv6() && !local.ip().is_unspecified() {
+                rule.extend([address_field.into(), "daddr".into(), local.ip().to_string()]);
+            }
+            if let Some(peer) = peer_scope {
+                rule.extend([
+                    "ip".into(), "daddr".into(), local.ip().to_string(),
+                    "ip".into(), "saddr".into(), peer.to_string(),
+                ]);
+            } else if !server {
+                rule.extend([
+                    address_field.into(),
+                    "saddr".into(),
+                    remote.ip().to_string(),
                     "tcp".into(),
                     "sport".into(),
+                    remote.port().to_string(),
                 ]);
-                if peer_port.is_some() {
-                    rule.extend([">=".into(), "1024".into()]);
-                } else {
-                    rule.push(local.port().to_string());
-                }
-                if let Some(peer) = peer_scope {
-                    rule.extend(["ip".into(), "saddr".into(), local.ip().to_string(),
-                        "ip".into(), "daddr".into(), peer.to_string()]);
-                } else if local.is_ipv6() && !local.ip().is_unspecified() {
-                    rule.extend(["ip6".into(), "saddr".into(), local.ip().to_string()]);
-                }
-                if local.is_ipv6() && !server {
-                    rule.extend(["ip6".into(), "daddr".into(), remote.ip().to_string(),
-                        "tcp".into(), "dport".into(), remote.port().to_string()]);
-                }
-                if let Some(port) = peer_port {
-                    rule.extend(["tcp".into(), "dport".into(), port.to_string()]);
-                }
-            } else {
-                let (family, address_field) = if local.is_ipv4() {
-                    ("ipv4", "ip")
-                } else {
-                    ("ipv6", "ip6")
-                };
-                if let (Some(peer), Some(port)) = (peer_scope, peer_port) {
-                    rule.extend([
-                        "meta".into(), "nfproto".into(), "ipv4".into(),
-                        "ip".into(), "daddr".into(), local.ip().to_string(),
-                        "ip".into(), "saddr".into(), peer.to_string(),
-                        "tcp".into(), "sport".into(), port.to_string(),
-                    ]);
-                } else {
-                rule.extend([
-                    "meta".into(), "nfproto".into(), family.into(),
-                    "tcp".into(), "dport".into(), local.port().to_string(),
-                ]);
-                if local.is_ipv6() && !local.ip().is_unspecified() {
-                    rule.extend([address_field.into(), "daddr".into(), local.ip().to_string()]);
-                }
-                if let Some(peer) = peer_scope {
-                    rule.extend([
-                        "ip".into(), "daddr".into(), local.ip().to_string(),
-                        "ip".into(), "saddr".into(), peer.to_string(),
-                    ]);
-                } else if !server {
-                    rule.extend([
-                        address_field.into(),
-                        "saddr".into(),
-                        remote.ip().to_string(),
-                        "tcp".into(),
-                        "sport".into(),
-                        remote.port().to_string(),
-                    ]);
-                }
-                }
+            }
             }
             rule.push("drop".into());
             run("nft", &rule.iter().map(String::as_str).collect::<Vec<_>>())?;
@@ -1911,7 +1633,7 @@ impl Firewall {
         }
         #[cfg(windows)]
         {
-            let _ = (mode, remote);
+            let _ = remote;
             if let (true, Some(peer), Some(port)) = (server, peer_scope, peer_port) {
                 run(
                     "netsh.exe",
@@ -2019,8 +1741,8 @@ mod tests {
         #[cfg(not(windows))]
         let code = libc::EADDRINUSE;
         let source = anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("连接 TCP STUN 观察器");
-        let stored = super::LocalCarrierError { mode: "faketcp".into(), source: std::sync::Arc::new(source) };
-        let error = anyhow::Error::new(stored.clone()).context("FakeTCP 同源接收器尚未准备完成");
+        let stored = super::LocalCarrierError { mode: "mimic".into(), source: std::sync::Arc::new(source) };
+        let error = anyhow::Error::new(stored.clone()).context("Mimic 同源接收器尚未准备完成");
         assert!(crate::discovery::stun_address_in_use(&error));
         assert!(error.chain().any(|cause| cause.downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.raw_os_error() == Some(code))));
@@ -2083,10 +1805,13 @@ mod tests {
     #[test]
     fn recovery_receivers_use_only_supported_capture_arguments() {
         let peer = "198.51.100.4:43200".parse().unwrap();
-        for mode in ["tcpraw", "phantun"] {
-            assert!(Capture::for_recovery(mode, peer) == Capture::Exact);
-        }
-        assert_eq!(matches!(Capture::for_recovery("mimic", peer), Capture::Peer(_)), cfg!(windows));
+        assert_eq!(Capture::for_recovery("phantun", peer), Capture::Exact);
+        let mimic = if cfg!(windows) {
+            Capture::Peer("198.51.100.4".parse().unwrap())
+        } else {
+            Capture::Exact
+        };
+        assert_eq!(Capture::for_recovery("mimic", peer), mimic);
     }
 
     #[tokio::test]

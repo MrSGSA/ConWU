@@ -178,7 +178,7 @@ impl CollisionListener {
 }
 
 #[tokio::test]
-async fn only_the_claimed_fake_tcp_socket_survives_candidate_retirement() {
+async fn only_the_claimed_socket_survives_candidate_retirement() {
     let path = CollisionPath { round: Uuid::new_v4(), subround: Uuid::new_v4(), index: 0 };
     let listener = CollisionListener::new("network", path);
     let selected = listener.for_socket("127.0.0.1:24500".parse().unwrap());

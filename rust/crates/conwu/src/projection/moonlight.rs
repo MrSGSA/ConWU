@@ -332,8 +332,7 @@ pub(crate) async fn play(
     }
     ensure!(surface_open(surface), "ConWU 桌面播放区已关闭");
     let carrier = match target.carrier.as_str() {
-        "faketcp" => "FakeTCP", "mimic" => "Mimic", "phantun" => "Phantun",
-        "tcpraw" => "TCPRAW", "tcp" => "TCP", "https" => "HTTPS", "udp" => "UDP", _ => "Unknown",
+        "mimic" => "Mimic", "phantun" => "Phantun", "tcp" => "TCP", _ => "Unknown",
     };
     let mut player = job.spawn(
         &program, directory, &arguments, Stdio::piped(),

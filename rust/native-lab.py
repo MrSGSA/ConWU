@@ -70,28 +70,25 @@ parser.add_argument('--assisted', action='store_true')
 parser.add_argument('--managed', action='store_true')
 parser.add_argument('--ipv6', action='store_true')
 parser.add_argument('--nat', action='store_true', help='Two isolated IPv4 SNAT routers')
-parser.add_argument('--host-igd', action='store_true', help='Host negotiates an IGDv2 alternate port without coordination; use --nat and one TCP/HTTPS mode')
+parser.add_argument('--host-igd', action='store_true', help='Host negotiates an IGDv2 alternate port without coordination; use --nat and one TCP mode')
 parser.add_argument('--verify-member-round', action='store_true', help='Require both restarted members to use the same coordinator round')
-parser.add_argument('--verify-faketcp-cold', action='store_true', help='Restart the FakeTCP host and require a verified member candidate bridge')
 parser.add_argument('--verify-raw-retry', action='store_true', help='Drop peer TCP during the first round, then verify pairing and data using the selected raw carrier')
 parser.add_argument('--verify-next-raw-candidate', action='store_true', help='With --verify-raw-retry, reserve the reachable mapping for a later candidate')
 parser.add_argument('--app', type=Path, default=root / 'out/rust-target-linux/debug/conwu')
 parser.add_argument('--components', type=Path, default=root / 'out/rust-components-linux')
-parser.add_argument('modes', nargs='*', choices=['tcp', 'https', 'phantun', 'mimic', 'tcpraw', 'faketcp'])
+parser.add_argument('modes', nargs='*', choices=['tcp', 'phantun', 'mimic'])
 args = parser.parse_args()
 real_tun, assisted, managed = args.tun, args.assisted, args.managed
-modes = args.modes or (['tcp', 'https'] if args.ipv6 else ['tcp', 'https', 'phantun', 'mimic', 'tcpraw', 'faketcp'])
-if args.ipv6 and (assisted or managed or any(mode not in ('tcp', 'https') for mode in modes)):
-    raise ValueError('IPv6 currently covers direct TCP/HTTPS, without IPv4 assistance flags')
-if args.host_igd and (not args.nat or len(modes) != 1 or modes[0] not in ('tcp', 'https')):
-    raise ValueError('--host-igd requires --nat and exactly one TCP or HTTPS mode')
+modes = args.modes or (['tcp'] if args.ipv6 else ['tcp', 'phantun', 'mimic'])
+if args.ipv6 and (assisted or managed or any(mode != 'tcp' for mode in modes)):
+    raise ValueError('IPv6 currently covers direct TCP, without IPv4 assistance flags')
+if args.host_igd and (not args.nat or len(modes) != 1 or modes[0] != 'tcp'):
+    raise ValueError('--host-igd requires --nat and exactly one TCP mode')
 if args.nat and (assisted == args.host_igd or managed or args.ipv6):
     raise ValueError('--nat requires IPv4 and one of --assisted or --host-igd')
-if args.verify_member_round and not (args.nat and assisted and all(m in ('tcp','https') for m in modes)):
-    raise ValueError('--verify-member-round requires coordinated dual NAT with TCP or HTTPS')
-if args.verify_faketcp_cold and not (args.nat and assisted and not args.verify_raw_retry and modes == ['faketcp']):
-    raise ValueError('--verify-faketcp-cold requires coordinated dual NAT with FakeTCP')
-if args.verify_raw_retry and not (args.nat and assisted and all(m in ('phantun','faketcp','mimic','tcpraw') for m in modes)):
+if args.verify_member_round and not (args.nat and assisted and all(mode == 'tcp' for mode in modes)):
+    raise ValueError('--verify-member-round requires coordinated dual NAT with TCP')
+if args.verify_raw_retry and not (args.nat and assisted and all(m in ('phantun', 'mimic') for m in modes)):
     raise ValueError('--verify-raw-retry requires coordinated dual NAT and a raw TCP carrier')
 if args.verify_next_raw_candidate and not args.verify_raw_retry:
     raise ValueError('--verify-next-raw-candidate requires --verify-raw-retry')
@@ -116,7 +113,7 @@ def launch(index):
     environment.setdefault('RUST_LOG', 'conwu=debug')
     if assisted and index == 1:
         environment['CONWU_LAB_FORCE_ASSISTANCE'] = '1'
-    if (args.verify_member_round or args.verify_faketcp_cold) and index < 2:
+    if args.verify_member_round and index < 2:
         environment['CONWU_LAB_ONLY_MEMBER_ASSIST'] = '1'
     if managed:
         environment['CONWU_LAB_FORCE_MANAGED'] = '1'
@@ -163,18 +160,10 @@ try:
                 }}""" if host_gateway else ''
             forward_mapped = f'iifname "{wan}" ct status dnat ip daddr 10.220.1.2 tcp dport 48000 counter accept' if host_gateway else ''
             discover = f'iifname "{lan}" udp dport 1900 accept\n iifname "{lan}" tcp dport 49110 accept' if host_gateway else ''
-            translated_ports = ''
-            if args.verify_faketcp_cold and index == 3:
-                # Allocate a fresh sequential port for each TCP mapping at the
-                # host NAT. The peer NAT still preserves source ports.
-                port_map = ', '.join(f'{index} : {42000 + index}' for index in range(512))
-                translated_ports = (f'ip saddr {subnet} oifname "{wan}" meta l4proto tcp '
-                                    f'snat to {public} : numgen inc mod 512 map {{ {port_map} }}')
             rules = f'''table ip conwu_lab_nat {{
                 {mapping}
                 chain egress {{ type filter hook postrouting priority 110; policy accept; }}
                 chain source {{ type nat hook postrouting priority srcnat; policy accept;
-                    {translated_ports}
                     ip saddr {subnet} oifname "{wan}" counter snat to {public}
                 }}
                 chain filtering {{ type filter hook forward priority filter; policy drop;
@@ -193,8 +182,7 @@ try:
             subprocess.run(['ip', 'netns', 'exec', names[index], 'nft', '-f', '-'], input=rules, text=True, check=True)
         (directory / 'topology.json').write_text(json.dumps({
             'scope': 'isolated Linux namespaces; synthetic documentation addresses',
-            'mapping': 'Sequential host TCP SNAT and port-preserving peer SNAT'
-                       if args.verify_faketcp_cold else 'Linux SNAT with default source-port allocation',
+            'mapping': 'Linux SNAT with default source-port allocation',
             'filtering': 'conntrack replies or a host-negotiated IGD lease' if args.host_igd else 'conntrack replies',
             'gatewayMappingDisabled': not args.host_igd, 'preconfiguredPortForward': False, 'businessRelay': False,
             'coordinatorNamespace': names[2] if assisted else None, 'clientNamespaces': names[:2], 'routerNamespaces': names[3:],
@@ -260,13 +248,10 @@ try:
             subprocess.run(['ip', 'netns', 'exec', names[2], 'python3', '-c', check, endpoint], check=True)
         invitation = rpc(0, {'method': 'network', 'networkId': host, 'network': {'action': 'invite-compact', 'expectedNetwork': host}})
         host_pair = next(n for n in invitation['status']['networks'] if n['id'] == host)['status']['pairing']
-        join_code = host_pair['code']
-        if args.verify_faketcp_cold:
-            join_code = host_pair['shareCode']
-            assert re.fullmatch(r'[0-9A-Z]{4}(?:-[0-9A-Z]{4}){3}@https://\S+', join_code), 'expected full coordinator invitation'
+        join_code = host_pair.get('shareCode') or host_pair['code']
         if args.ipv6:
             assert len(host_pair['code'].replace('-', '')) == 36
-        measure_syn = args.nat and assisted and mode in ('tcp', 'https')
+        measure_syn = args.nat and assisted and mode == 'tcp'
         if measure_syn:
             host_port = int(endpoint.rsplit(':', 1)[1])
             watch_peer_syn(3, '198.51.100.1', 'sport', host_port)
@@ -286,7 +271,7 @@ try:
             }'''
             subprocess.run(['ip','netns','exec',names[2],'nft','-f','-'], input=rules, text=True, check=True)
         joined = rpc(1, {'method': 'network', 'network': {'action': 'join-compact', 'code': join_code,
-                                                          'coordinatedOnly': args.verify_faketcp_cold, 'name': mode}})
+                                                          'name': mode}})
         guest = joined['status']['selectedNetworkId']
         if args.verify_raw_retry:
             def retry_started():
@@ -359,58 +344,13 @@ try:
             restart_began = time.monotonic()
             host_log = directory / 'process-0.log'
             host_offset = host_log.stat().st_size
-            restarted = 0 if args.verify_faketcp_cold else 1
-            stop_time_ms = time.time_ns() // 1_000_000
+            restarted = 1
             rpc(restarted, {'method': '_stop'})
             processes[restarted].wait(timeout=18)
-            if args.verify_faketcp_cold:
-                wait('FakeTCP cold outage', lambda: row(1, guest)['directPeers'] == 0)
-                # The first host observation fails while its backend is coming up.
-                # Re-enable the same configured observer once the fallback is ready.
-                blocked = f"""table ip conwu_cold_stun {{
-                    chain filter {{ type filter hook forward priority -1; policy accept;
-                        ip daddr {coordinator_address} tcp dport 1145 drop
-                    }}
-                }}"""
-                subprocess.run(['ip', 'netns', 'exec', names[3], 'nft', '-f', '-'],
-                               input=blocked, text=True, check=True)
             processes[restarted] = launch(restarted)
             wait('backend restart ' + mode, lambda: backend_ready(restarted))
-            if args.verify_faketcp_cold:
-                restart_log = directory / f'process-0-restart-{launches[0]-1}.log'
-                wait('FakeTCP fallback receiver after STUN failure',
-                     lambda: 'FakeTCP 同源观察暂未建立' in restart_log.read_text(encoding='utf-8', errors='replace'))
-                run('ip', 'netns', 'exec', names[3], 'nft', 'delete', 'table', 'ip', 'conwu_cold_stun')
             wait('saved-member NAT reconnection ' + mode, lambda: row(0, host)['directPeers'] == 1 and row(1, guest)['directPeers'] == 1)
             restart_seconds = round(time.monotonic() - restart_began, 2)
-            if args.verify_faketcp_cold:
-                def successful_rounds(index):
-                    rounds = {}
-                    with (directory / str(index) / 'conwu.log.jsonl').open(encoding='utf-8') as log:
-                        for line in log:
-                            entry = json.loads(line).get('punch')
-                            if not entry:
-                                continue
-                            if (entry['start_unix_ms'] >= stop_time_ms and entry['flow'] == 'reconnect'
-                                    and entry['transport'] == mode and entry['close_reason'] == 'success'):
-                                rounds[entry['round']] = entry
-                    return rounds
-
-                def verified_candidate():
-                    host_rounds, guest_rounds = successful_rounds(0), successful_rounds(1)
-                    for round_id in host_rounds.keys() & guest_rounds.keys():
-                        host_attempts = host_rounds[round_id]['attempts'].values()
-                        guest_attempts = guest_rounds[round_id]['attempts'].values()
-                        fresh_source = any(attempt['role'] == 'burst' and attempt.get('l_mid')
-                                           and attempt['l_mid'] != listen for attempt in host_attempts)
-                        verified = any('mesh_verified' in candidate['times_ms']
-                                       for attempt in guest_attempts for candidate in attempt['sockets'])
-                        if fresh_source and verified:
-                            return round_id
-                    return None
-
-                wait('coordinated FakeTCP candidate MeshLink verification', verified_candidate)
-                verified_round = verified_candidate()
             if args.verify_member_round:
                 def fired(path, offset, local_id):
                     with path.open('rb') as log:
@@ -433,7 +373,7 @@ try:
                 for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
                     run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', target)
         results.append({'mode': mode, 'assisted': assisted, 'managed': managed, 'outerIpv6': args.ipv6, 'dualSnatWithConntrackFiltering': args.nat, 'unsolicitedHostEntryBlocked': args.nat, 'guestRestartRecovery': args.nat and not args.verify_raw_retry, 'pairingAndBidirectionalData': True, 'adapter':'Linux.TUN' if real_tun else 'Memory', 'seconds': round(time.monotonic() - begin, 2)})
-        if args.nat and not args.verify_raw_retry and not args.verify_faketcp_cold:
+        if args.nat and not args.verify_raw_retry:
             results[-1]['guestRestartSeconds'] = restart_seconds
         if args.host_igd:
             results[-1].update(unsolicitedHostEntryBlocked=False, hostAssignedExternalPort=51000, hostListenPort=48000)
@@ -441,9 +381,6 @@ try:
             results[-1]['outboundPeerSynBeforeApproval'] = syn
         if args.verify_member_round:
             results[-1]['bothExecutedSameRoundAfterRestart'] = True
-        if args.verify_faketcp_cold:
-            results[-1].update(guestRestartRecovery=False, hostRestartRecovery=True, initialStunFailureRecovered=True, fullCoordinatorInvitation=True,
-                               hostRestartSeconds=restart_seconds, verifiedFakeTcpMemberRound=verified_round)
         if args.verify_raw_retry:
             results[-1]['rawRetryAfterFirstRoundLoss'] = True
             results[-1]['selectedRawCandidate'] = int(selected[1])
@@ -451,7 +388,7 @@ try:
             results[-1]['outboundPeerSynAfterRetry'] = raw_syn
         print(json.dumps(results[-1]), flush=True)
     result_name = ('nat-' if args.nat else '') + ('host-igd-' if args.host_igd else 'ipv6-' if args.ipv6 else 'managed-' if managed else 'assisted-' if assisted else '') + ('tun-lab-result.json' if real_tun else 'native-lab-result.json')
-    result_directory = directory if args.verify_raw_retry or args.verify_faketcp_cold else root / 'out'
+    result_directory = directory if args.verify_raw_retry else root / 'out'
     (result_directory / result_name).write_text(json.dumps(results, indent=2))
 finally:
     for index in range(len(processes)):

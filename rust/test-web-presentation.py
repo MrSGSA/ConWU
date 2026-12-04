@@ -388,11 +388,16 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         page.locator('button[data-ui-section="port"]').click()
         assert page.locator('#settings-fields input[type=checkbox]').count() == 0
         page.locator('button[data-ui-section="network"]').click()
+        protocols = page.locator('input[name="protocol"]')
+        assert protocols.evaluate_all('(inputs) => inputs.map(input => input.value)') == ['phantun', 'mimic', 'tcp']
+        assert page.locator('input[name="protocol"][value="phantun"]').is_checked()
+        assert page.locator('[data-key="streamFlowLanes"]').count() == 0
         page.locator('input[name="mode"][value="existing"]').check()
         page.locator('button[data-ui-section="entry"]').click()
         assert '当前协议使用 IPv4' in page.locator('#settings-fields').inner_text()
         page.locator('button[data-ui-section="network"]').click()
         page.locator('input[name="protocol"][value="tcp"]').check()
+        assert page.locator('[data-key="streamFlowLanes"]').is_visible()
         page.locator('input[name="mode"][value="existing"]').check()
         page.locator('button[data-ui-section="entry"]').click()
         assert '支持 IPv4／IPv6' in page.locator('#settings-fields').inner_text()
@@ -610,6 +615,7 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         def injected_join(route):
             body = route.request.post_data_json
             if body.get('method') == 'network' and body.get('network',{}).get('action') == 'join-compact':
+                assert 'tcpStun' not in body['network']
                 feed['status'] = pending
                 route.fulfill(json=dict(ok=True, api=1, status=pending,
                     operation=dict(id=body['operationId'], completed=True, phase='', error='')))
@@ -617,6 +623,8 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
                 route.continue_()
         page.route(control['origin']+'/api/command', injected_join)
         page.locator('button[data-page="join"]').first.click()
+        assert not page.locator('#join-card textarea').count()
+        assert not page.locator('#join-card #join-stun-settings').count()
         page.locator('#join-invite').fill(ipv4_code)
         page.locator('#join-submit').click()
         page.wait_for_function("() => document.querySelector('#join-card .join-progress strong')?.textContent==='正在联系主机'")
@@ -659,6 +667,7 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
             mouseDragAcrossRefresh=True, multilineLogSelection=True, pendingLogsCatchUp=True,
             inputSelection=True, dialogSelection=True, ipv4Default16=True, explicitIpv6Code36=True,
             newRequestBadgeWhileSelecting=True, joinSetupPhase=True, joinFailureVisible=True,
+            activeCarriers=['phantun', 'mimic', 'tcp'], tcpStunInCreateOnly=True,
             decisionsRemoveCards=True, pendingRequestRemoval=True, revokedNetworkRemoval=True,
             committedJoinVisible=True, inlineNetworkActions=True, projectionEndingHandoff=True, uuStateCompatible=True,
             uuExcludesUnapproved=True, uuTrafficConfirmation=True, updateDismissal=True,

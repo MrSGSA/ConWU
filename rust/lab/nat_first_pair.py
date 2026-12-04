@@ -17,9 +17,9 @@ import time
 
 
 REPO = Path(__file__).resolve().parents[2]
-RAW_MODES = ("faketcp", "phantun", "mimic", "tcpraw")
-MODES = (*RAW_MODES, "tcp", "https")
-REFLEXIVE_WORKERS = {"mimic": "conwu-raw", "phantun": "conwu-phantun", "tcpraw": "conwu-raw"}
+RAW_MODES = ("phantun", "mimic")
+MODES = (*RAW_MODES, "tcp")
+REFLEXIVE_WORKERS = {"mimic": "conwu-raw", "phantun": "conwu-phantun"}
 TOPOLOGIES = {"3-4": (3, 4), "4-3": (4, 3)}
 PACKAGE_SHA = "0f90ae1341ecd649a1c72bfd38fb70344b253b5bbdc7664d5036dc2d073c1cd6"
 WAN = ("192.0.2.1", "198.51.100.1")
@@ -181,7 +181,7 @@ def explain(error):
     return text[:360]
 
 
-BINARIES = ("conwu", "components/conwu-raw", "components/conwu-phantun", "components/udp2raw-native")
+BINARIES = ("conwu", "components/conwu-raw", "components/conwu-phantun")
 
 
 def binary_tree_digest(directory):
@@ -789,14 +789,7 @@ def captured_packets(path):
             yield json.loads(line)
 
 
-def guest_reflexive_socket(trial, mode, actual_port):
-    if mode == "faketcp":
-        local_ports = {p["dport"] for p in captured_packets(trial.evidence / "guest-lan.jsonl")
-                       if p.get("source") == WAN[0] and p["sport"] == actual_port and p["target"] == LAN[1]
-                       and p["syn"] and not p["ack"]}
-        if len(local_ports) != 1:
-            raise RuntimeError("expected one FakeTCP source lease before approval")
-        return f"{LAN[1]}:{local_ports.pop()}"
+def guest_reflexive_socket(trial, mode):
     listeners = []
     for pid in command("ip", "netns", "pids", trial.names[1]).split():
         try:
@@ -814,8 +807,8 @@ def guest_reflexive_socket(trial, mode, actual_port):
     return listeners[0]
 
 
-def probe_foreign_source(trial, mode, actual_port):
-    host, port = guest_reflexive_socket(trial, mode, actual_port).rsplit(":", 1)
+def probe_foreign_source(trial, mode):
+    host, port = guest_reflexive_socket(trial, mode).rsplit(":", 1)
     if host != LAN[1]:
         raise RuntimeError("round-scoped guest receiver used an unexpected address")
     probe = """
@@ -827,25 +820,20 @@ with socket.socket() as stream:
     try:
         stream.connect((sys.argv[2], int(sys.argv[3])))
         outcome = 'connected'
-        if sys.argv[4] == 'tcpraw':
-            try:
-                outcome = 'closed' if not stream.recv(1) else 'data'
-            except ConnectionResetError:
-                outcome = 'closed'
     except ConnectionRefusedError:
         outcome = 'refused'
     except TimeoutError:
         outcome = 'timeout'
     print(json.dumps({'outcome': outcome, 'sourcePort': source, 'destinationPort': int(sys.argv[3])}))
 """
-    return json.loads(command(*trial.ns(4, "python3", "-B", "-c", probe, GUEST_GATEWAY, host, port, mode)))
+    return json.loads(command(*trial.ns(4, "python3", "-B", "-c", probe, GUEST_GATEWAY, host, port)))
 
 
 def run_peer_reflexive(release, run, mode, *, baseline):
     # Keep TCP STUN on the stepped pool and translate only peer traffic beyond it.
     port = 39091
     trial = Trial(f"hotspot-reflexive-{mode}", (4, 2), release, run, hotspot=2)
-    before_approval = None if baseline else lambda: probe_foreign_source(trial, mode, port)
+    before_approval = None if baseline else lambda: probe_foreign_source(trial, mode)
     row = run_first_pair(trial, "hotspot-4-2", mode, shifted_host_port=port, before_approval=before_approval)
     guest_rounds = first_rounds(trial.evidence / "guest-rounds.json")
     offered = sorted({port for trace in guest_rounds for attempt in trace["attempts"].values()
@@ -863,9 +851,7 @@ def run_peer_reflexive(release, run, mode, *, baseline):
     row["peerReflexive"] = evidence
     observed = row["namespacesCleaned"] and bool(offered and port not in offered and delivered)
     if baseline:
-        # FakeTCP may exchange SYN-ACKs without completing native pairing.
-        row["passed"] = (observed and row["first"]["stage"] == "pairing" and not row["first"]["passed"]
-                         and (mode == "faketcp" or not replied))
+        row["passed"] = observed and row["first"]["stage"] == "pairing" and not row["first"]["passed"] and not replied
     else:
         foreign = row["first"].get("foreignSource", {})
         source_port, target_port = foreign.get("sourcePort"), foreign.get("destinationPort")
@@ -874,9 +860,8 @@ def run_peer_reflexive(release, run, mode, *, baseline):
         foreign_replies = sum(p.get("source") == LAN[1] and p["dport"] == source_port
                               and p["sport"] == target_port and p["syn"] and p["ack"] for p in packets)
         evidence.update(foreignSyns=foreign_syns, foreignSynAcks=foreign_replies)
-        foreign_rejected = (foreign.get("outcome") == "closed" and foreign_replies > 0 if mode == "tcpraw"
-                            else foreign.get("outcome") == "refused" and not foreign_replies)
-        row["passed"] = (observed and bool(sent if mode == "faketcp" else replied) and row["milestoneCasePassed"]
+        foreign_rejected = foreign.get("outcome") == "refused" and not foreign_replies
+        row["passed"] = (observed and bool(replied) and row["milestoneCasePassed"]
                          and any(p["remote"] == f"{WAN[0]}:{port}" for p in selected)
                          and row["first"]["paths"][1]["outerTarget"] == f"{WAN[0]}:{port}"
                          and foreign_rejected and foreign_syns > 0)
@@ -1036,7 +1021,7 @@ def main():
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--archive", type=Path, default=REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz")
     parser.add_argument("--sha256", default=PACKAGE_SHA)
-    parser.add_argument("--expect", choices=("baseline", "milestone", "legacy-tcpraw", "tcp-nat-behavior", "explicit-entry-random", "random-stop", "local-port-pools", "dual-first-pair", "dual-recovery", "dual-noise",
+    parser.add_argument("--expect", choices=("baseline", "milestone", "tcp-nat-behavior", "explicit-entry-random", "random-stop", "local-port-pools", "dual-first-pair", "dual-recovery", "dual-noise",
                                              "six-rounds", "absent-host", *reflexive_cases), default="baseline")
     parser.add_argument("--stride", type=int, choices=(-STRIDE, STRIDE), default=STRIDE)
     parser.add_argument("--mode", choices=MODES, action="append", help="only run these matrix modes")
@@ -1197,21 +1182,6 @@ def main():
         write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
                    "archiveSHA256": args.sha256, "cases": rows})
         return 0 if passed else 1
-    if args.expect == "legacy-tcpraw":
-        legacy = live / "legacy"
-        legacy.mkdir()
-        coordinator, _ = release_build(REPO / "out/releases/160n/ConWU-1.6.0-linux-x64.tar.gz", PACKAGE_SHA, legacy)
-        row = run_case("3-4", "tcpraw", release, run, coordinator_release=coordinator)
-        first = row["first"]
-        host, guest = row["rounds"]["host"], row["rounds"]["guest"]
-        passed = (first["stage"] == "pairing" and not first["passed"]
-                  and "固定的建网端预测角色" in first.get("error", "")
-                  and all(row["outboundSyns"]) and bool(host["ids"]) and host["ids"] == guest["ids"]
-                  and host["firstAttemptRoles"] == ["burst"] and guest["firstAttemptRoles"] == ["dial"])
-        write_json(run / "summary.json", {"expect": args.expect, "passed": passed, "build": build,
-                   "archiveSHA256": args.sha256, "coordinatorSHA256": PACKAGE_SHA, "cases": [row]})
-        return 0 if passed else 1
-
     results = []
     for topology in TOPOLOGIES:
         for mode in args.mode or MODES:
@@ -1229,9 +1199,6 @@ def main():
                     return False
                 if row["topology"] == "3-4":
                     return not first["passed"] and first["stage"] == "pairing" and len(host["ids"]) > 1
-                # The 160n forward FakeTCP result varies with its candidate ranking.
-                if row["mode"] == "faketcp" and not first["passed"]:
-                    return first["stage"] == "pairing"
             return first["passed"] and first.get("data") is True
         passed = all(expected(row) for row in results)
     else:

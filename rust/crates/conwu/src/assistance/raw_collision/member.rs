@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn member_round_retains_signed_endpoints_past_prediction_ttl_until_both_finish() -> Result<()> {
-        for mode in ["phantun", "mimic", "tcp", "https", "tcpraw", "faketcp"] {
+        for mode in ["tcp", "phantun", "mimic"] {
             verify_member_round(mode)?;
         }
         Ok(())

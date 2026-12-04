@@ -3,7 +3,7 @@ name = "conwu-raw"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-2.0-only"
-description = "ConWU optional Mimic and TCPRAW datagram carriers"
+description = "ConWU Mimic datagram carrier"
 
 [dependencies]
 fake-tcp = { path = "../fake-tcp" }

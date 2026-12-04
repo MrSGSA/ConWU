@@ -43,7 +43,7 @@ const RAW_CANDIDATE_WAIT: Duration = crate::assistance::RAW_CANDIDATE_WAIT;
 const RAW_CANDIDATE_HELPER_WAIT: Duration = Duration::from_secs(3);
 const RAW_CANDIDATE_RPC_WAIT: Duration = Duration::from_millis(470);
 const MIMIC_CANDIDATE_WINDOW: Duration = crate::assistance::MIMIC_OFFER_WINDOW;
-const FAKETCP_OBSERVATION_RETRY: Duration = Duration::from_secs(4);
+
 const PAIR_RPC_WAIT: Duration = Duration::from_secs(3);
 const PAIR_RPC_ATTEMPTS: u8 = 3;
 const RAW_APPROVAL_RPC_ATTEMPTS: u8 = 5;
@@ -110,36 +110,6 @@ async fn raw_candidates_are_staggered_and_hold_at_most_eight_slots() -> Result<(
 
 #[cfg(test)]
 #[tokio::test]
-async fn coordinated_faketcp_does_not_reuse_a_listener_without_a_ready_receiver() -> Result<()> {
-    let app = crate::tests::app().await?;
-    let mut settings = Settings::default();
-    settings.listen_port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    settings.tcp_stun.clear();
-    let key = ("faketcp".to_owned(), settings.listen_port);
-    let cancel = CancellationToken::new();
-    let finished = CancellationToken::new();
-    let listener = Listener {
-        cancel: cancel.clone(), finished: finished.clone(),
-        policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None, direct_service: None },
-        observation_error: None,
-        observation_retry_at: None,
-        ipv6: None,
-        ipv4_finished: finished.clone(),
-        gateway: None,
-    };
-    app.engine.listeners.lock().unwrap().insert(key.clone(), listener);
-    let old = cancel.clone();
-    let task = tokio::spawn(async move { old.cancelled().await; finished.cancel(); });
-    let result = app.engine.prepare_faketcp_receiver(&settings).await;
-    assert!(cancel.is_cancelled());
-    task.await?;
-    assert!(result.is_err());
-    assert!(!app.engine.listeners.lock().unwrap().contains_key(&key));
-    Ok(())
-}
-
-#[cfg(test)]
-#[tokio::test]
 async fn interrupted_mimic_stop_waits_for_the_same_helper_on_retry() -> Result<()> {
     let app = crate::tests::app().await?;
     let key = ("mimic".to_owned(), 44680);
@@ -147,8 +117,8 @@ async fn interrupted_mimic_stop_waits_for_the_same_helper_on_retry() -> Result<(
     let finished = CancellationToken::new();
     app.engine.listeners.lock().unwrap().insert(key.clone(), Listener {
         cancel: cancel.clone(), finished: finished.clone(),
-        policy: ListenerPolicy { stun: vec![], autonomous: true, tls_peer: None, direct_service: None },
-        observation_error: None, observation_retry_at: None,
+        policy: ListenerPolicy { stun: vec![], autonomous: true },
+
         ipv6: None,
         ipv4_finished: finished.clone(),
         gateway: None,
@@ -173,7 +143,6 @@ struct GuestExchange<'a> {
     key: KeyExchange,
     rejoin: Option<(String, conwu_core::rejoin::Proof)>,
     stun_servers: &'a [String],
-    local_stun_override: bool,
 }
 
 struct GuestAttempt {
@@ -193,7 +162,6 @@ struct GuestPair<'a> {
     collision: Option<CollisionPath>,
     stream_peer: Option<SocketAddr>,
     observation: Option<crate::raw::ClientObservation>,
-    stun_override: Option<&'a [String]>,
     stop: &'a CancellationToken,
 }
 
@@ -347,7 +315,7 @@ pub struct Metrics {
     pub peer_paused: bool,
     pub pkarr: Value,
     pub local_endpoints: Vec<String>,
-    pub faketcp_stun_endpoint: Option<SocketAddr>,
+
     pub gateway_endpoint: Option<SocketAddr>,
 }
 struct Route {
@@ -508,27 +476,19 @@ impl Running {
 struct ListenerPolicy {
     stun: Vec<String>,
     autonomous: bool,
-    tls_peer: Option<String>,
-    direct_service: Option<String>,
+
 }
 struct Listener {
     cancel: CancellationToken,
     finished: CancellationToken,
     policy: ListenerPolicy,
-    observation_error: Option<crate::raw::LocalCarrierError>,
-    observation_retry_at: Option<Instant>,
+
+
     ipv6: Option<IpAddr>,
     ipv4_finished: CancellationToken,
     gateway: Option<crate::gateway::Mapping>,
 }
-impl Listener {
-    fn observation_retry_due(&self) -> bool {
-        self.observation_retry_at.is_some_and(|retry_at| Instant::now() >= retry_at)
-    }
-}
 pub struct Engine {
-    pub store: Arc<crate::store::Store>,
-    pub fake_mappings: RwLock<HashMap<u16, Arc<crate::native_map::Mapping>>>,
     pub(crate) stun_cursor: Mutex<HashMap<(String, u16), usize>>,
     tcp_prediction: tcp_prediction::Cache,
     assists: Mutex<HashMap<String, CancellationToken>>,
@@ -556,7 +516,6 @@ pub struct Engine {
 }
 impl Engine {
     pub fn new(
-        store: Arc<crate::store::Store>,
         identity: TlsIdentity,
         events: mpsc::Sender<Event>,
         components: PathBuf,
@@ -564,8 +523,6 @@ impl Engine {
         pkarr: Arc<pkarr::Client>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            store,
-            fake_mappings: RwLock::new(HashMap::new()),
             stun_cursor: Mutex::new(HashMap::new()),
             tcp_prediction: tcp_prediction::Cache::default(),
             assists: Mutex::new(HashMap::new()),
@@ -690,12 +647,6 @@ impl Engine {
                 network.settings.mode()?,
                 &network.settings,
                 !network.settings.existing_only(),
-                if !network.created_here && profile.pair.mode == "https" {
-                    profile.pair.transport_key_pin.as_deref()
-                } else {
-                    None
-                },
-                false,
             )
             .await?;
             let changed_member = remote_member(previous) != remote_member(profile);
@@ -821,12 +772,6 @@ impl Engine {
             &mode,
             &network.settings,
             !network.settings.existing_only(),
-            if !network.created_here && profile.pair.mode == "https" {
-                profile.pair.transport_key_pin.as_deref()
-            } else {
-                None
-            },
-            false,
         )
         .await?;
         tracing::info!(%mode, adapter_ms = adapter_time.as_millis(),
@@ -990,11 +935,7 @@ impl Engine {
         self.sync_gateway(listener, port, true);
         if listener.ipv4_finished.is_cancelled() { return None; }
         let (endpoint, local) = listener.gateway.as_ref()?.endpoint()?;
-        if mode == "faketcp" {
-            let mappings = self.fake_mappings.read().unwrap();
-            let mapping = mappings.get(&port)?;
-            if mapping.cancel.is_cancelled() || mapping.local.ip() != local { return None; }
-        } else if raw_tcp_mode(mode) {
+        if raw_tcp_mode(mode) {
             let controls = self.raw_controls.lock().unwrap();
             let source = controls.get(&(mode.into(), port))?.source.ip();
             if !source.is_unspecified() && source != local { return None; }
@@ -1087,8 +1028,6 @@ impl Engine {
         mode: &str,
         settings: &Settings,
         autonomous: bool,
-        tls_peer: Option<&str>,
-        require_observation: bool,
     ) -> Result<()> {
         let _transaction = self.listener_transaction.lock().await;
         let port = settings.listen_port;
@@ -1102,27 +1041,11 @@ impl Engine {
                 stun.to_vec()
             },
             autonomous: !stream_mode(mode) && autonomous,
-            tls_peer: if mode == "https" {
-                tls_peer.map(str::to_owned)
-            } else {
-                None
-            },
-            direct_service: (mode == "faketcp" && autonomous && settings.discovery_mode == "coordinator"
-                && !settings.service.is_empty()).then(|| settings.service.clone()),
         };
-        let (unchanged, observation_retry_due) = self.listeners.lock().unwrap().get(&key)
-            .map(|listener| (
-                listener.policy == policy && !listener.cancel.is_cancelled() && !listener.finished.is_cancelled(),
-                listener.observation_retry_due(),
-            )).unwrap_or_default();
-        let retry_observation = observation_retry_due && !self.networks.read().unwrap().values().any(|running| {
-            let network = running.config.read().unwrap();
-            network.settings.mode().ok() == Some(mode)
-                && network.settings.listen_port == port
-                && (running.metrics.read().unwrap().connected || running.pair_delivery_pending()
-                    || running.reconnect.lock().unwrap().collision_active())
+        let unchanged = self.listeners.lock().unwrap().get(&key).is_some_and(|listener| {
+            listener.policy == policy && !listener.cancel.is_cancelled() && !listener.finished.is_cancelled()
         });
-        if unchanged && !retry_observation && (!require_observation || self.faketcp_receiver(port).is_ok()) {
+        if unchanged {
             if let Some(listener) = self.listeners.lock().unwrap().get_mut(&key) {
                 self.sync_gateway(listener, port, gateway);
             }
@@ -1132,23 +1055,16 @@ impl Engine {
         let finished = CancellationToken::new();
         if !stream_mode(mode) {
             let stop = self.cancel.child_token();
-            let ipv6_listener = if matches!(mode, "phantun" | "mimic" | "tcpraw") || policy.direct_service.is_some() {
-                let preferred = if let Some(service) = &policy.direct_service {
-                    direct_paths::coordinator_ipv6_route(service).await
-                } else { None };
-                match crate::raw::Ipv6Listener::open(self, mode, port, preferred, &stop).await {
-                    Ok(listener) => Some(listener),
-                    Err(error) => {
-                        tracing::debug!(%mode, reason = %crate::logging::redact(&error.to_string()), "原始承载 IPv6 接收器未就绪");
-                        None
-                    }
+            let ipv6_listener = match crate::raw::Ipv6Listener::open(self, mode, port, &stop).await {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    tracing::debug!(%mode, reason = %crate::logging::redact(&error.to_string()), "原始承载 IPv6 接收器未就绪");
+                    None
                 }
-            } else {
-                None
             };
             let ipv6 = ipv6_listener.as_ref().map(crate::raw::Ipv6Listener::address);
             let ipv4_finished = if ipv6.is_some() { CancellationToken::new() } else { finished.clone() };
-            let observation_error = match crate::raw::listen(
+            match crate::raw::listen(
                 self,
                 mode,
                 port,
@@ -1156,14 +1072,12 @@ impl Engine {
                 autonomous,
                 stop.clone(),
                 ipv4_finished.clone(),
-                require_observation,
             )
             .await {
-                Ok(error) => error,
-                Err(error) if ipv6.is_some() && !require_observation => {
+                Ok(()) => {},
+                Err(error) if ipv6.is_some() => {
                     ipv4_finished.cancel();
                     tracing::debug!(%mode, reason = %crate::logging::redact(&error.to_string()), "原始承载使用 IPv6 接收器");
-                    None
                 }
                 Err(error) => return Err(error),
             };
@@ -1179,15 +1093,10 @@ impl Engine {
                     ipv4_finished.cancelled().await;
                 });
             }
-            let observation_retry_at = observation_error.as_ref()
-                .filter(|_| ipv6.is_none() || !stun.is_empty())
-                .map(|_| Instant::now() + FAKETCP_OBSERVATION_RETRY);
             let mut listener = Listener {
                     cancel: stop,
                     finished,
                     policy,
-                    observation_error,
-                    observation_retry_at,
                     ipv6,
                     ipv4_finished,
                     gateway: None,
@@ -1203,8 +1112,8 @@ impl Engine {
                 cancel: cancel.clone(),
                 finished: finished.clone(),
                 policy,
-                observation_error: None,
-                observation_retry_at: None,
+
+
                 ipv6: ipv6.as_ref().map(|_| Ipv6Addr::UNSPECIFIED.into()),
                 ipv4_finished: finished.clone(),
                 gateway: None,
@@ -1216,7 +1125,6 @@ impl Engine {
             let engine = self.clone();
             let stop = cancel.clone();
             let mode = mode.to_string();
-            let tls_peer = tls_peer.map(str::to_owned);
             tasks.push(async move {
                 loop {
                     let accept = tokio::select! {_=stop.cancelled()=>break,r=listener.accept()=>r};
@@ -1230,19 +1138,12 @@ impl Engine {
                     let server = engine.clone();
                     let mode = mode.clone();
                     let token = stop.child_token();
-                    let tls_peer = tls_peer.clone();
                     engine.tracker.spawn(async move {
                         let _permit = permit;
-                        let handshake = async {
-                            if let Some(pin) = tls_peer {
-                                transport::client_socket(&mode, socket, &pin, false, &token).await
-                            } else {
-                                transport::accept(&mode, socket, &server.identity, &token).await
-                            }
-                        };
-                        if let Ok(pipe) =
-                            tokio::select! {_=token.cancelled()=>return,r=handshake=>r}
-                        {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        if let Ok(pipe) = transport::socket_pipe(socket, &token) {
                             server.serve(pipe, mode, endpoint, None).await;
                         }
                     });
@@ -1256,39 +1157,8 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) async fn prepare_faketcp_receiver(self: &Arc<Self>, settings: &crate::model::Settings) -> Result<()> {
-        self.listen("faketcp", settings, true, None, true).await?;
-        self.faketcp_receiver(settings.listen_port)?;
-        Ok(())
-    }
 
-    pub(crate) async fn prepare_faketcp_entry(self: &Arc<Self>, settings: &Settings) -> Result<()> {
-        if let Some(source) = direct_paths::coordinator_ipv6_route(&settings.service).await {
-            self.listen("faketcp", settings, true, None, false).await?;
-            let key = ("faketcp".to_owned(), settings.listen_port);
-            let ipv6_ready = self.listeners.lock().unwrap().get(&key).is_some_and(|listener| {
-                listener.ipv6 == Some(source) && !listener.cancel.is_cancelled() && !listener.finished.is_cancelled()
-            });
-            if ipv6_ready {
-                return Ok(());
-            }
-        }
-        self.prepare_faketcp_receiver(settings).await
-    }
 
-    fn faketcp_receiver(&self, port: u16) -> Result<Arc<crate::native_map::Mapping>> {
-        let mapping = self.fake_mappings.read().unwrap().get(&port)
-            .filter(|mapping| !mapping.cancel.is_cancelled()).cloned();
-        if let Some(mapping) = mapping { return Ok(mapping); }
-        if let Some(error) = self.listeners.lock().unwrap().get(&("faketcp".to_owned(), port))
-            .and_then(|listener| listener.observation_error.clone())
-        {
-            let error = anyhow::Error::new(error);
-            let reason = crate::logging::redact(&format!("{error:#}"));
-            return Err(error.context(format!("FakeTCP 同源接收器启动失败：{reason}")));
-        }
-        anyhow::bail!("FakeTCP 同源接收器已停止，请重新启动该网络")
-    }
     async fn try_dial(
         self: &Arc<Self>,
         id: &str,
@@ -1370,26 +1240,6 @@ impl Engine {
         let profile = config.profile.as_ref().unwrap();
         let mode = config.settings.mode()?;
         if !config.settings.existing_only() && !stream_mode(mode) {
-            if mode == "faketcp" {
-                let mapping = self
-                    .fake_mappings
-                    .read()
-                    .unwrap()
-                    .get(&config.settings.listen_port)
-                    .cloned();
-                if let Some(mapping) = mapping {
-                    let greeting = running.member_greeting(profile)?;
-                    mapping
-                        .punch(endpoint, !config.created_here, &greeting, false)
-                        .await?;
-                    return Ok(None);
-                }
-                // A normal client can still reach the peer's explicit/UPnP
-                // receiver when STUN is temporarily unavailable locally.
-                if config.created_here {
-                    return Ok(None);
-                }
-            }
             let control = self
                 .raw_controls
                 .lock()
@@ -1415,7 +1265,7 @@ impl Engine {
                 Some(local) => local,
                 None => SocketAddr::new(discovery::local_route(endpoint)?, port),
             };
-            tokio::select! {_=running.cancel.cancelled()=>anyhow::bail!("network stopped"),r=transport::connect_role_from(mode,endpoint,profile.pair.transport_key_pin.as_deref().unwrap_or(""),local,!config.created_here,&self.identity,&running.cancel)=>r?}
+            tokio::select! {_=running.cancel.cancelled()=>anyhow::bail!("network stopped"),r=transport::connect_from(endpoint, local, &running.cancel)=>r?}
         } else {
             let source_port = running.reconnect.lock().unwrap().raw_source_port(&config.settings, mode, endpoint)?;
             if source_port != config.settings.source_port {
@@ -1463,27 +1313,6 @@ impl Engine {
         self: Arc<Self>, pipe: Pipe, mode: String, endpoint: SocketAddr, bridge: SocketAddr, member: Option<String>,
     ) {
         self.serve_inner(pipe, mode, endpoint, None, None, None, None, Some((bridge, member))).await;
-    }
-    pub(crate) async fn serve_managed(
-        self: Arc<Self>,
-        pipe: Pipe,
-        endpoint: SocketAddr,
-        id: String,
-        context: conwu_core::path::Context,
-        revision: i64,
-        remaining: Duration,
-    ) {
-        self.serve_inner(
-            pipe,
-            "faketcp".into(),
-            endpoint,
-            Some(id),
-            Some((context, revision, remaining)),
-            None,
-            None,
-            None,
-        )
-        .await;
     }
     async fn serve_inner(
         self: Arc<Self>,
@@ -2059,7 +1888,6 @@ impl Engine {
         self: &Arc<Self>,
         id: &str,
         endpoint: Option<SocketAddr>,
-        follow_faketcp_stun: bool,
         name: &str,
         node_private: &str,
     ) -> Result<()> {
@@ -2078,17 +1906,9 @@ impl Engine {
         let native_port = n.settings.listen_port;
         let client = locator.connect().await?;
         let gateway = automatic.then(|| self.gateway_endpoint(&n.settings)).flatten();
-        let native_faketcp = mode == "faketcp";
-        let follow_mapping = native_faketcp && client.endpoint.is_ipv4() && (follow_faketcp_stun || automatic);
-        let direct_path_mode = conwu_core::code::supports_coordinated_direct_paths(mode);
-        ensure!(client.endpoint.is_ipv4() || direct_path_mode, "当前承载的协调配对需要 IPv4");
-        let mut direct_paths = (direct_path_mode && automatic)
-            .then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
-        if native_faketcp && let Some(paths) = direct_paths.as_mut() {
-            paths.ipv6 = paths.ipv6.filter(|endpoint| Some(endpoint.ip()) == client.ipv6_source());
-        }
+        let direct_paths = automatic.then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
         let observe = async {
-            if !automatic || native_faketcp || n.settings.tcp_stun.is_empty() || client.endpoint.is_ipv6() {
+            if !automatic || n.settings.tcp_stun.is_empty() || client.endpoint.is_ipv6() {
                 return Ok(None);
             }
             // Discovery and an invitation own the same observation. Opening a
@@ -2113,33 +1933,9 @@ impl Engine {
             Err(_) if gateway.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
             Err(error) => return Err(error),
         };
-        let endpoint = if follow_mapping {
-            let ipv4 = async {
-                if direct_paths.as_ref().is_none_or(DirectPaths::is_empty) {
-                    self.prepare_faketcp_receiver(&n.settings).await?;
-                }
-                let mapping = self.faketcp_receiver(native_port)?;
-                let observer = mapping.observer.context("FakeTCP 缺少 IPv4 观察端点")?;
-                let mapped = match mapping.observed_endpoint() {
-                    Some(address) => address,
-                    None => retry_pair_step("FakeTCP 同源观察", |error| {
-                        !discovery::stun_address_in_use(error) && discovery::transient_observer(error)
-                    }, |_| mapping.refresh()).await?,
-                };
-                ensure!(discovery::public(mapped.ip()), "FakeTCP TCP STUN 未返回公网地址");
-                Ok::<_, anyhow::Error>(discovery::TcpAddresses { local: mapping.local, mapped, observer })
-            }.await;
-            match ipv4 {
-                Ok(path) => { same_source = Some(path); Some(path.mapped) }
-                Err(_) if gateway.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
-                Err(error) => return Err(error),
-            }
-        } else {
-            same_source.map(|path| path.mapped).or(endpoint).filter(|_| client.endpoint.is_ipv4())
-        };
+        let endpoint = same_source.map(|path| path.mapped).or(endpoint).filter(|_| client.endpoint.is_ipv4());
         let gateway = gateway.or_else(|| automatic.then(|| self.gateway_endpoint(&n.settings)).flatten())
             .filter(|_| client.endpoint.is_ipv4());
-        let native_prepare = native_faketcp && endpoint.is_some();
         let endpoint = endpoint.or(gateway);
         ensure!(endpoint.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()),
             "尚未取得可用的直连候选，请检查本机监听与协调入口");
@@ -2150,7 +1946,7 @@ impl Engine {
         let host = Host::new(name, Some(node_private))?;
         let mut create = json!({
             "Endpoint":endpoint.map(|endpoint| endpoint.to_string()).unwrap_or_default(),"HostRoom":host.ticket.code,"Commitment":host.key.commitment,
-            "Mode":mode,"Ready":!native_prepare,"TcpPrediction":prediction.is_some(),
+            "Mode":mode,"Ready":true,"TcpPrediction":prediction.is_some(),
             "RawHostPrediction":raw_tcp_mode(mode) && n.settings.manual_endpoint.is_empty(),
             "RawMultiCandidate":true,"RawRoundSync":true,"MimicEndpointRotation":mode == "mimic","ProbePlan":probe,"ProbeHash":probe_hash
         });
@@ -2237,9 +2033,6 @@ impl Engine {
             let mut prior_started = Instant::now();
             let mut retry = String::new();
             let mut guest_endpoint = None;
-            let mut prepared = None;
-            let mut prepare_error_reported = false;
-            let mut generation = None;
             let mut probe_stop = stop.child_token();
             let mut mimic_task = None::<tokio::task::JoinHandle<()>>;
             let mut previous_mimic = None;
@@ -2256,20 +2049,7 @@ impl Engine {
                     engine.pair_log("INFO", "首配主机结束 reason=room_removed_or_commitment_revealed".into());
                     break;
                 }
-                let mapping = if native_prepare {
-                    engine.fake_mappings.read().unwrap().get(&native_port).filter(|m| !m.cancel.is_cancelled()).cloned()
-                } else {
-                    None
-                };
-                let current_generation = mapping.as_ref().map(|m| m.generation);
-                if generation != current_generation {
-                    prepared = None;
-                    prior = uuid::Uuid::nil();
-                    generation = current_generation;
-                }
-                let ready = !native_prepare || prepared.is_some();
-                let ready_for = prepared.map(|peer: SocketAddr| peer.to_string()).unwrap_or_default();
-                let mut input = json!({"Token":state["Token"],"Ready":ready,"ReadyFor":ready_for,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
+                let mut input = json!({"Token":state["Token"],"Ready":true,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
                 if automatic && client.endpoint.is_ipv4() {
                     let config = running.config.read().unwrap().clone();
                     input["GatewayEndpoint"] = json!(engine.gateway_endpoint(&config.settings));
@@ -2283,11 +2063,7 @@ impl Engine {
                     });
                     if !listening { input["Ready"] = json!(false); }
                     if automatic && let Some(previous) = same_source {
-                        let mut live = if follow_mapping {
-                            mapping.as_ref().and_then(|m| Some(discovery::TcpAddresses {
-                                local: m.local, mapped: m.observed_endpoint()?, observer: m.observer?,
-                            }))
-                        } else { *running.observed_tcp.read().unwrap() };
+                        let mut live = *running.observed_tcp.read().unwrap();
                         live = live.filter(|p| p.local.port() == native_port && p.observer == previous.observer);
                         let current_endpoint = live.map(|p| p.mapped);
                         if current_endpoint != endpoint && (reported_change.is_none() || current_endpoint != reported_change) {
@@ -2298,11 +2074,6 @@ impl Engine {
                             drift_checks += 1;
                             engine.pair_log("INFO", format!("主机端点漂移 generation={generation} refresh={drift_checks}/2"));
                             let refresh = async {
-                                if follow_mapping {
-                                    let m = mapping.as_ref().context("FakeTCP 同源接收器已退出")?;
-                                    return Ok(discovery::TcpAddresses { local: m.local, mapped: m.refresh().await?,
-                                        observer: m.observer.context("FakeTCP 缺少同源观察器")? });
-                                }
                                 let mut observation = running.tcp_observation.lock().await;
                                 let config = running.config.read().unwrap().clone();
                                 let fresh = discovery::refresh_or_observe_tcp(observation.take(), native_port,
@@ -2315,7 +2086,7 @@ impl Engine {
                                 _ = stop.cancelled() => break,
                                 result = tokio::time::timeout(Duration::from_secs(3), refresh) => result.ok().and_then(Result::ok),
                             };
-                            if !follow_mapping { *running.observed_tcp.write().unwrap() = live; }
+                            *running.observed_tcp.write().unwrap() = live;
                         }
                         if let Some(path) = live.filter(|p| p.local.port() == native_port
                             && same_source.is_some_and(|old| old.observer == p.observer)) {
@@ -2331,10 +2102,6 @@ impl Engine {
                             }
                         } else { input["Ready"] = json!(false); }
                     }
-                }
-                let offered = mapping.as_ref().filter(|_| follow_mapping && ack_for.is_none()).and_then(|m| m.observed_endpoint());
-                if let Some(offered) = offered {
-                    input["NextHostEndpoint"] = json!(offered);
                 }
                 let sent = Instant::now();
                 let updated = tokio::select! {_=stop.cancelled()=>break,r=client.room(&key,&input)=>r};
@@ -2356,12 +2123,11 @@ impl Engine {
                         set_ticket_expiry(if round_expiry > invitation_expires { round_expiry } else { ticket_expires });
                     }
                     let reported = updated["HostEndpoint"].as_str().and_then(|s| s.parse::<SocketAddr>().ok());
-                    if reported_change.is_some() && reported == reported_change || follow_mapping && ack_for.is_none()
-                        && reported.zip(endpoint).is_some_and(|(new, old)| new.ip() == old.ip()) {
+                    if reported_change.is_some() && reported == reported_change {
                         endpoint = reported;
                         reported_change = None;
                     }
-                    if reported != endpoint && !(follow_mapping && reported.zip(endpoint).is_some_and(|(next, old)| next.ip() == old.ip())) {
+                    if reported != endpoint {
                         engine.pair_log("WARN", "建网轮询结束：登记端点与本机观测不一致".into());
                         break;
                     }
@@ -2378,29 +2144,9 @@ impl Engine {
                     }
                     if guest != guest_endpoint || generation_changed {
                         guest_endpoint = guest;
-                        prepared = None;
-                        prepare_error_reported = false;
                         prior = uuid::Uuid::nil();
                         retry.clear();
                         probe_stop.cancel();
-                    }
-                    if native_prepare && prepared.is_none() && let Some(peer) = guest {
-                        if let Some(mapping) = mapping {
-                            let result = tokio::select! {
-                                _=stop.cancelled()=>break,
-                                result=mapping.prepare(peer,false,false)=>result,
-                            };
-                            match result {
-                                Ok(_) => { prepared = Some(peer); prepare_error_reported = false; }
-                                Err(error) if !prepare_error_reported => {
-                                    prepare_error_reported = true;
-                                    let reason = crate::logging::redact(&error.to_string());
-                                    let _ = engine.events.try_send(Event::Log { level: "WARN".into(),
-                                        text: format!("FakeTCP 首配主机准备接收器失败，正在重试：{reason}") });
-                                }
-                                Err(_) => {}
-                            }
-                        }
                     }
                     match crate::assistance::Schedule::read_for_host(&updated, round_trip, prior, prior_started) {
                         Ok(crate::assistance::Schedule::Waiting) if !prior.is_nil() => {
@@ -2413,7 +2159,7 @@ impl Engine {
                             retry = round.to_string();
                         }
                         Ok(crate::assistance::Schedule::Ready(round, delay)) if round != prior => {
-                            if let Some(peer) = guest && (!native_prepare || prepared == Some(peer)) {
+                            if let Some(peer) = guest {
                                 if let Some((old_peer, old_round)) = previous_mimic {
                                     probe_stop.cancel();
                                     if let Some(task) = mimic_task.take() { let _ = task.await; }
@@ -2489,7 +2235,7 @@ impl Engine {
                                             Ok(Some((socket, collision))) => {
                                                 let mode = updated["Mode"].as_str().unwrap_or_default();
                                                 if let Ok(remote) = socket.peer_addr()
-                                                    && let Ok(pipe) = transport::accept(mode, socket, &host.identity, &transport_stop).await
+                                                    && let Ok(pipe) = transport::socket_pipe(socket, &transport_stop)
                                                 {
                                                     if let Some(path) = collision {
                                                         host.serve_collision(pipe, mode.into(), remote,
@@ -2559,15 +2305,7 @@ impl Engine {
                 Some(local) => local,
                 None => SocketAddr::new(discovery::local_route(endpoint)?, n.settings.listen_port),
             };
-            let pipe = transport::connect_role_from(
-                mode,
-                endpoint,
-                "",
-                local,
-                false,
-                &self.identity,
-                &running.cancel,
-            )
+            let pipe = transport::connect_from(endpoint, local, &running.cancel)
             .await?;
             let engine = self.clone();
             let mode = mode.to_owned();
@@ -2575,18 +2313,6 @@ impl Engine {
                 engine.serve(pipe, mode, endpoint, None).await;
             });
         } else {
-            if mode == "faketcp" {
-                let mapping = self
-                    .fake_mappings
-                    .read()
-                    .unwrap()
-                    .get(&n.settings.listen_port)
-                    .cloned()
-                    .context("FakeTCP 同源接收器未就绪")?;
-                let attachment = mapping.prepare_worker(endpoint, false, false, false, Some(round)).await?;
-                mapping.start_punch(endpoint, &[], &attachment).await?;
-                return Ok(());
-            }
             let control = self
                 .raw_controls
                 .lock()
@@ -2784,8 +2510,7 @@ impl Engine {
                             .unwrap_or_default(),
                         name,
                         boot_id: Some(running.boot),
-                        traversal: crate::managed::capabilities(&running)
-                            .and_then(|c| serde_json::to_value(c).ok()),
+                        traversal: None,
                         direct_paths: None,
                         pkarr_source: source,
                         existing_endpoints: Some(own),
@@ -2915,9 +2640,9 @@ impl Engine {
             let (request, finished) = state.report();
             (request, finished, state.private_raw(), state.retiring_raw_listener())
         };
-        let isolated_raw = mode == "mimic" || retry_raw && matches!(mode, "phantun" | "tcpraw");
+        let isolated_raw = mode == "mimic" || retry_raw && mode == "phantun";
         let prediction = mapping.filter(|observed| {
-            isolated_raw || stream_mode(mode) || mode == "faketcp" || self.raw_controls.lock().unwrap()
+            isolated_raw || stream_mode(mode) || self.raw_controls.lock().unwrap()
                 .get(&(mode.to_owned(), network.settings.listen_port))
                 .is_some_and(|control| control.source == observed.local && control.confirms_syn)
         }).and_then(|observed| tcp_prediction::ObservedPath::for_report(observed, endpoint));
@@ -3004,7 +2729,7 @@ impl Engine {
         let running = running.clone();
         let id = network.id.clone();
         let mode = mode.to_owned();
-        let lifetime = (private.is_some() || mode == "faketcp" && path.is_some())
+        let lifetime = private.is_some()
             .then(|| running.raw_reconnect_workers.token());
         self.tracker.spawn(async move {
             let _lifetime = lifetime;
@@ -3038,7 +2763,7 @@ impl Engine {
                     if trace.native_sampling_failed() { return RoundOutcome::NativeResample; }
                     if trace.tried_collision() { return RoundOutcome::RawTimedOut; }
                     let registered = trace.dialed_registered_endpoint();
-                    if matches!(mode.as_str(), "phantun" | "tcpraw") && (trace.raw_reconnect_timed_out() || registered) {
+                    if mode == "phantun" && (trace.raw_reconnect_timed_out() || registered) {
                         return RoundOutcome::RawTimedOut;
                     }
                     if registered { return RoundOutcome::CandidatesTried; }
@@ -3112,7 +2837,7 @@ impl Engine {
                 .map(|endpoint| endpoint.to_string()).unwrap_or_default(),
             name: name.clone(),
             boot_id: Some(running.boot),
-            traversal: crate::managed::capabilities(running).and_then(|c| serde_json::to_value(c).ok()),
+            traversal: None,
             direct_paths: paths.and_then(|paths| serde_json::to_value(paths).ok()),
             pkarr_source: None,
             existing_endpoints: Some(own.iter().take(8).map(ToString::to_string).collect()),
@@ -3227,7 +2952,7 @@ impl Engine {
                 .lock()
                 .unwrap()
                 .get(&key)
-                .is_none_or(|l| l.finished.is_cancelled() || !connected && l.observation_retry_due());
+                .is_none_or(|l| l.finished.is_cancelled() || l.cancel.is_cancelled());
             if restart && raw_tcp_mode(mode) {
                 let retiring = !connected && running.reconnect.lock().unwrap().retiring_raw_listener();
                 let start = !retiring && self.listener_retries.lock().unwrap().entry(key.clone())
@@ -3242,7 +2967,7 @@ impl Engine {
                             && Arc::ptr_eq(&network, &running.config.read().unwrap())
                         {
                             let mode = network.settings.mode().unwrap();
-                            let restart = engine.listen(mode, &network.settings, !network.settings.existing_only(), None, false);
+                            let restart = engine.listen(mode, &network.settings, !network.settings.existing_only());
                             let result = tokio::select! {
                                 _ = running.cancel.cancelled() => Ok(()),
                                 result = restart => result,
@@ -3263,12 +2988,6 @@ impl Engine {
                         mode,
                         &n.settings,
                         !n.settings.existing_only(),
-                        if !n.created_here && mode == "https" {
-                            profile.pair.transport_key_pin.as_deref()
-                        } else {
-                            None
-                        },
-                        false,
                     )
                     .await
                 {
@@ -3312,7 +3031,6 @@ impl Engine {
                 .cloned()
                 .collect::<Vec<_>>();
             let mut own = tokio::select! {_=running.cancel.cancelled()=>break,r=discovery::resolve(&local,mode,&self.pkarr,&n.settings.pkarr_gateways)=>r};
-            let mut faketcp_stun_endpoint = None;
             let mut mapping = None;
             let gateway = ipv4_available.then(|| self.gateway_endpoint(&n.settings)).flatten();
             if let Some(endpoint) = gateway {
@@ -3326,30 +3044,7 @@ impl Engine {
                 if let Some(candidate) = ipv6 {
                     own.push(candidate)
                 }
-                if mode == "faketcp" {
-                    running.tcp_observation.lock().await.take();
-                    let current = self
-                        .fake_mappings
-                        .read()
-                        .unwrap()
-                        .get(&n.settings.listen_port)
-                        .cloned();
-                    if let Some(current) = current {
-                        if let Some(observer) = current.observer && let Ok(candidate) = current.refresh().await {
-                            if !own.contains(&candidate) {
-                                faketcp_stun_endpoint = Some(candidate);
-                            }
-                            mapping = Some(discovery::TcpAddresses { local: current.local, mapped: candidate, observer });
-                            own.push(candidate);
-                        }
-                        if running.metrics.read().unwrap().connected {
-                            let peer = running.metrics.read().unwrap().endpoint.parse().ok();
-                            if let Some(peer) = peer {
-                                current.freeze(peer).await;
-                            }
-                        }
-                    }
-                } else if ipv4_available {
+                if ipv4_available {
                     let mut observation = tokio::select! {
                         _ = running.cancel.cancelled() => break,
                         observation = running.tcp_observation.lock() => observation,
@@ -3379,7 +3074,6 @@ impl Engine {
             {
                 let mut metrics = running.metrics.write().unwrap();
                 metrics.local_endpoints = own.iter().map(ToString::to_string).collect();
-                metrics.faketcp_stun_endpoint = faketcp_stun_endpoint;
                 metrics.gateway_endpoint = gateway;
             }
             let mut peer_candidates: Vec<SocketAddr> = Vec::new();
@@ -3422,7 +3116,7 @@ impl Engine {
                 if running.cancel.is_cancelled() { break; }
                 announced_endpoints.clone_from(&own);
                 if direct_paths && !connected && remote_member(profile).is_some() {
-                    preferred_connected = self.reconnect_direct_paths(&running, &n, profile).await;
+                    preferred_connected = self.reconnect_direct_paths(&running, &n).await;
                 }
                 if !connected && !preferred_connected && !n.paused && ipv4_available && remote_member(profile).is_some() {
                     let mapped = running.reconnect.lock().unwrap().gateway_endpoint();
@@ -3636,7 +3330,6 @@ impl Engine {
         node_private: String,
         requested_ip: String,
         retained: Option<conwu_core::rejoin::Credential>,
-        local_stun: Option<Vec<String>>,
         disable_collision: bool,
     ) {
         self.cancel_guest(&id);
@@ -3649,15 +3342,14 @@ impl Engine {
         let engine = self.clone();
         self.tracker.spawn(async move {
             let _finished = finished.drop_guard();
-            let local_stun_override = local_stun.is_some();
-            let stun_servers = local_stun.unwrap_or_else(crate::model::default_tcp_stun);
+            let stun_servers = crate::model::default_tcp_stun();
             let mut last=anyhow::anyhow!("没有可联系的入口");
             for code in codes {
                 let key = match KeyExchange::new(Some(&node_private)) {
                     Ok(key) => key,
                     Err(error) => { last = error; break; }
                 };
-                let mut exchange = GuestExchange { key, rejoin: None, stun_servers: &stun_servers, local_stun_override };
+                let mut exchange = GuestExchange { key, rejoin: None, stun_servers: &stun_servers };
                 let mut raw_retry = code.coordinator && raw_tcp_mode(&code.mode);
                 let mut retried = 0;
                 loop {
@@ -3816,7 +3508,6 @@ impl Engine {
         request: &Request,
         stop: &CancellationToken,
         trace: &tcp_prediction::diagnostics::Trace, attempt: usize,
-        reflexive: Option<&mut crate::native_map::ReflexiveSyns>,
     ) -> Result<(Pipe, pairing::Ticket, SocketAddr)> {
         use futures_util::{StreamExt, stream};
 
@@ -3837,74 +3528,26 @@ impl Engine {
         } else {
             RAW_CANDIDATE_RPC_WAIT
         };
-        // A single Windows worker can also learn from a SYN-ACK that matches its own SYN.
-        let native_learning = cfg!(windows) && mode == "faketcp" && total == 1 && reflexive.is_some();
-        let announced_failed = CancellationToken::new();
-        let may_learn = reflexive.is_some();
-        let one_candidate = total == 1 && (!may_learn || native_learning);
-        let planned = stream::iter(targets.iter().copied().map(|peer| (peer, false)));
-        let observed_port = stream::once(async {
-            let syns = reflexive?;
-            if native_learning {
-                // Close the original learner before giving the observed tuple to another worker.
-                announced_failed.cancelled().await;
-                observed.native_mapping()?.retire_candidate(targets[0]).await.inspect_err(|e| trace.error(e)).ok()?;
-            }
-            let candidate = async {
-                while let Some(peer) = syns.incoming.recv().await {
-                    if peer.ip() == registered.ip() && peer != registered && peer != observed.local
-                        && peer != observed.observer && !targets.contains(&peer)
-                    {
-                        return Some((peer, true));
-                    }
-                }
-                None
+        let attempts = raw_candidate_attempts(stream::iter(targets), |index, target| async move {
+            trace.socket(attempt, observed.local, target, "candidate_started", None);
+            let trial = async {
+                let mut pipe = tokio::time::timeout(if legacy { wait } else { RAW_CANDIDATE_HELPER_WAIT },
+                    observed.candidate_pipe(self, mode, target, total == 1, stop, trace.round())).await??;
+                trace.socket(attempt, observed.local, target, "bridge_ready", None);
+                let mut request = request.clone();
+                let reply = tokio::time::timeout(wait, rpc_with_wait(&mut pipe, &mut request, stop, interval)).await??;
+                let ticket = reply.ticket.context("候选未返回配对会话")?;
+                validate_pair_ticket(&ticket, Some(state))?;
+                Ok::<_, anyhow::Error>((pipe, ticket, target))
             };
-            tokio::time::timeout(RAW_CANDIDATE_WAIT, candidate).await.ok().flatten()
-        }).filter_map(std::future::ready);
-        let attempts = raw_candidate_attempts(stream::select(planned, observed_port), |index, (target, learned)| {
-            let announced_failed = &announced_failed;
-            async move {
-                if learned {
-                    trace.socket(attempt, observed.local, target, "reflexive_observed", None);
-                }
-                trace.socket(attempt, observed.local, target, "candidate_started", None);
-                let trial = async {
-                    let mut pipe = tokio::time::timeout(if legacy { wait } else { RAW_CANDIDATE_HELPER_WAIT },
-                        observed.candidate_pipe(self, mode, target, one_candidate && !learned, stop, trace.round())).await??;
-                    trace.socket(attempt, observed.local, target, "bridge_ready", None);
-                    let mut request = request.clone();
-                    let (deadline, retry) = if learned || native_learning {
-                        let native = tcp_prediction::FAKETCP_MESH_WAIT;
-                        (native, native / 3)
-                    } else { (wait, interval) };
-                    let reply = tokio::time::timeout(deadline, rpc_with_wait(&mut pipe, &mut request, stop, retry)).await??;
-                    let ticket = reply.ticket.context("候选未返回配对会话")?;
-                    validate_pair_ticket(&ticket, Some(state))?;
-                    let peer = if native_learning && !learned && let Some(mapping) = observed.native_mapping() {
-                        mapping.selected_candidate_peer(target).await
-                    } else { target };
-                    Ok::<_, anyhow::Error>((pipe, ticket, peer))
-                };
-                let result = match trial.await {
-                    Ok(selected) => {
-                        trace.socket(attempt, observed.local, selected.2, "ticket_validated", None);
-                        if learned || selected.2 != target {
-                            trace.socket(attempt, observed.local, selected.2, "reflexive_selected", None);
-                            trace.stage("reflexive_ticket_validated");
-                        }
-                        Ok(selected)
-                    }
-                    Err(error) => {
-                        if native_learning && !learned { announced_failed.cancel(); }
-                        let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
-                        let stage = if error.is::<tokio::time::error::Elapsed>() { "deadline" } else { "candidate_failed" };
-                        trace.socket(attempt, observed.local, target, stage, io);
-                        Err(error)
-                    }
-                };
-                (index, result)
-            }
+            let result = trial.await.inspect(|selected| {
+                trace.socket(attempt, observed.local, selected.2, "ticket_validated", None);
+            }).inspect_err(|error| {
+                let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
+                let stage = if error.is::<tokio::time::error::Elapsed>() { "deadline" } else { "candidate_failed" };
+                trace.socket(attempt, observed.local, target, stage, io);
+            });
+            (index, result)
         });
         tokio::pin!(attempts);
         loop {
@@ -4134,7 +3777,7 @@ impl Engine {
         if preferred.is_none() && let Some(mapped) = gateway {
             let dial = async {
                 let mut pipe = if stream_pair {
-                    transport::connect(&code.mode, mapped, "", true, &self.cancel).await?
+                    transport::connect(mapped, &self.cancel).await?
                 } else {
                     crate::raw::connect_ref(self, &code.mode, mapped, 0, stop, "网关映射首配").await?
                 };
@@ -4189,7 +3832,7 @@ impl Engine {
                 self.pair_log("INFO", format!("首配加入端 generation={generation} ipv4=direct_connect"));
                 let mut pipe = if stream_pair {
                     // The stream can outlive the invitation after approval.
-                    transport::connect(&code.mode, target.endpoint, "", true, &self.cancel).await?
+                    transport::connect(target.endpoint, &self.cancel).await?
                 } else {
                     crate::raw::connect_ref(self, &code.mode, target.endpoint, 0, stop, "首次配对").await?
                 };
@@ -4266,7 +3909,7 @@ impl Engine {
                         log.trace.stage("stun_ready_checked");
                     }
                     let pipe = if raw_prediction || raw_roles { None } else {
-                        observed.prepare_raw(self, &code.mode, target.endpoint, assistance.is_some(), stop).await?
+                        Some(observed.prepare_raw(self, &code.mode, target.endpoint, assistance.is_some(), stop).await?)
                     };
                     pipe
                 };
@@ -4505,7 +4148,7 @@ impl Engine {
                             tcp_prediction::watch_fallback(&self.components, observed.local, target.endpoint, &ports, trace)
                         } else { None };
                         self.join_raw_candidates(
-                            observed, &code.mode, state, target.endpoint, candidates, &request, stop, trace, 0, None,
+                            observed, &code.mode, state, target.endpoint, candidates, &request, stop, trace, 0,
                         ).await.inspect_err(|e| {
                             trace.error(e); trace.close("no_valid_ticket");
                         })
@@ -4532,12 +4175,9 @@ impl Engine {
                     tracing::debug!(mode = %code.mode, changed = carrier_target != target.endpoint, "已选择原始 TCP 主机候选");
                     self.guest_state(id,json!({"active":true,"owner":false,
                         "state":format!("正在用 {} 验证主机入口", code.mode),"expires":unix_seconds()+60})).await;
-                    pipe = observed.prepare_raw(self, &code.mode, carrier_target, true, stop).await?;
+                    pipe = Some(observed.prepare_raw(self, &code.mode, carrier_target, true, stop).await?);
                     Some((client, *round, state))
                 } else { None };
-                if let Some(started) = observed.start(carrier_target, assistance.is_some(), stop).await? {
-                    pipe = Some(started);
-                }
                 if pipe.is_none() {
                     let incoming = || accept_pair_source(accept.as_ref(), target.endpoint.ip());
                     let deadline = tokio::time::Instant::now() + scheduled.as_ref().map_or(FIRST_CONTACT_TCP_WINDOW, |(_, state)| coordinated_first_contact(state));
@@ -4586,9 +4226,7 @@ impl Engine {
                         }
                     };
                     stream_peer = Some(socket.peer_addr()?);
-                    pipe = Some(transport::client_socket(
-                        &code.mode, socket, "", true, &self.cancel,
-                    ).await?);
+                    pipe = Some(transport::socket_pipe(socket, &self.cancel)?);
                 }
                 let mut pipe = pipe.unwrap();
                 let rpc = rpc(&mut pipe, &mut request, stop);
@@ -4622,14 +4260,14 @@ impl Engine {
         self.finish_guest_pair(GuestPair {
             id, target: &target, key, node_private, rejoin_digest, coordinated: assistance.is_some(),
             collision, stream_peer, observation,
-            stun_override: exchange.local_stun_override.then_some(exchange.stun_servers), stop,
+            stop,
         }, pipe, ticket).await
     }
 
     async fn finish_guest_pair(
         self: &Arc<Self>, pair: GuestPair<'_>, mut pipe: Pipe, ticket: pairing::Ticket,
     ) -> Result<()> {
-        let GuestPair { id, target, key, node_private, rejoin_digest, coordinated, collision, stream_peer, observation, stun_override, stop } = pair;
+        let GuestPair { id, target, key, node_private, rejoin_digest, coordinated, collision, stream_peer, observation, stop } = pair;
         let mode = &target.mode;
         let stream_pair = stream_mode(mode);
         let carrier = conwu_core::id();
@@ -4734,18 +4372,9 @@ impl Engine {
                         "批准配置与主机身份不符"
                     );
                 }
-                if mode == "https" {
-                    ensure!(
-                        profile.pair.transport_key_pin.as_deref() == Some(&pipe.pin),
-                        "批准 HTTPS 公钥与实际连接不符"
-                    );
-                }
                 let approved = approved.context("主机没有交付独立网络设置")?;
                 let mut settings = Settings::default();
                 settings.inherit(&profile, &approved)?;
-                if let Some(servers) = stun_override {
-                    settings.tcp_stun = servers.to_vec();
-                }
                 let (send, recv) = oneshot::channel();
                 let keep_carrier = stream_pair || (coordinated && raw_tcp_mode(mode));
                 let (installed, wait_install) = oneshot::channel();
@@ -4811,7 +4440,6 @@ impl Engine {
         self.flow_groups.lock().unwrap().clear();
         self.rooms.lock().unwrap().clear();
         self.raw_controls.lock().unwrap().clear();
-        self.fake_mappings.write().unwrap().clear();
         Ok(())
     }
 }
@@ -5093,7 +4721,7 @@ async fn raw_approval_retries_the_same_chunk_after_dropped_replies() -> Result<(
     let (tx, mut to_host) = mpsc::channel(1);
     let (from_host, rx) = mpsc::channel(1);
     let stop = CancellationToken::new();
-    let mut pipe = Pipe { tx, rx, cancel: stop.child_token(), pin: String::new() };
+    let mut pipe = Pipe { tx, rx, cancel: stop.child_token() };
     let mut request = Request { method: "chunk".into(), offset: 800, ..Default::default() };
     let host = async {
         let first = to_host.recv().await.context("配对分片请求没有发出")?;

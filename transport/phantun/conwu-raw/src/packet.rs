@@ -1,6 +1,5 @@
 //! Raw IP wire boundary. Mimic's zero-padding format rotates the first twelve
-//! UDP payload octets to the tail; TCPRAW puts each datagram in a PSH segment.
-use crate::Carrier;
+//! UDP payload octets to the tail.
 use fake_tcp::packet::MAX_PACKET_LEN;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(target_os = "windows")]
@@ -24,7 +23,6 @@ pub struct Segment<'a> {
     pub flags: u8,
     pub window: u16,
     pub scale: u8,
-    pub timestamp: Option<(u32, u32)>,
     pub payload: &'a [u8],
 }
 fn word(data: &[u8], offset: usize) -> u16 {
@@ -71,7 +69,6 @@ pub fn parse(bytes: &[u8]) -> Option<Segment<'_>> {
         return None;
     }
     let mut scale = 0;
-    let mut timestamp = None;
     let mut offset = 20;
     while offset < header {
         let kind = tcp[offset];
@@ -91,7 +88,6 @@ pub fn parse(bytes: &[u8]) -> Option<Segment<'_>> {
         }
         match (kind, len) {
             (3, 3) if tcp[offset + 2] <= 14 => scale = tcp[offset + 2],
-            (8, 10) => timestamp = Some((dword(tcp, offset + 2), dword(tcp, offset + 6))),
             _ => {}
         }
         offset += len;
@@ -104,7 +100,6 @@ pub fn parse(bytes: &[u8]) -> Option<Segment<'_>> {
         flags: tcp[13],
         window: word(tcp, 14),
         scale,
-        timestamp,
         payload: &tcp[header..],
     })
 }
@@ -183,11 +178,9 @@ pub fn mimic_decode(data: &[u8]) -> Vec<u8> {
     let n = data.len().min(12);
     [&data[data.len() - n..], &data[..data.len() - n]].concat()
 }
-pub fn max_datagram(local: SocketAddr, carrier: Carrier) -> usize {
+pub fn max_datagram(local: SocketAddr) -> usize {
     match local {
         SocketAddr::V4(_) => MAX_DATAGRAM,
-        // Reserve TCP timestamp space as for IPv4, plus the larger IP header.
-        SocketAddr::V6(_) if carrier == Carrier::TcpRaw => MAX_DATAGRAM - 20,
         SocketAddr::V6(_) => MAX_PACKET_LEN - 60,
     }
 }

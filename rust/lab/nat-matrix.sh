@@ -21,8 +21,8 @@ run --expect milestone
 run --expect milestone --stride -3
 run --expect local-port-pools
 run --expect explicit-entry-random
-run --expect random-stop --mode faketcp --mode tcp
+run --expect random-stop --mode mimic --mode tcp
 run --expect dual-recovery
-run --expect dual-noise --mode faketcp --mode tcp
-run --expect dual-noise --noise-side both --mode faketcp --mode tcp
+run --expect dual-noise --mode mimic --mode tcp
+run --expect dual-noise --noise-side both --mode mimic --mode tcp
 exit "$failed"

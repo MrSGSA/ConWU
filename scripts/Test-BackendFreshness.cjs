@@ -3,7 +3,7 @@ const fs=require('node:fs'),path=require('node:path');
 const root=path.resolve(__dirname,'..'),assets=path.join(root,'src/ConWU.Web/wwwroot');
 const remote=process.argv.includes('--remote');
 const {chromium}=require(process.env.CONWU_BROWSER_TOOLS||path.resolve(root,'../StreamLink/out/browser-tools/node_modules/playwright'));
-const settings={service:'',certificatePin:'',manualEndpoint:'',pathSelection:'faketcp-only',listenPort:44680,sourcePort:44691,connectionSource:'custom',directMode:true,discoveryMode:'pkarr',pkarrPublish:true,pkarrGateways:['https://pkarr.pubky.app'],existingEntries:[],entryRefreshSeconds:60,requestedVirtualIp:'',tcpStun:[],udpStun:[],coordinator:{enabled:false}};
+const settings={service:'',certificatePin:'',manualEndpoint:'',pathSelection:'phantun-only',listenPort:44680,sourcePort:44691,connectionSource:'custom',directMode:true,discoveryMode:'pkarr',pkarrPublish:true,pkarrGateways:['https://pkarr.pubky.app'],existingEntries:[],entryRefreshSeconds:60,requestedVirtualIp:'',tcpStun:[],udpStun:[],coordinator:{enabled:false}};
 const model={version:'1.2.0-test',deviceName:'Fresh device',state:'就绪',serviceReady:true,networkEnabled:false,directPeers:0,totalPeers:0,peers:[],logLevel:'info',settings,settingsRevision:'1',deviceSettings:settings,deviceSettingsRevision:'1',networkDefaults:settings,workspaceVersion:2,selectedNetworkId:'',networks:[],configurations:[],logs:[],desktop:{autoStart:true,serviceRegistered:true},aggregate:{sentBytes:0,receivedBytes:0}};
 const checks=[],errors=[];let mode='normal',statusReplies=0;
 const check=(value,name)=>{if(!value)throw Error(name);checks.push(name);console.log('PASS '+name);};
