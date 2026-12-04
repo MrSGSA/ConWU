@@ -231,7 +231,10 @@ impl MemberState {
                         Plan::member(member_slot.min(peer_slot), a, member_slot.max(peer_slot), b)
                     })
                         .ok_or_else(|| Reason::RolesPending.expired())?;
-                    ensure!(index < plan.rounds.len(), Reason::InvalidIndex.expired());
+                    let roles = plan.round(index, false).ok_or_else(|| Reason::InvalidIndex.expired())?;
+                    ensure!(update.opening_role.is_none_or(|role| {
+                        (role == super::OpeningRole::Sprayer) == (roles.sprayer == member_slot)
+                    }), Reason::ContextMismatch.expired());
                     if let Some(completion) = completion {
                         let id = update.ack.ok_or_else(|| Reason::ScheduleMissing.expired())?;
                         response["RawCollisionSettlement"] = json!(self.schedule.complete(slot, index, id, *completion, now, end)?);
@@ -240,6 +243,7 @@ impl MemberState {
                     let (start, scheduled) = self.schedule.update_with_timing(slot, update.clone(), now, end, true, true)?;
                     if let Some(start) = &start {
                         timing.collision = Some(start.id);
+                        timing.opening = start.opening;
                         timing.ack_lead_ms = start.ack_lead_ms;
                         if scheduled {
                             timing.reason = Reason::Scheduled;
@@ -345,7 +349,7 @@ mod tests {
         };
         message(&host, &guest, a_boot, a, MemberMessage::Declare { round, mapping: NatMappingKind::Eim, port_hint: None })?;
         message(&guest, &host, b_boot, b, MemberMessage::Declare { round, mapping: NatMappingKind::EdmSameIp, port_hint: None })?;
-        let update = |ack| MemberMessage::Update { update: Update { round, index: 0, ack, timing: None }, completion: None };
+        let update = |ack| MemberMessage::Update { update: Update { round, index: 0, ack, timing: None, opening_role: None, }, completion: None };
         assert!(message(&host, &guest, a_boot, a, update(None))?["RawCollision"].is_null());
         let scheduled = message(&guest, &host, b_boot, b, update(None))?;
         let id = scheduled["RawCollision"]["Id"].as_str().unwrap().parse()?;

@@ -4,6 +4,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 const PAIR_PATH_WINDOW: Duration = Duration::from_secs(1);
 // Member routes become verified after the periodic one-second challenge.
 const MEMBER_PATH_WINDOW: Duration = Duration::from_secs(2);
+pub(super) const FAST_PATH_LEAD: Duration = Duration::from_millis(200);
 
 pub(super) fn summary_fields(summary: &Value) -> String {
     summary.as_object().into_iter().flatten()
@@ -13,8 +14,8 @@ pub(super) fn summary_fields(summary: &Value) -> String {
 
 type DialTiers = [Vec<(SocketAddr, SocketAddr)>; 2];
 
-async fn connect<T, F>(
-    tiers: DialTiers,
+async fn connect<T, F, const N: usize>(
+    tiers: [Vec<(SocketAddr, SocketAddr)>; N],
     window: Duration,
     stop: &CancellationToken,
     pacing: Duration,
@@ -23,45 +24,76 @@ async fn connect<T, F>(
 where
     F: std::future::Future<Output = Result<T>>,
 {
-    for candidates in tiers {
-        let tier = async {
-            let last_started = tokio::sync::Mutex::new(None::<tokio::time::Instant>);
-            let mut pending = candidates
-                .into_iter()
-                .map(|(peer, source)| {
-                    let attempt = attempt(peer, source);
-                    let last_started = &last_started;
-                    async move {
-                        if !pacing.is_zero() {
-                            let mut last = last_started.lock().await;
-                            if let Some(started) = *last {
-                                tokio::time::sleep_until(started + pacing).await;
-                            }
-                            *last = Some(tokio::time::Instant::now());
-                        }
-                        attempt.await
+    let clocks: [_; N] = std::array::from_fn(|_| tokio::sync::Mutex::new(None::<tokio::time::Instant>));
+    let has_fast = tiers.iter().take(2).any(|tier| !tier.is_empty());
+    let started = tokio::time::Instant::now();
+    let attempt = &attempt;
+    let mut pending = FuturesUnordered::new();
+    for (index, candidates) in tiers.into_iter().enumerate() {
+        let first = started + if index == 2 && has_fast { FAST_PATH_LEAD } else { Duration::ZERO };
+        let clock = &clocks[index];
+        for (peer, source) in candidates {
+            pending.push(async move {
+                tokio::time::sleep_until(first).await;
+                if !pacing.is_zero() {
+                    let mut last = clock.lock().await;
+                    if let Some(previous) = *last {
+                        tokio::time::sleep_until(previous + pacing).await;
                     }
-                })
-                .collect::<FuturesUnordered<_>>();
-            while let Some(result) = pending.next().await {
-                if let Ok(value) = result {
-                    return Some(value);
+                    *last = Some(tokio::time::Instant::now());
                 }
-            }
-            None
-        };
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => return None,
-            outcome = tokio::time::timeout(window, tier) => {
-                if let Ok(Some(value)) = outcome { return Some(value); }
-            }
+                attempt(peer, source).await
+            });
         }
     }
-    None
+    let winner = async {
+        while let Some(result) = pending.next().await {
+            if let Ok(value) = result {
+                return Some(value);
+            }
+        }
+        None
+    };
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        outcome = tokio::time::timeout(window + if has_fast { FAST_PATH_LEAD } else { Duration::ZERO }, winner) =>
+            outcome.ok().flatten(),
+    }
 }
 
 impl Engine {
+    async fn ipv6_open_pipe(
+        &self, mode: &str, reserved: std::net::TcpListener,
+        offer: crate::assistance::ipv6_open::Offer, at: tokio::time::Instant, parent: &CancellationToken,
+    ) -> Result<Pipe> {
+        ensure!(reserved.local_addr()? == offer.local, "协调 IPv6 探测地址与本机端点不一致");
+        drop(reserved);
+        let open = async {
+            if stream_mode(mode) {
+                tokio::time::sleep_until(at).await;
+                transport::connect_from(offer.peer, offer.local, parent).await
+            } else {
+                let pipe = crate::raw::connect_direct_from(self, mode, offer.peer, offer.local, parent, "IPv6 双向探测").await?;
+                tokio::time::sleep_until(at).await;
+                // A user-space carrier opens the tuple when the local bridge gets its first datagram.
+                pipe.tx.send(b"CW6".to_vec()).await?;
+                Ok(pipe)
+            }
+        };
+        tokio::time::timeout_at(at + MEMBER_PATH_WINDOW, open).await?
+    }
+
+    pub(super) async fn pair_ipv6_open(
+        &self, client: &crate::assistance::Client, state: &Value, mode: &str, parent: &CancellationToken,
+    ) -> Result<(SocketAddr, Pipe)> {
+        let source = client.ipv6_local_ip().context("本机无可用公网 IPv6")?;
+        let reserved = std::net::TcpListener::bind((source, 0))?;
+        let (offer, at) = client.room_ipv6_open(state, reserved.local_addr()?.port()).await?;
+        let pipe = self.ipv6_open_pipe(mode, reserved, offer, at, parent).await?;
+        Ok((offer.peer, pipe))
+    }
+
     pub(super) fn local_direct_paths(
         &self,
         network: &Network,
@@ -120,12 +152,16 @@ impl Engine {
         state: &Value,
         paths: &DirectPaths,
         tiers: DialTiers,
+        public: Vec<(SocketAddr, SocketAddr)>,
         request: &Request,
         stop: &CancellationToken,
-        attempted: &[std::sync::atomic::AtomicUsize; 2],
+        attempted: &[std::sync::atomic::AtomicUsize; 3],
     ) -> Option<(SocketAddr, Pipe, pairing::Ticket)> {
+        let [lan, ipv6] = tiers;
+        let public_peers: Vec<_> = public.iter().map(|(peer, _)| *peer).collect();
+        let public_peers = &public_peers;
         connect(
-            tiers,
+            [lan, ipv6, public],
             if stream_mode(mode) {
                 PAIR_PATH_WINDOW
             } else {
@@ -134,7 +170,7 @@ impl Engine {
             stop,
             Duration::ZERO,
             |peer, source| async move {
-                let tier = usize::from(paths.ipv6 == Some(peer));
+                let tier = if public_peers.contains(&peer) { 2 } else { usize::from(paths.ipv6 == Some(peer)) };
                 attempted[tier].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut pipe = if stream_mode(mode) {
                     let socket = transport::tcp_open_from(peer, source).await?;
@@ -173,16 +209,17 @@ impl Engine {
         if tcp_prediction::member_link_verified(running, None) {
             return true;
         }
-        let (paths, request) = {
+        let (paths, request, shared, gateway, reflexive) = {
             let state = running.reconnect.lock().unwrap();
             if !state.delay().is_zero() {
                 return false;
             }
-            (state.direct_paths(), state.report().0)
+            (state.direct_paths(), state.report().0,
+                state.shared_public_ipv4(running.observed_tcp.read().unwrap().map(|path| path.mapped)),
+                state.gateway_endpoint(), state.reflexive_endpoint())
         };
-        let Some(paths) = paths else {
-            return false;
-        };
+        if paths.is_none() && gateway.is_none() && reflexive.is_none() { return false; }
+        let paths = paths.unwrap_or_default();
         let Ok(reservation) = running.dialing.try_lock() else {
             return false;
         };
@@ -195,8 +232,16 @@ impl Engine {
         } else {
             Duration::ZERO
         };
+        let [mut lan, ipv6] = paths.dial_tiers_with_shared_ipv4(true, shared);
+        let routed = |peer| discovery::local_route(peer).ok().map(|source| (peer, SocketAddr::new(source, 0)));
+        if let Some(candidate) = reflexive.and_then(routed)
+            && !lan.contains(&candidate) && !ipv6.contains(&candidate)
+        {
+            lan.insert(0, candidate);
+        }
+        let ipv4 = gateway.filter(|peer| Some(*peer) != reflexive).and_then(routed).into_iter().collect();
         let attempt = connect(
-            paths.dial_tiers(true),
+            [lan, ipv6, ipv4],
             window,
             &request,
             pacing,
@@ -238,9 +283,42 @@ impl Engine {
         let connected = authenticated || tcp_prediction::member_link_verified(running, None);
         if !connected {
             running.reconnect.lock().unwrap().allow_ipv4_after_direct_paths(&request);
+            if paths.ipv6.is_some() && running.reconnect.lock().unwrap().begin_ipv6_open() {
+                let engine = self.clone();
+                let running = running.clone();
+                let network = network.clone();
+                self.tracker.spawn(async move {
+                    let work = engine.open_member_ipv6(&running, &network);
+                    tokio::select! {
+                        _ = request.cancelled() => {}
+                        _ = running.cancel.cancelled() => {}
+                        _ = work => {}
+                    }
+                });
+            }
         }
         drop(reservation);
         connected
+    }
+
+    async fn open_member_ipv6(self: &Arc<Self>, running: &Arc<Running>, network: &Network) -> Result<()> {
+        let profile = network.profile.as_ref().context("IPv6 双向探测缺少成员身份")?;
+        let client = crate::assistance::Client::open(&network.settings.service, &network.settings.certificate_pin, false).await?;
+        let source = client.ipv6_local_ip().context("本机无可用公网 IPv6")?;
+        let reserved = std::net::TcpListener::bind((source, 0))?;
+        let (offer, at) = client.member_ipv6_open(profile, running.boot, reserved.local_addr()?).await?;
+        if tcp_prediction::member_link_verified(running, None) { return Ok(()); }
+        let scope = running.cancel.child_token();
+        let cleanup = scope.clone().drop_guard();
+        let mode = network.settings.mode()?;
+        let pipe = self.ipv6_open_pipe(mode, reserved, offer, at, &scope).await?;
+        self.tracker.spawn(self.clone().serve(pipe, mode.into(), offer.peer, Some(network.id.clone())));
+        if tcp_prediction::wait_for_member_link(running, tokio::time::Instant::now() + MEMBER_PATH_WINDOW, Some(offer.peer)).await {
+            cleanup.disarm();
+            let _ = self.events.try_send(Event::PathDiagnostic(json!({"event":"ipv6_simultaneous_authenticated",
+                "network_id":network.id,"endpoint":offer.peer})));
+        }
+        Ok(())
     }
 }
 
@@ -248,6 +326,31 @@ impl Engine {
 mod tests {
     use super::*;
     use tokio::{io::AsyncReadExt, net::TcpListener, time};
+
+    #[tokio::test]
+    async fn late_ipv4_can_win_without_waiting_for_an_ipv6_blackhole() -> Result<()> {
+        let lan: SocketAddr = "10.0.0.10:44000".parse()?;
+        let ipv6: SocketAddr = "[2606:4700:4700::1111]:44000".parse()?;
+        let ipv4: SocketAddr = "198.51.100.9:44000".parse()?;
+        let started = time::Instant::now();
+        let stopped = CancellationToken::new();
+        let task = |peer, _| {
+            let stopped = stopped.clone();
+            async move {
+                if peer != ipv4 {
+                    let _guard = stopped.drop_guard();
+                    std::future::pending::<()>().await;
+                }
+                Ok(peer)
+            }
+        };
+        let result = connect([vec![(lan, lan)], vec![(ipv6, ipv6)], vec![(ipv4, ipv4)]],
+            Duration::from_secs(2), &CancellationToken::new(), Duration::ZERO, task).await;
+        assert_eq!(result, Some(ipv4));
+        assert!(started.elapsed() >= FAST_PATH_LEAD && started.elapsed() < Duration::from_secs(1));
+        assert!(stopped.is_cancelled());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn native_direct_path_pacing_closes_losers_after_a_verified_result() -> Result<()> {

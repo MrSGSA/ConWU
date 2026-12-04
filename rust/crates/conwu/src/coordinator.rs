@@ -590,6 +590,7 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
         .route("/v3/mesh/{network}", get(read))
         .route("/v3/mesh/{network}/watch", get(watch).post(signed_watch))
         .route("/v3/mesh/{network}/tcp-assist", post(member_assist))
+        .route("/v3/mesh/{network}/ipv6-open", post(member_assist))
         .route("/v3/mesh/{network}/traversal",post(publish_traversal))
         .route("/v1/punch-assist/{action}", post(first_assist))
         .layer(DefaultBodyLimit::max(65536))
@@ -877,6 +878,9 @@ async fn read(
 fn reply(result: Result<Value>) -> Response {
     match result {
         Ok(v) => axum::Json(v).into_response(),
+        Err(e) if e.is::<crate::assistance::TricklePending>() => (
+            StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error":e.to_string()})),
+        ).into_response(),
         Err(e) if e.is::<crate::assistance::RawRoundExpired>()
             && e.downcast_ref::<crate::assistance::raw_collision::Reason>().is_some() => (
                 StatusCode::BAD_REQUEST,
@@ -922,6 +926,17 @@ async fn first_assist(
             let result = r.assist.request_logged(&action, &input, source, &mut transitions);
             for transition in transitions { r.app.log_room_event(transition); }
             let mut result = result?;
+            if action == "join" && input[crate::assistance::TRICKLE] != 1 && result["ProbePending"] == true {
+                let _permit = r.waiters.try_acquire().map_err(|_| crate::assistance::TricklePending)?;
+                let room = result["Room"].as_str().context("配对房间缺失")?.to_owned();
+                let poll = json!({"Token":result["Token"],"TricklePoll":true});
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+                while result["ProbePending"] == true {
+                    if tokio::time::Instant::now() >= deadline { return Err(crate::assistance::TricklePending.into()); }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    result = r.assist.request(&room, &poll, source)?;
+                }
+            }
             if result.get("Token").is_some() {
                 r.advertise_observers(&mut result, input["DualTcpStun"].as_u64() == Some(1), source);
             }
@@ -979,6 +994,7 @@ async fn member_assist(
         .is_some_and(|header| header.as_bytes() == b"1");
     reply(
         async {
+            let ipv6_open = request.uri().path().ends_with("/ipv6-open");
             let wait = request.uri().query() == Some("wait=1");
             let auth = authenticate(&r, &request, &network)?;
             let input: crate::assistance::MemberRequest = body(request).await?;
@@ -995,13 +1011,18 @@ async fn member_assist(
                     .iter()
                     .find(|m| m.slot == input.slot)
                     .context("协同成员未授权")?;
-                input.verify(&network, member, source)?;
+                input.verify_family(&network, member, source, ipv6_open)?;
                 let peer = registration
                     .directory
                     .members
                     .iter()
                     .find(|m| m.slot != input.slot)
                     .context("尚无对机成员")?;
+                if ipv6_open {
+                    ensure!(!registration.directory.closed && registration.directory.members.len() == 2,
+                        "IPv6 双向探测需要有效的双机成员授权");
+                    return r.assist.open_member_ipv6(&network, &input, peer);
+                }
                 if input.has_member_collision_update() {
                     ensure!(!registration.directory.closed && registration.directory.members.len() == 2,
                         "成员碰撞需要有效的双机成员授权");
@@ -1205,6 +1226,7 @@ where
     let count = requests.clone();
     let router = Router::new()
         .route("/v3/mesh/{network}/tcp-assist", post(member_assist))
+        .route("/v3/mesh/{network}/ipv6-open", post(member_assist))
         .layer(axum::middleware::from_fn(move |request: Request, next: axum::middleware::Next| {
             count.fetch_add(1, Ordering::Relaxed);
             next.run(request)

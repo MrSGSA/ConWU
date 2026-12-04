@@ -333,6 +333,7 @@ async fn quiet_timeout_and_cancellation_release_a_tuple_without_late_resets() {
         let options = HandshakeOptions {
             max_syn_attempts: Some(1),
             suppress_timeout_rst: !cancel,
+            opening_ttl: Some(3),
             ..Default::default()
         };
         let probe = connector.connect_candidate(remote, local.port(), options, async {
@@ -341,6 +342,7 @@ async fn quiet_timeout_and_cancellation_release_a_tuple_without_late_resets() {
         let (opened, _stop) = tokio::join!(probe, async {
             let syn = packets.recv_async().await.unwrap();
             assert_eq!(parse_ip_packet(&syn).unwrap().1.get_flags(), tcp::TcpFlags::SYN);
+            assert_eq!(syn[8], 3);
             if cancel { let _ = stop.send(()); None } else { Some(stop) }
         });
         assert!(opened.is_none());

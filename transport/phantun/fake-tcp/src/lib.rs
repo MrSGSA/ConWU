@@ -190,16 +190,21 @@ impl Socket {
     }
 
     fn build_tcp_packet(&self, flags: u8, payload: Option<&[u8]>) -> Bytes {
+        self.build_tcp_packet_with_ttl(flags, payload, None)
+    }
+
+    fn build_tcp_packet_with_ttl(&self, flags: u8, payload: Option<&[u8]>, opening_ttl: Option<u8>) -> Bytes {
         let ack = self.ack.load(Ordering::Relaxed);
         self.last_ack.store(ack, Ordering::Relaxed);
 
-        build_tcp_packet(
+        packet::build_tcp_packet_with_ttl(
             self.local_addr,
             self.remote_addr,
             self.seq.load(Ordering::Relaxed),
             ack,
             flags,
             payload,
+            opening_ttl,
         )
     }
 
@@ -369,7 +374,8 @@ impl Socket {
             let flags = if crossed {
                 tcp::TcpFlags::SYN | tcp::TcpFlags::ACK
             } else { self.state = State::SynSent; tcp::TcpFlags::SYN };
-            self.tun.send(&self.build_tcp_packet(flags, None)).await.ok()?;
+            let opening_ttl = if !crossed && *attempt == 1 { options.opening_ttl } else { None };
+            self.tun.send(&self.build_tcp_packet_with_ttl(flags, None, opening_ttl)).await.ok()?;
             if *attempt == 1 && !crossed {
                 observe(HandshakeObservation::FirstSyn);
             }
@@ -712,6 +718,7 @@ pub struct HandshakeOptions {
     pub timeout_ms: Option<u64>,
     pub retry_interval_ms: Option<u64>,
     pub candidate_capacity: Option<usize>,
+    pub opening_ttl: Option<u8>,
 }
 
 impl HandshakeOptions {

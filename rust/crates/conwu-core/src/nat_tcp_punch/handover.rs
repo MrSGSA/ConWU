@@ -60,6 +60,16 @@ pub async fn connect_bound_on(local: SocketAddr, peer: SocketAddr, reuse_address
     tokio::net::TcpSocket::from_std_stream(socket.into()).connect(peer).await
 }
 
+/// Submit a disposable low-TTL opener. The formal TCP socket is separate,
+/// including on Winsock where changing a pending socket's TTL can fail.
+pub fn opening_probe(local: SocketAddr, peer: SocketAddr, interface: Option<u32>, ttl: u8) -> io::Result<Socket> {
+    let socket = bind_tcp(local, false)?;
+    super::bind_interface(&socket, false, interface)?;
+    socket.set_ttl_v4(u32::from(ttl))?;
+    start_connect(&socket, &peer.into())?;
+    Ok(socket)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DialOptions {
     pub initial_delay: Duration,

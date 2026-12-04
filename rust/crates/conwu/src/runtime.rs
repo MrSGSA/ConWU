@@ -293,6 +293,7 @@ pub enum Event {
     CollisionWorker { text: String, summary: Value },
     GatewayMapping(Value),
     PairRpc(Value),
+    PathDiagnostic(Value),
     Log {
         level: String,
         text: String,
@@ -1037,11 +1038,9 @@ impl Engine {
             let choices = current.into_iter().chain(range.ports(preferred));
             for port in choices.filter(|port| *port != settings.source_port) {
                 let key = (mode.to_owned(), port);
-                if !self.listeners.lock().unwrap().contains_key(&key)
-                    && std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err()
-                {
-                    continue;
-                }
+                let in_use = self.listeners.lock().unwrap().keys().any(|(_, used)| *used == port);
+                if in_use && (current != Some(port) || !self.listeners.lock().unwrap().contains_key(&key)) { continue; }
+                if !in_use && std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() { continue; }
                 settings.listen_port = port;
                 match self.listen_selected(mode, settings, autonomous).await {
                     Err(error) if discovery::stun_address_in_use(&error) => continue,
@@ -1780,6 +1779,15 @@ impl Engine {
                 Ok(()) => {
                     let (status, reason) = reply_status(&request, &decoded);
                     log.record(&request, started, None, status, reason);
+                    if status == "received" && let Some(running) = &running {
+                        let settings = running.config.read().unwrap();
+                        if settings.settings.tcp_peer_reflexive
+                            && running.reconnect.lock().unwrap().authenticated_endpoint(endpoint, &settings.bootstrap)
+                        {
+                            let _ = self.events.try_send(Event::PathDiagnostic(json!({"event":"prflx_promoted",
+                                "network_id":network,"flow":"first_pair","carrier":log.carrier,"endpoint":endpoint})));
+                        }
+                    }
                     if matches!(status, "received" | "terminal") && let Some(running) = &running
                     {
                         let mut delivery = running.pair_delivery.lock().unwrap();
@@ -1918,6 +1926,24 @@ impl Engine {
         });
         Ok(())
     }
+    async fn observe_pair_endpoint(&self, running: &Running, network: &Arc<Network>, mode: &str)
+        -> Result<discovery::TcpAddresses>
+    {
+        let mut current = running.tcp_observation.lock().await;
+        ensure!(Arc::ptr_eq(network, &running.config.read().unwrap()), "网络设置已改变，请重新生成直连码");
+        let port = network.settings.listen_port;
+        if let Some(path) = current.as_ref().filter(|path| path.local.port() == port && discovery::public(path.mapped.ip())) {
+            return Ok(path.addresses());
+        }
+        current.take();
+        let path = discovery::observe_tcp_invite(port, &network.settings.tcp_stun, self, mode).await?;
+        ensure!(discovery::public(path.mapped.ip()), "TCP STUN 未返回公网地址");
+        let addresses = path.addresses();
+        *current = Some(path);
+        *running.observed_tcp.write().unwrap() = Some(addresses);
+        Ok(addresses)
+    }
+
     pub async fn assist_code(
         self: &Arc<Self>,
         id: &str,
@@ -1941,31 +1967,18 @@ impl Engine {
         let client = locator.connect().await?;
         let gateway = automatic.then(|| self.gateway_endpoint(&n.settings)).flatten();
         let direct_paths = automatic.then(|| self.local_direct_paths(&n, discovery::local_route(client.endpoint).ok()));
-        let observe = async {
-            if !automatic || n.settings.tcp_stun.is_empty() || client.endpoint.is_ipv6() {
-                return Ok(None);
+        let fast_available = gateway.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty());
+        let trickle = automatic && client.endpoint.is_ipv4() && !n.settings.tcp_stun.is_empty()
+            && fast_available && running.observed_tcp.read().unwrap().is_none()
+            && client.supports_candidate_trickle().await;
+        let mut same_source = if !automatic || client.endpoint.is_ipv6() || n.settings.tcp_stun.is_empty() || trickle {
+            None
+        } else {
+            match self.observe_pair_endpoint(&running, &n, mode).await {
+                Ok(path) => Some(path),
+                Err(_) if fast_available => None,
+                Err(error) => return Err(error),
             }
-            // Discovery and an invitation own the same observation. Opening a
-            // second socket with this source and observer races Winsock connect.
-            let mut current = running.tcp_observation.lock().await;
-            ensure!(Arc::ptr_eq(&n, &running.config.read().unwrap()), "网络设置已改变，请重新生成直连码");
-            if let Some(path) = current.as_ref()
-                .filter(|path| path.local.port() == native_port && discovery::public(path.mapped.ip()))
-            {
-                return Ok(Some(path.addresses()));
-            }
-            current.take();
-            let path = discovery::observe_tcp_invite(native_port, &n.settings.tcp_stun, self, mode).await?;
-            ensure!(discovery::public(path.mapped.ip()), "TCP STUN 未返回公网地址");
-            let addresses = path.addresses();
-            *current = Some(path);
-            *running.observed_tcp.write().unwrap() = Some(addresses);
-            Ok::<_, anyhow::Error>(Some(addresses))
-        };
-        let mut same_source = match observe.await {
-            Ok(path) => path,
-            Err(_) if gateway.is_some() || direct_paths.as_ref().is_some_and(|paths| !paths.is_empty()) => None,
-            Err(error) => return Err(error),
         };
         let endpoint = same_source.map(|path| path.mapped).or(endpoint).filter(|_| client.endpoint.is_ipv4());
         let gateway = gateway.or_else(|| automatic.then(|| self.gateway_endpoint(&n.settings)).flatten())
@@ -1980,7 +1993,7 @@ impl Engine {
         let host = Host::new(name, Some(node_private))?;
         let mut create = json!({
             "Endpoint":endpoint.map(|endpoint| endpoint.to_string()).unwrap_or_default(),"HostRoom":host.ticket.code,"Commitment":host.key.commitment,
-            "Mode":mode,"Ready":true,"TcpPrediction":prediction.is_some(),
+            "Mode":mode,"Ready":true,"TcpPrediction":prediction.is_some() || trickle && stream_mode(mode),
             "RawHostPrediction":raw_tcp_mode(mode) && n.settings.manual_endpoint.is_empty(),
             "RawMultiCandidate":true,"RawRoundSync":true,"MimicEndpointRotation":mode == "mimic","ProbePlan":probe,"ProbeHash":probe_hash
         });
@@ -1988,11 +2001,15 @@ impl Engine {
         if let Some(paths) = &direct_paths {
             create["DirectPaths"] = json!(1);
             create["LanEndpoints"] = json!(paths.lan);
+            if paths.ipv6.is_some() && client.ipv6_local_ip().is_some() {
+                create[crate::assistance::ipv6_open::CAPABILITY] = json!(1);
+            }
             if client.endpoint.is_ipv6() && paths.ipv6.is_some() {
                 create["Ipv6ListenPort"] = json!(native_port);
             }
         }
-        if automatic && probe.is_some() {
+        if trickle { create[crate::assistance::TRICKLE] = json!(1); }
+        if automatic && (probe.is_some() || trickle) {
             if raw_tcp_mode(mode) { create["RawPairRoles"] = json!(1); }
             crate::assistance::raw_collision::advertise(&mut create, mode, n.settings.disable_symmetric_collision);
         }
@@ -2041,17 +2058,35 @@ impl Engine {
             let stop = stop.clone();
             self.tracker.spawn(async move { engine.prewarm_pair_prediction(path, &stop).await; });
         }
+        let pending_sample = trickle.then(|| {
+            let (send, receive) = oneshot::channel();
+            let (engine, running, network, stop) = (self.clone(), running.clone(), n.clone(), stop.clone());
+            let mode = mode.to_owned();
+            self.tracker.spawn(async move {
+                let result = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    result = engine.observe_pair_endpoint(&running, &network, &mode) => result,
+                };
+                let _ = send.send(result.ok());
+            });
+            receive
+        });
         let engine = self.clone();
         let id = id.to_owned();
         let transport_stop = running.cancel.clone();
         self.tracker.spawn(async move {
+            let _stop_on_exit = stop.clone().drop_guard();
+            let mut state = state;
+            let commitment = state["Commitment"].clone();
+            let mut pending_sample = pending_sample;
+            let mut publish_probe: Option<(Value, Option<discovery::TcpAddresses>)> = None;
             let key = state["Room"].as_str().unwrap().to_owned();
             let invitation_expires = state["Expires"].as_i64().unwrap_or(0);
             let mut signaling_expires = invitation_expires;
             let set_ticket_expiry = |expires| {
                 let mut rooms = engine.rooms.lock().unwrap();
                 if let Some(PairRoom { host, .. }) = rooms.get_mut(&id)
-                    && state["Commitment"] == host.key.commitment.as_str()
+                    && commitment == host.key.commitment.as_str()
                     && host.state.guest_public.is_empty()
                 {
                     host.ticket.expires = expires;
@@ -2070,6 +2105,7 @@ impl Engine {
             let mut probe_stop = stop.child_token();
             let mut mimic_task = None::<tokio::task::JoinHandle<()>>;
             let mut previous_mimic = None;
+            let mut ipv6_generation = None;
             loop {
                 if signaling_expires <= unix_seconds() {
                     engine.pair_log("INFO", "首配主机结束 reason=invitation_expired".into());
@@ -2083,7 +2119,23 @@ impl Engine {
                     engine.pair_log("INFO", "首配主机结束 reason=room_removed_or_commitment_revealed".into());
                     break;
                 }
+                if let Some(sample) = pending_sample.as_mut() {
+                    let observation = match sample.try_recv() {
+                        Ok(observation) => Some(observation),
+                        Err(oneshot::error::TryRecvError::Closed) => Some(None),
+                        Err(oneshot::error::TryRecvError::Empty) => None,
+                    };
+                    if let Some(observation) = observation {
+                        let plan = observation.map(|path| crate::assistance::ProbePlan::new(
+                            state["Mode"].as_str().unwrap_or_default(), path.observer));
+                        let hash = plan.as_ref().and_then(|plan| plan.hash().ok());
+                        publish_probe = Some((json!({"Endpoint":observation.map(|path| path.mapped),
+                            "ProbePlan":plan,"ProbeHash":hash}), observation));
+                        pending_sample = None;
+                    }
+                }
                 let mut input = json!({"Token":state["Token"],"Ready":true,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
+                if let Some((probe, _)) = &publish_probe { input["TrickleProbe"] = probe.clone(); }
                 if automatic && client.endpoint.is_ipv4() {
                     let config = running.config.read().unwrap().clone();
                     input["GatewayEndpoint"] = json!(engine.gateway_endpoint(&config.settings));
@@ -2142,9 +2194,43 @@ impl Engine {
                 let round_trip = sent.elapsed();
                 if let Ok(mut updated) = updated {
                     poll_failures = 0;
-                    let matching = ["Room", "Token", "HostRoom", "Commitment", "Mode", "ProbePlan", "ProbeHash"]
+                    let matching = ["Room", "Token", "HostRoom", "Commitment", "Mode"]
                         .iter().all(|k| updated[*k] == state[*k]);
                     if !matching { engine.pair_log("WARN", "首配主机结束 reason=room_binding_changed".into()); break; }
+                    if let Some((published, observation)) = publish_probe.take() {
+                        if updated["ProbePending"] == true || updated["ProbeHash"] != published["ProbeHash"]
+                            || updated["ProbePlan"] != published["ProbePlan"]
+                        {
+                            engine.pair_log("WARN", "首配主机结束 reason=trickle_probe_mismatch".into());
+                            break;
+                        }
+                        if let Some(observation) = observation {
+                            same_source = Some(observation);
+                            endpoint = Some(observation.mapped);
+                        }
+                        state["ProbeHash"] = updated["ProbeHash"].clone();
+                        state["ProbePlan"] = updated["ProbePlan"].clone();
+                    } else if updated["ProbePlan"] != state["ProbePlan"] || updated["ProbeHash"] != state["ProbeHash"] {
+                        engine.pair_log("WARN", "首配主机结束 reason=room_binding_changed".into());
+                        break;
+                    }
+                    if updated["Ipv6OpenRequested"] == true
+                        && let Some(generation) = updated["GuestGeneration"].as_str()
+                        && ipv6_generation.as_deref() != Some(generation)
+                    {
+                        ipv6_generation = Some(generation.to_owned());
+                        let (engine, client, state, parent, setup) =
+                            (engine.clone(), client.clone(), updated.clone(), transport_stop.clone(), stop.clone());
+                        let mode = state["Mode"].as_str().unwrap_or_default().to_owned();
+                        let tracker = engine.tracker.clone();
+                        tracker.spawn(async move {
+                            let result = tokio::select! {
+                                _ = setup.cancelled() => return,
+                                result = engine.pair_ipv6_open(&client, &state, &mode, &parent) => result,
+                            };
+                            if let Ok((peer, pipe)) = result { engine.serve(pipe, mode, peer, None).await; }
+                        });
+                    }
                     let round_expiry = if updated[crate::assistance::raw_collision::EXTENDED_CAPABILITY] == 1
                         && crate::assistance::raw_collision::enabled(&updated)
                     {
@@ -2911,7 +2997,6 @@ impl Engine {
     async fn discovery_loop(self: Arc<Self>, running: Arc<Running>) {
         let mut last_publish = 0i64;
         let mut last_sequence = 0i64;
-        let mut gateway_attempt = None::<(SocketAddr, Instant)>;
         let mut last_own = Vec::new();
         let mut last_ack = uuid::Uuid::nil();
         let mut candidate_attempts = CandidateAttempts::default();
@@ -3148,29 +3233,6 @@ impl Engine {
                 if direct_paths && !connected && remote_member(profile).is_some() {
                     preferred_connected = self.reconnect_direct_paths(&running, &n).await;
                 }
-                if !connected && !preferred_connected && !n.paused && ipv4_available && remote_member(profile).is_some() {
-                    let mapped = running.reconnect.lock().unwrap().gateway_endpoint();
-                    if let Some(peer) = mapped
-                        && gateway_attempt.is_none_or(|(last, at)| last != peer || at.elapsed() >= Duration::from_secs(30))
-                        && let Ok(_dialing) = running.dialing.clone().try_lock_owned()
-                    {
-                        gateway_attempt = Some((peer, Instant::now()));
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                        let request = running.reconnect.lock().unwrap().report().0;
-                        let dial = async {
-                            match self.dial_reserved(&n.id, peer, &running).await {
-                                Ok(Some(dial)) => dial.authenticate_until(&running, &request, deadline).await,
-                                Ok(None) => tcp_prediction::wait_for_member_link(&running, deadline, Some(peer)).await,
-                                Err(_) => false,
-                            }
-                        };
-                        preferred_connected = tokio::select! {
-                            _ = running.cancel.cancelled() => break,
-                            _ = request.cancelled() => false,
-                            result = tokio::time::timeout_at(deadline, dial) => result.unwrap_or(false),
-                        };
-                    }
-                }
                 coordinator_available = preferred_connected || self.coordinate_member(&running, &n, profile, &own, mapping,
                     &mut member_client, &mut raw_reconnect).await;
             }
@@ -3273,7 +3335,6 @@ impl Engine {
                 candidate_attempts.clear();
                 last_connected_since = connected_since;
                 mimic_bootstrap_wait = None;
-                gateway_attempt = None;
             }
             let raw = raw_tcp_mode(mode);
             if !connected && !preferred_connected && remote_member(profile).is_some()
@@ -3325,7 +3386,11 @@ impl Engine {
                 if raw && !coordinated && running.reconnect.lock().unwrap().update_fallback(&targets, peer_boot) {
                     self.wake_listener_retry(&running);
                 }
-                let candidates = candidate_attempts.order(targets, last_direct);
+                let mut candidates = candidate_attempts.order(targets, last_direct);
+                if let Some(reflexive) = running.reconnect.lock().unwrap().reflexive_endpoint() {
+                    candidates.retain(|endpoint| *endpoint != reflexive);
+                    candidates.insert(0, reflexive);
+                }
                 for target in candidates.into_iter().take(4) {
                     if !self.try_dial(&n.id, target, &running).await {
                         break;
@@ -3463,9 +3528,13 @@ impl Engine {
             }
             input[crate::assistance::FORECAST_CAPABILITY] = json!(1);
             input["HostAckV1"] = json!(1);
+            input[crate::assistance::TRICKLE] = json!(1);
             if conwu_core::code::supports_coordinated_direct_paths(&code.mode) {
                 input["DirectPaths"] = json!(1);
                 input["LanEndpoints"] = json!([]);
+                if client.ipv6_local_ip().is_some() {
+                    input[crate::assistance::ipv6_open::CAPABILITY] = json!(1);
+                }
             }
             let (state, retries) = client.join_pair_room(&input).await.map_err(|error| {
                 if coordinator.is_none() && transient_signal(&error) {
@@ -3799,36 +3868,75 @@ impl Engine {
         // contact must allow that setup plus the bounded pairing RPC to finish.
         let initial_limit = if cfg!(windows) && code.mode == "mimic" { 55 } else { 8 };
         let attempted = Default::default();
-        let (mut preferred, local_sources) = if let (Some(paths), Some((_, state))) = (&direct_paths, assistance) {
-            let tiers = paths.dial_tiers(state["SharedLan"] == true);
+        let local_port_range = self.local_port_range(id);
+        let mut early_observation = None;
+        let (mut preferred, local_sources, mut early_stun) = if let Some((_, state)) = assistance {
+            let empty = DirectPaths::default();
+            let paths = direct_paths.as_ref().unwrap_or(&empty);
+            let shared = state["SharedPublicIpv4"] == true;
+            let tiers = paths.dial_tiers_with_shared_ipv4(state["SharedLan"] == true || shared, shared);
             let local = tiers.each_ref().map(|tier| tier.iter().map(|(_, source)| source.ip())
                 .collect::<std::collections::BTreeSet<_>>().len());
-            (self.pair_direct_paths(&code.mode, state, paths, tiers, &request, stop, &attempted).await, Some(local))
-        } else { (None, None) };
-        if preferred.is_none() && let Some(mapped) = gateway {
-            let dial = async {
-                let mut pipe = if stream_pair {
-                    transport::connect(mapped, &self.cancel).await?
-                } else {
-                    crate::raw::connect_ref(self, &code.mode, mapped, 0, stop, "网关映射首配").await?
-                };
-                let ticket = rpc(&mut pipe, &mut request.clone(), stop).await?.ticket.context("网关入口未返回配对票据")?;
-                validate_pair_ticket(&ticket, assistance.map(|(_, state)| state))?;
-                Ok::<_, anyhow::Error>((mapped, pipe, ticket))
+            let public: Vec<_> = gateway.or_else(|| {
+                (ipv4_fallback && probe.is_none() && !coordinated_only).then_some(target.endpoint)
+            }).into_iter().filter_map(|peer| {
+                discovery::local_route(peer).ok().map(|source| (peer, SocketAddr::new(source, 0)))
+            }).collect();
+            let has_fast = tiers.iter().any(|tier| !tier.is_empty()) || !public.is_empty();
+            let mut early_stun = probe.as_ref().filter(|_| has_fast).map(|probe| {
+                let agreed = [probe.observer.to_string()];
+                Box::pin(async move {
+                    tokio::time::sleep(direct_paths::FAST_PATH_LEAD).await;
+                    crate::raw::observe_client(self, &code.mode, &agreed, false, local_port_range, stop).await
+                })
+            });
+            let fast = self.pair_direct_paths(&code.mode, state, paths, tiers, public, &request, stop, &attempted);
+            tokio::pin!(fast);
+            let winner = if let Some(observation) = early_stun.as_mut() {
+                tokio::select! {
+                    result = &mut fast => result,
+                    result = observation => {
+                        early_observation = result.ok();
+                        early_stun = None;
+                        fast.await
+                    }
+                }
+            } else { fast.await };
+            (winner, Some(local), early_stun)
+        } else { (None, None, None) };
+        if preferred.is_none() && attempted[1].load(std::sync::atomic::Ordering::Relaxed) > 0
+            && let Some((client, state)) = assistance
+            && state[crate::assistance::ipv6_open::CAPABILITY] == 1
+        {
+            let open = async {
+                let (peer, mut pipe) = self.pair_ipv6_open(client, state, &code.mode, &self.cancel).await?;
+                let ticket = rpc(&mut pipe, &mut request.clone(), stop).await?.ticket.context("IPv6 双向探测缺少配对票据")?;
+                validate_pair_ticket(&ticket, Some(state))?;
+                let _ = self.events.try_send(Event::PathDiagnostic(json!({"event":"ipv6_simultaneous_authenticated",
+                    "network_id":id,"flow":"first_pair","endpoint":peer})));
+                Ok::<_, anyhow::Error>((peer, pipe, ticket))
             };
             preferred = tokio::select! {
                 _ = stop.cancelled() => anyhow::bail!("加入已取消"),
-                result = tokio::time::timeout(Duration::from_millis(1800), dial) => result.ok().and_then(Result::ok),
+                result = tokio::time::timeout(Duration::from_secs(8), open) => result.ok().and_then(Result::ok),
             };
-            let status = if preferred.is_some() { "connected" } else { "fallback" };
-            self.pair_log("INFO", format!("首配网关入口 {status}"));
         }
-        let [lan, ipv6] = attempted.map(|n| n.into_inner());
+        if preferred.is_none() && let Some((client, state)) = assistance && state["ProbePending"] == true {
+            let updated = client.wait_for_trickle_probe(state).await?;
+            let combined = (client.clone(), updated);
+            return Box::pin(self.join_peer(id, code, exchange, name, node_private, requested_ip, retained,
+                Some(&combined), coordinated_only, stop)).await;
+        }
+        if preferred.is_some() {
+            early_stun.take();
+            early_observation.take();
+        }
+        let [lan, ipv6, ipv4] = attempted.map(|n| n.into_inner());
         let path_reason = |offered: usize, tried: usize, lan_tier: bool| {
             if direct_paths.is_none() { "not_negotiated" }
             else if offered == 0 { "no_candidate" }
             else if tried != 0 { "attempted" }
-            else if lan_tier && assistance.is_some_and(|(_, s)| s["SharedLan"] != true) { "not_shared_lan" }
+            else if lan_tier && assistance.is_some_and(|(_, s)| s["SharedLan"] != true && s["SharedPublicIpv4"] != true) { "not_shared_lan" }
             else if preferred.is_some() { "earlier_path_connected" } else { "no_eligible_route" }
         };
         let offered_lan = direct_paths.as_ref().map_or(0, |p| p.lan.len());
@@ -3839,7 +3947,7 @@ impl Engine {
             "registeredIpv6":assistance.and_then(|(_,s)| s["GuestPaths"].as_object())
                 .map(|paths| usize::from(paths.get("Ipv6").is_some_and(Value::is_string))),
             "offeredLan":offered_lan,"offeredIpv6":offered_ipv6,"offeredIpv4":usize::from(ipv4_fallback),
-            "attemptedLan":lan,"attemptedIpv6":ipv6,"attemptedIpv4":0,
+            "attemptedLan":lan,"attemptedIpv6":ipv6,"attemptedIpv4":ipv4,
             "lanReason":path_reason(offered_lan,lan,true),"ipv6Reason":path_reason(offered_ipv6,ipv6,false)});
         let generation = assistance.and_then(|(_, state)| state["GuestGeneration"].as_str()).unwrap_or("legacy");
         path_summary["ipv4Reason"] = json!(if preferred.is_some() { "earlier_path_connected" }
@@ -3909,10 +4017,14 @@ impl Engine {
                     trace.stage("observe_stun");
                     tcp_prediction::diagnostics::RoundLog::new(trace, &self.events)
                 });
-                let local_port_range = self.guests.lock().unwrap().get(id).and_then(|attempt| attempt.local_port_range);
                 let observe = || crate::raw::observe_client(self, &code.mode, observers, scoped_mimic && probe.is_none(),
                     local_port_range, stop);
-                let mut observed = if probe.is_some() {
+                if let Some(early_stun) = early_stun.take() {
+                    early_observation = early_stun.await.ok();
+                }
+                let mut observed = if let Some(observation) = early_observation {
+                    observation
+                } else if probe.is_some() {
                     retry_pair_step("从机 TCP STUN 观察", discovery::transient_observer, |_| observe()).await?
                 } else {
                     observe().await?
@@ -4577,6 +4689,7 @@ impl Running {
                 .try_send(link::wrap(&profile.pair.network, &reply).unwrap());
         }
         if received.pong == Some(route.challenge) {
+            let newly_verified = !route.verified;
             if route.nomination.is_none() {
                 route.verified = true;
             }
@@ -4589,6 +4702,12 @@ impl Running {
             }
             if peer.chosen.is_none() && route.verified {
                 peer.chosen = Some(route_id.into());
+            }
+            if newly_verified && route.verified && n.settings.tcp_peer_reflexive
+                && self.reconnect.lock().unwrap().authenticated_endpoint(route.endpoint, &n.bootstrap)
+            {
+                let _ = events.try_send(Event::PathDiagnostic(json!({"event":"prflx_promoted",
+                    "network_id":n.id,"flow":"member","carrier":route_id,"endpoint":route.endpoint})));
             }
         }
         if let Some(control) = received.control {

@@ -102,6 +102,11 @@ impl Journal {
         self.append(json!({"id":conwu_core::id(), "timestamp":conwu_core::unix_seconds()*1000,
             "text":text, "gateway_mapping":fields}));
     }
+    pub(crate) fn path_diagnostic(&self, fields: Value) {
+        let event = fields["event"].as_str().unwrap_or_default();
+        self.append(json!({"id":conwu_core::id(), "timestamp":conwu_core::unix_seconds()*1000,
+            "text":format!("[INFO] 直连路径 {event}"), "path":fields}));
+    }
     fn append(&self, row: Value) {
         let mut inner = self.inner.lock().unwrap();
         inner.0.push_back(row.clone());

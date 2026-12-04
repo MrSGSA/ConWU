@@ -248,6 +248,72 @@ pub fn stratified_grid_ports_with_hint(seed: u64, count: usize, hint: Option<&Po
     ports
 }
 
+/// Both peers derive the same partition from the parent round, even when they
+/// use different spray budgets, port hints, or trade roles in the second subround.
+pub struct SprayPermutation {
+    lanes: [Vec<u16>; COLLISION_ROUNDS],
+}
+
+impl SprayPermutation {
+    pub fn new(seed: u64) -> Self {
+        let mut rng = SplitMix64::new(seed);
+        let mut ports: Vec<_> = (PORT_MIN..=PORT_MAX).collect();
+        for tail in (1..ports.len()).rev() {
+            let index = rng.next_bounded((tail + 1) as u64) as usize;
+            ports.swap(tail, index);
+        }
+        let mut lanes = std::array::from_fn(|_| Vec::with_capacity(PORT_DOMAIN_LEN / COLLISION_ROUNDS));
+        for (index, port) in ports.into_iter().enumerate() {
+            lanes[index % COLLISION_ROUNDS].push(port);
+        }
+        Self { lanes }
+    }
+
+    pub fn spray(&self, subround: usize, count: usize, hint: Option<&PortHint>, used: &HashSet<u16>) -> Vec<u16> {
+        let Some(lane) = self.lanes.get(subround) else { return Vec::new(); };
+        let count = count.min(lane.len());
+        let mut selected = HashSet::with_capacity(count);
+        let mut ports = Vec::with_capacity(count);
+        if let Some(block) = hint.and_then(PortHint::block) {
+            let preferred = count / 5;
+            let near = block.start.saturating_sub(512)..(block.end + 512);
+            let (block, near) = (&block, &near);
+            let candidate = |in_block| lane.iter().copied().filter(move |port| {
+                let value = usize::from(*port);
+                !used.contains(port) && if in_block { block.contains(&value) } else { near.contains(&value) }
+            });
+            let mut inside = candidate(true);
+            let mut adjacent = candidate(false);
+            for i in 0..preferred {
+                let port = if i % 5 == 4 { adjacent.find(|port| !selected.contains(port)) }
+                    else { inside.find(|port| !selected.contains(port)) };
+                if let Some(port) = port.or_else(|| adjacent.find(|port| !selected.contains(port))) {
+                    selected.insert(port);
+                    ports.push(port);
+                }
+            }
+        }
+        let remaining = count - ports.len();
+        if remaining == 0 { return ports; }
+        let mut strata = vec![None; remaining];
+        for &port in lane {
+            let index = (usize::from(port) - usize::from(PORT_MIN)) * remaining / PORT_DOMAIN_LEN;
+            if strata[index].is_none() && !used.contains(&port) && !selected.contains(&port) {
+                strata[index] = Some(port);
+            }
+        }
+        // Keep the pseudo-random order within this lane instead of scanning the strata in port order.
+        let grid: HashSet<_> = strata.into_iter().flatten().collect();
+        ports.extend(lane.iter().copied().filter(|port| grid.contains(port)));
+        selected.extend(grid);
+        for &port in lane {
+            if ports.len() >= count { break; }
+            if !used.contains(&port) && selected.insert(port) { ports.push(port); }
+        }
+        ports
+    }
+}
+
 fn draw(rng: &mut SplitMix64, range: Range<usize>, chosen: &HashSet<u16>) -> u16 {
     loop {
         let port = (range.start + rng.next_bounded(range.len() as u64) as usize) as u16;
@@ -377,3 +443,21 @@ mod tests {
         assert!(r2 * 100 / trials >= 92, "two_rounds={r2}/{trials}");
     }
 }
+    #[test]
+    fn spray_permutation_separates_subrounds_and_retries_with_different_budgets_and_hints() {
+        let plan = SprayPermutation::new(76543210);
+        let hint = PortHint {
+            public_ip: Ipv4Addr::new(198, 51, 100, 10), kind: NatMappingKind::EdmSameIp,
+            ports: vec![23801, 23804],
+        };
+        let first = plan.spray(0, 512, Some(&hint), &HashSet::new());
+        let mut used: HashSet<_> = first.iter().copied().collect();
+        assert_eq!(first.len(), 512);
+        assert_eq!(used.len(), first.len());
+        let retry = plan.spray(0, 384, Some(&hint), &used);
+        assert_eq!(retry.len(), 384);
+        assert!(retry.iter().all(|&port| used.insert(port)));
+        let second = SprayPermutation::new(76543210).spray(1, 480, Some(&hint), &HashSet::new());
+        assert_eq!(second.len(), 480);
+        assert!(second.iter().all(|&port| used.insert(port)));
+    }

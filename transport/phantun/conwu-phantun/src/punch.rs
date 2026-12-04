@@ -22,6 +22,7 @@ pub struct PunchOptions {
     pub timeout_ms: Option<u64>,
     pub retry_interval_ms: Option<u64>,
     pub local_port: Option<u16>,
+    pub opening_ttl: Option<u8>,
 }
 
 impl PunchOptions {
@@ -40,6 +41,7 @@ impl From<PunchOptions> for HandshakeOptions {
             timeout_ms: options.timeout_ms,
             retry_interval_ms: options.retry_interval_ms,
             candidate_capacity: options.is_controlled_batch().then_some(512),
+            opening_ttl: options.opening_ttl,
         }
     }
 }
@@ -95,6 +97,7 @@ pub fn parse(line: &[u8]) -> Option<Command> {
     let options: PunchOptions = serde_json::from_value(Value::Object(fields)).ok()?;
     HandshakeOptions::from(options).deadline()?;
     if options.local_port.is_some_and(|p| p < 1024)
+        || options.opening_ttl.is_some_and(|ttl| !(1..=8).contains(&ttl))
         || options.retry_interval_ms.is_some_and(|ms| ms == 0 || ms > 10_000)
     {
         return None;
@@ -292,7 +295,7 @@ mod tests {
             pacing_interval_ms: 20,
             timeout_ms: None,
             retry_interval_ms: None,
-            local_port: None,
+            local_port: None, opening_ttl: None,
         });
         configured["max_syn_attempts"] = json!(256);
         assert!(parse(&serde_json::to_vec(&configured).unwrap()).is_none());

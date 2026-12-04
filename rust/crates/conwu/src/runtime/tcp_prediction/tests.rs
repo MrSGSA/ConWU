@@ -191,7 +191,7 @@ async fn native_first_pair_retries_the_same_role_declaration() -> Result<()> {
     let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
     let session = Session {
         trace: Trace::new(round, "first_pair", "host", "tcp"), components: std::path::Path::new("."),
-        client: &client, signal, round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, stop: &stop,
+        client: &client, signal, round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, stop: &stop,
         path: ObservedPath { local, mapped: local, observer: SocketAddrV4::new(LOCAL, 3478) },
         observation: &observation, target,
     };
@@ -914,7 +914,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
-        mapping_kind: None, local_port_hint: None, local_port_range: None,
+        mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false,
         path: a_path,
         observation: &sender_observation,
         target: b_mapped,
@@ -931,7 +931,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
-        mapping_kind: None, local_port_hint: None, local_port_range: None,
+        mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false,
         path: b_path,
         observation: &receiver_observation,
         target: a_mapped,

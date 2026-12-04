@@ -319,7 +319,7 @@ fn collision_schedule_is_bound_to_the_negotiated_room_and_survives_prediction_ex
         assert!(raw_collision::enabled(&pair.host) && raw_collision::enabled(&pair.guest));
         let peers = [&pair.host, &pair.guest];
         let invoke = |slot: usize, round, ack| {
-            let update = raw_collision::Update { round, index: 0, ack, timing: None };
+            let update = raw_collision::Update { round, index: 0, ack, timing: None, opening_role: None, };
             let input = json!({"Token":peers[slot]["Token"],"ProbeHash":peers[slot]["ProbeHash"],
                 (raw_collision::UPDATE):update});
             pair.service.request(&pair.room, &input, pair.addresses[slot])
@@ -398,7 +398,7 @@ fn second_collision_opener_can_ack_after_the_old_host_port_changes() -> Result<(
             room.start = Some(now - Duration::from_secs(45));
             let end = room.round_deadline().unwrap();
             let previous = now - Duration::from_secs(12);
-            let request = |ack| Update { round: pair.round, index: 0, ack, timing: None };
+            let request = |ack| Update { round: pair.round, index: 0, ack, timing: None, opening_role: None, };
             room.collision.update(0, request(None), previous, end)?;
             let (start, _) = room.collision.update(1, request(None), previous, end)?;
             previous_id = start.unwrap().id;
@@ -407,7 +407,7 @@ fn second_collision_opener_can_ack_after_the_old_host_port_changes() -> Result<(
         let invoke = |slot: usize, index, ack| {
             let participant = [&pair.host, &pair.guest][slot];
             pair.service.request(&pair.room, &json!({"Token":participant["Token"],"ProbeHash":participant["ProbeHash"],
-                (raw_collision::UPDATE):Update { round: pair.round, index, ack, timing: None }}), pair.addresses[slot])
+                (raw_collision::UPDATE):Update { round: pair.round, index, ack, timing: None, opening_role: None, }}), pair.addresses[slot])
         };
         assert!(invoke(0, 1, None)?["RawCollision"].is_null());
         let offer: Start = serde_json::from_value(invoke(1, 1, None)?["RawCollision"].clone())?;
@@ -453,7 +453,7 @@ fn first_collision_skips_to_host_opening_after_a_pending_endpoint_change() -> Re
     let invoke = |slot: usize, index, ack| {
         let participant = [&pair.host, &pair.guest][slot];
         pair.service.request(&pair.room, &json!({"Token":participant["Token"],"ProbeHash":participant["ProbeHash"],
-            (raw_collision::UPDATE):Update { round:pair.round, index, ack, timing:None }}), pair.addresses[slot])
+            (raw_collision::UPDATE):Update { round:pair.round, index, ack, timing:None, opening_role: None, }}), pair.addresses[slot])
     };
     for slot in 0..2 {
         let first = invoke(slot, 0, None).unwrap_err();
@@ -502,7 +502,7 @@ fn active_collision_keeps_its_round_budget_after_invitation_expiry() -> Result<(
     }
     assert!(pair.service.request("describe", &json!({"Code":pair.room}), pair.addresses[1]).is_err());
     for (slot, peer) in [&pair.host, &pair.guest].into_iter().enumerate() {
-        let update = raw_collision::Update { round: pair.round, index: 0, ack: None, timing: None };
+        let update = raw_collision::Update { round: pair.round, index: 0, ack: None, timing: None, opening_role: None, };
         let state = pair.service.request(&pair.room, &json!({
             "Token":peer["Token"], "ProbeHash":peer["ProbeHash"], (raw_collision::UPDATE):update
         }), pair.addresses[slot])?;

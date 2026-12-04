@@ -32,6 +32,7 @@ struct MimicPunchOptions {
     timeout_ms: Option<u64>,
     retry_interval_ms: Option<u64>,
     local_port: Option<u16>,
+    opening_ttl: Option<u8>,
 }
 
 impl MimicPunchOptions {
@@ -43,6 +44,7 @@ impl MimicPunchOptions {
 
     fn valid(self) -> bool {
         self.local_port.is_none_or(|p| p >= 1024)
+            && self.opening_ttl.is_none_or(|ttl| (1..=8).contains(&ttl))
             && self.timeout_ms.is_none_or(|ms| (1..=10_000).contains(&ms))
             && self.retry_interval_ms.is_none_or(|ms| (1..=10_000).contains(&ms))
     }
@@ -69,6 +71,9 @@ impl MimicPunchOptions {
         }
         if let Some(v) = fields.remove("local_port") {
             options.local_port = Some(u16::try_from(v.as_u64()?).ok()?);
+        }
+        if let Some(v) = fields.remove("opening_ttl") {
+            options.opening_ttl = Some(u8::try_from(v.as_u64()?).ok()?);
         }
         if !fields.is_empty() || !options.valid() {
             return None;
@@ -99,6 +104,7 @@ enum Phase {
     Established,
 }
 struct Flow {
+    opening_ttl: Option<u8>,
     stats: crate::round_counts::Observations,
     round_id: Option<String>,
     max_syn_attempts: Option<u8>,
@@ -701,13 +707,14 @@ mod tests {
                     pacing_interval_ms: 0,
                     timeout_ms: Some(1500),
                     retry_interval_ms: None,
-                    local_port: Some(40000 + offset),
+                    local_port: Some(40000 + offset), opening_ttl: Some(3),
                 },
             }).unwrap();
         }
         assert_eq!(opener.flows.len(), 4);
         let syns = wire.packets();
         assert_eq!(syns.len(), 4);
+        assert!(syns.iter().all(|syn| syn[8] == 3));
         let winning_local = SocketAddr::new(opener.config.source.ip(), 40002);
         let seq2 = opener.flows[&(40002, remote)].seq;
         let synack = build(remote, winning_local, 900, seq2, SYN | ACK, 65535, &[], &[]);
@@ -716,6 +723,7 @@ mod tests {
         assert_eq!(opener.flows[&(40002, remote)].phase, Phase::Established);
         let out = wire.packets();
         assert!(out.iter().all(|pkt| parse(pkt).unwrap().flags & RST == 0));
+        assert!(out.iter().filter(|pkt| parse(pkt).unwrap().flags != SYN).all(|pkt| pkt[8] == 64));
     }
 
     #[tokio::test]
@@ -734,7 +742,7 @@ mod tests {
             pacing_interval_ms: 0,
             timeout_ms: Some(100),
             retry_interval_ms: Some(100),
-            local_port: None,
+            local_port: None, opening_ttl: None,
         };
         sprayer.start_controlled_punch(QueuedPunch {
             peer, hello: Vec::new(), round: Some(r1), probe: None, options: opts,
@@ -790,6 +798,7 @@ impl Flow {
             application: None,
             pending: None,
             ipv6_datagrams: None,
+            opening_ttl: None,
             pump: None,
             opened: false,
             prediction: false,
@@ -922,7 +931,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         }));
     }
     event(
-        json!({"event":"ready","abi":1,"carrier":"mimic","backend":device.name(),"role":if config.server{"server"}else{"client"},"pid":std::process::id(),"source":config.source.to_string(),"udp":engine.udp.as_ref().and_then(|s|s.local_addr().ok()).map(|s|s.to_string()),"synConfirmation":true,"roundSummary":1,"punchOptions":true,"multiSourcePort":true}),
+        json!({"event":"ready","abi":1,"carrier":"mimic","backend":device.name(),"role":if config.server{"server"}else{"client"},"pid":std::process::id(),"source":config.source.to_string(),"udp":engine.udp.as_ref().and_then(|s|s.local_addr().ok()).map(|s|s.to_string()),"synConfirmation":true,"roundSummary":1,"punchOptions":true,"multiSourcePort":true,"openingTtl":1}),
     );
     let work = async {
         let mut buffer = [0u8; 65535];
@@ -1146,6 +1155,7 @@ impl Engine {
         }
         let local = SocketAddr::new(self.config.source.ip(), port);
         let mut flow = Flow::new(local, peer, Phase::SynSent);
+        flow.opening_ttl = options.opening_ttl;
         if let Some(id) = round.as_deref() {
             flow.track_round(id, stats);
         }
@@ -1233,7 +1243,8 @@ impl Engine {
         } else {
             (MIMIC_WINDOW >> MIMIC_SCALE) as u16
         };
-        let packet = build(
+        let opening_ttl = if flags == SYN { flow.opening_ttl.take() } else { None };
+        let packet = build_with_ttl(
             flow.local,
             flow.remote,
             seq,
@@ -1242,6 +1253,7 @@ impl Engine {
             window,
             options,
             data,
+            opening_ttl,
         );
         let send = if flags & SYN != 0 {
             self.device.try_send_count(&packet)

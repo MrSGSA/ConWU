@@ -127,6 +127,20 @@ pub fn build(
     options: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
+    build_with_ttl(local, remote, seq, ack, flags, window, options, payload, None)
+}
+
+pub fn build_with_ttl(
+    local: SocketAddr,
+    remote: SocketAddr,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    options: &[u8],
+    payload: &[u8],
+    opening_ttl: Option<u8>,
+) -> Vec<u8> {
     let ip_len = if local.is_ipv6() { 40 } else { 20 };
     let tcp_len = 20 + options.len() + payload.len();
     let total = ip_len + tcp_len;
@@ -138,7 +152,7 @@ pub fn build(
             ip[0] = 0x45;
             ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
             ip[6] = 0x40;
-            ip[8] = 64;
+            ip[8] = opening_ttl.unwrap_or(64);
             ip[9] = 6;
             ip[12..16].copy_from_slice(&local.ip().octets());
             ip[16..20].copy_from_slice(&remote.ip().octets());

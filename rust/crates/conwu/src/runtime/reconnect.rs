@@ -141,6 +141,8 @@ pub(super) struct Reconnect {
     private_raw: bool,
     retire_raw_listener: bool,
     phantun_entry_sources: Option<PhantunEntrySources>,
+    reflexive: Option<(SocketAddr, Instant)>,
+    last_ipv6_open: Option<Instant>,
 }
 
 impl Default for Reconnect {
@@ -151,7 +153,7 @@ impl Default for Reconnect {
             due: now, peer_ready: now, failure_started: None, presence_only: false,
             round: None, finished: None, collision_peer_boot: None, native_resamples: 0,
             fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false,
-            phantun_entry_sources: None }
+            phantun_entry_sources: None, reflexive: None, last_ipv6_open: None }
     }
 }
 
@@ -189,6 +191,7 @@ impl Reconnect {
             && !next.paused && self.peer.as_ref().is_none_or(|peer| peer.device == next.device && !peer.paused)
             && !restarted;
         self.peer = Some(next);
+        if restarted { self.reflexive = None; }
         if changed && !preserve { self.reset(); }
         (changed, restarted)
     }
@@ -256,6 +259,37 @@ impl Reconnect {
     pub(super) fn gateway_endpoint(&self) -> Option<SocketAddr> {
         let peer = self.peer.as_ref().filter(|peer| !peer.paused && peer.expires > conwu_core::unix_seconds())?;
         peer.gateway
+    }
+
+    pub(super) fn shared_public_ipv4(&self, local: Option<SocketAddr>) -> bool {
+        let Some(local) = local.filter(|endpoint| endpoint.is_ipv4() && crate::discovery::public(endpoint.ip()))
+        else { return false; };
+        self.peer.as_ref().is_some_and(|peer| !peer.paused && peer.expires > conwu_core::unix_seconds()
+            && peer.endpoints.iter().any(|endpoint| endpoint.ip() == local.ip()))
+    }
+
+    pub(super) fn reflexive_endpoint(&self) -> Option<SocketAddr> {
+        self.reflexive.filter(|(_, expires)| *expires > Instant::now()).map(|(endpoint, _)| endpoint)
+    }
+    pub(super) fn begin_ipv6_open(&mut self) -> bool {
+        if self.last_ipv6_open.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) { return false; }
+        self.last_ipv6_open = Some(Instant::now());
+        true
+    }
+
+    pub(super) fn authenticated_endpoint(&mut self, endpoint: SocketAddr, known: &[String]) -> bool {
+        let endpoint = normalize_endpoint(endpoint);
+        if !conwu_core::code::valid_endpoint(&endpoint)
+            || known.iter().any(|text| text.parse::<SocketAddr>().ok() == Some(endpoint))
+            || self.peer.as_ref().is_some_and(|peer| peer.endpoints.contains(&endpoint)
+                || peer.gateway == Some(endpoint)
+                || peer.direct_paths.as_ref().is_some_and(|paths| paths.lan.contains(&endpoint) || paths.ipv6 == Some(endpoint)))
+        {
+            return false;
+        }
+        let changed = self.reflexive_endpoint() != Some(endpoint);
+        self.reflexive = Some((endpoint, Instant::now() + Duration::from_secs(120)));
+        changed
     }
 
     pub(super) fn untried_direct_paths(&self) -> Option<DirectPaths> {

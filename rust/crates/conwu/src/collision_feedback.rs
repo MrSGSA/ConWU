@@ -1,8 +1,8 @@
 use crate::raw::{Control, PhantunPunchOptions};
 use anyhow::Result;
-use conwu_core::nat_tcp_punch::collision::{self, PortHint};
+use conwu_core::nat_tcp_punch::collision::{self, PortHint, SprayPermutation};
 use serde::Serialize;
-use std::{net::SocketAddrV4, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashSet, net::SocketAddrV4, sync::{Arc, Mutex}, time::Duration};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -16,10 +16,16 @@ pub(crate) enum Level {
     Gentle,
 }
 
-pub(crate) fn kernel_budget(level: Level, sprayer: bool) -> (usize, Duration) {
-    let (count, pacing) = if sprayer { (96, 20) } else { (64, 18) };
-    if level == Level::Gentle { (count / 2, Duration::from_millis(pacing * 2)) }
-    else { (count, Duration::from_millis(pacing)) }
+pub(crate) fn budget(level: Level, kernel: bool, pressure: bool) -> (usize, usize, Duration) {
+    let (open, spray, pace) = match (kernel, level, pressure) {
+        (false, Level::Gentle, _) => (96, 384, 8),
+        (false, Level::Normal, true) => (128, 512, 3),
+        (false, Level::Normal, false) => (collision::EDM_OPEN_PORTS, collision::STRATA_COUNT, 3),
+        (true, Level::Gentle, _) => (24, 72, 36),
+        (true, Level::Normal, true) => (40, 112, 20),
+        (true, Level::Normal, false) => (64, 96, 20),
+    };
+    (open, spray, Duration::from_millis(pace))
 }
 
 #[derive(Default)]
@@ -37,7 +43,7 @@ impl Backoff {
         let mut history = self.0.lock().unwrap();
         history.latest += 1;
         let level = if history.zero.len() >= ZERO_RESPONSE_LIMIT { Level::Gentle } else { Level::Normal };
-        Round { number: history.latest, level, backoff: self.clone(), progress: Arc::default() }
+        Round { number: history.latest, level, backoff: self.clone(), progress: Arc::default(), spray: Arc::default() }
     }
 
     pub(crate) fn connected(&self) {
@@ -76,9 +82,43 @@ pub(crate) struct Round {
     pub(crate) level: Level,
     backoff: Arc<Backoff>,
     progress: Arc<Mutex<Progress>>,
+    spray: Arc<Mutex<Option<Spray>>>,
+}
+
+struct Spray {
+    order: SprayPermutation,
+    used: HashSet<u16>,
+}
+
+pub(crate) struct Batch<'a> {
+    pub round: Uuid,
+    pub index: usize,
+    pub subround: Uuid,
+    pub sprayer: bool,
+    pub pressure: bool,
+    pub opening_ttl: Option<u8>,
+    pub opener_attempts: u8,
+    pub hint: Option<&'a PortHint>,
+    pub range: Option<crate::model::LocalPortRange>,
 }
 
 impl Round {
+    pub(crate) fn spray_ports(&self, parent: Uuid, index: usize, count: usize, hint: Option<&PortHint>) -> Vec<u16> {
+        let mut state = self.spray.lock().unwrap();
+        let (left, right) = parent.as_u64_pair();
+        let spray = state.get_or_insert_with(|| Spray {
+            order: SprayPermutation::new(left ^ right.rotate_left(17)), used: HashSet::new(),
+        });
+        let ports = spray.order.spray(index, count, hint, &spray.used);
+        spray.used.extend(ports.iter().copied());
+        ports
+    }
+
+    pub(crate) fn zero_response(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        progress.pending == 0 && progress.zero_batches > 0 && !progress.inconclusive
+    }
+
     pub(crate) fn registered(&self) {
         self.progress.lock().unwrap().pending += 1;
     }
@@ -116,24 +156,21 @@ impl Round {
     }
 
     pub(crate) async fn queue(
-        &self, control: &Control, target: SocketAddrV4, source: SocketAddrV4, subround: Uuid,
-        sprayer: bool, opener_attempts: u8, hint: Option<&PortHint>, range: Option<crate::model::LocalPortRange>,
-        stop: &CancellationToken,
+        &self, control: &Control, target: SocketAddrV4, source: SocketAddrV4, batch: Batch<'_>, stop: &CancellationToken,
     ) -> Result<usize> {
         let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
         let gentle = self.level == Level::Gentle;
-        let count = if sprayer { collision::STRATA_COUNT } else { collision::EDM_OPEN_PORTS };
-        let (count, pacing) = if gentle {
-            (count / 2, Duration::from_millis(8))
+        let (open, spray, pacing) = budget(self.level, false, batch.pressure);
+        let count = if batch.sprayer { spray } else { open };
+        let ports = if batch.sprayer {
+            self.spray_ports(batch.round, batch.index, count, batch.hint)
         } else {
-            (count, collision::PACING_INTERVAL)
+            opener_ports(seed, source, count, batch.range)
         };
-        let ports = if sprayer {
-            collision::stratified_grid_ports_with_hint(seed, count, hint)
-        } else {
-            opener_ports(seed, source, count, range)
+        let options = PhantunPunchOptions {
+            opening_ttl: if batch.sprayer { None } else { batch.opening_ttl },
+            ..PhantunPunchOptions::collision(batch.sprayer, if gentle { 1 } else { batch.opener_attempts }, pacing)
         };
-        let options = PhantunPunchOptions::collision(sprayer, if gentle { 1 } else { opener_attempts }, pacing);
         let mut queued = 0;
         for port in ports {
             if gentle && queued == count / 2 {
@@ -145,12 +182,12 @@ impl Round {
                 }
             }
             if stop.is_cancelled() { break; }
-            let (peer, options) = if sprayer {
+            let (peer, options) = if batch.sprayer {
                 (SocketAddrV4::new(*target.ip(), port), options)
             } else {
                 (target, PhantunPunchOptions { local_port: Some(port), ..options })
             };
-            control.round_punch_with_options(peer.into(), subround, options).await?;
+            control.round_punch_with_options(peer.into(), batch.subround, options).await?;
             queued += 1;
         }
         Ok(queued)
@@ -233,9 +270,11 @@ mod tests {
         ).await?;
         let mut commands = receiver.test_collision_commands();
         let id = Uuid::new_v4();
-        let count = round.queue(&receiver.control, target, "127.0.0.1:45000".parse()?, id, false, 2,
-            None, None, &CancellationToken::new()).await?;
-        assert_eq!(count, collision::EDM_OPEN_PORTS / 2);
+        let count = round.queue(&receiver.control, target, "127.0.0.1:45000".parse()?, Batch {
+            round: Uuid::new_v4(), index: 0, subround: id,
+            sprayer: false, pressure: false, opening_ttl: None, opener_attempts: 2, hint: None, range: None,
+        }, &CancellationToken::new()).await?;
+        assert_eq!(count, 96);
         for _ in 0..count {
             let command = commands.try_recv()?;
             assert_eq!(command["round"], id.simple().to_string());

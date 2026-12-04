@@ -14,7 +14,7 @@ pub(crate) struct DirectPaths {
 
 fn lan_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V4(ip) => ip.is_private() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64),
         IpAddr::V6(ip) => ip.is_unique_local(),
     }
 }
@@ -59,11 +59,8 @@ impl DirectPaths {
 
     pub fn local(port: u16, preferred: Option<IpAddr>, virtual_ip: Option<IpAddr>) -> Self {
         let mut addresses = local_subnets();
-        addresses.sort_by_key(|subnet| (Some(subnet.ip) != preferred, subnet.ip, subnet.prefix));
-        let ipv6 = preferred
-            .filter(|ip| ip.is_ipv6() && public(*ip))
-            .map(|ip| SocketAddr::new(ip, port))
-            .or_else(|| super::ipv6_candidate(port))
+        addresses.sort_by_key(|subnet| (subnet.temporary, Some(subnet.ip) != preferred, subnet.ip, subnet.prefix));
+        let ipv6 = super::ipv6_candidate(port)
             .or_else(|| {
                 addresses.iter().find_map(|subnet| {
                     (subnet.ip.is_ipv6() && public(subnet.ip))
@@ -73,7 +70,7 @@ impl DirectPaths {
         let mut lan = Vec::new();
         for subnet in addresses
             .into_iter()
-            .filter(|subnet| Some(subnet.ip) != virtual_ip && lan_ip(subnet.ip))
+            .filter(|subnet| Some(subnet.ip) != virtual_ip && subnet.ip.is_ipv4() && lan_ip(subnet.ip))
         {
             let endpoint = SocketAddr::new(subnet.ip, port);
             if valid_endpoint(&endpoint) && !lan.contains(&endpoint) {
@@ -89,6 +86,10 @@ impl DirectPaths {
     /// Each address must use a real local route. The LAN tier only accepts a
     /// unicast destination on a directly attached subnet on that route.
     pub fn dial_tiers(&self, allow_lan: bool) -> [Vec<(SocketAddr, SocketAddr)>; 2] {
+        self.dial_tiers_with_shared_ipv4(allow_lan, false)
+    }
+
+    pub fn dial_tiers_with_shared_ipv4(&self, allow_lan: bool, shared_ipv4: bool) -> [Vec<(SocketAddr, SocketAddr)>; 2] {
         let subnets = if allow_lan && !self.lan.is_empty() {
             local_subnets()
         } else {
@@ -103,7 +104,8 @@ impl DirectPaths {
                 let source = local_route(peer).ok()?;
                 subnets
                     .iter()
-                    .any(|subnet| subnet.ip == source && subnet.contains_peer(peer.ip()))
+                    .any(|subnet| subnet.ip == source && (subnet.contains_peer(peer.ip())
+                        || shared_ipv4 && peer.is_ipv4() && source != peer.ip() && lan_ip(peer.ip())))
                     .then_some((peer, SocketAddr::new(source, 0)))
             })
             .collect();
@@ -111,9 +113,8 @@ impl DirectPaths {
             .ipv6
             .into_iter()
             .filter_map(|peer| {
-                let source = local_route(peer).ok()?;
-                (source != peer.ip() && public(source))
-                    .then_some((peer, SocketAddr::new(source, 0)))
+                let source = ipv6_source(peer)?;
+                (source != peer.ip()).then_some((peer, SocketAddr::new(source, 0)))
             })
             .collect();
         [lan, ipv6]
@@ -125,6 +126,27 @@ pub(super) struct Subnet {
     pub(super) ip: IpAddr,
     pub(super) index: u32,
     prefix: u8,
+    temporary: bool,
+}
+
+pub(super) fn ipv6_source(peer: SocketAddr) -> Option<IpAddr> {
+    let source = local_route(peer).ok()?;
+    let addresses = local_subnets();
+    let index = addresses.iter().find(|address| address.ip == source)?.index;
+    addresses.into_iter().filter(|address| address.index == index && address.ip.is_ipv6() && public(address.ip))
+        .min_by_key(|address| (address.temporary, address.ip != source))
+        .map(|address| address.ip)
+}
+
+#[cfg(target_os = "linux")]
+fn ipv6_address_flags(rows: &str) -> std::collections::HashMap<(u32, Ipv6Addr), u32> {
+    rows.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let address = Ipv6Addr::from(u128::from_str_radix(fields.next()?, 16).ok()?);
+        let index = u32::from_str_radix(fields.next()?, 16).ok()?;
+        let flags = u32::from_str_radix(fields.nth(2)?, 16).ok()?;
+        Some(((index, address), flags))
+    }).collect()
 }
 
 impl Subnet {
@@ -183,6 +205,7 @@ pub(super) fn local_subnets() -> Vec<Subnet> {
     let guard = Interfaces(head);
     let mut current = guard.0;
     let mut subnets = Vec::new();
+    let ipv6_flags = ipv6_address_flags(&std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default());
     while let Some(row) = unsafe { current.as_ref() } {
         current = row.ifa_next;
         if row.ifa_flags & libc::IFF_UP as u32 == 0
@@ -200,6 +223,11 @@ pub(super) fn local_subnets() -> Vec<Subnet> {
         let Some(ip) = (unsafe { address(row.ifa_addr) }) else {
             continue;
         };
+        let temporary = if let IpAddr::V6(ip) = ip {
+            let flags = ipv6_flags.get(&(index, ip)).copied().unwrap_or(0);
+            if flags & 0x68 != 0 { continue; } // tentative, deprecated or DAD failed
+            flags & 1 != 0
+        } else { false };
         let prefix = match unsafe { address(row.ifa_netmask) } {
             Some(IpAddr::V4(mask)) if ip.is_ipv4() => {
                 let bits = u32::from(mask);
@@ -215,6 +243,7 @@ pub(super) fn local_subnets() -> Vec<Subnet> {
             subnets.push(Subnet {
                 ip,
                 index,
+                temporary,
                 prefix: prefix as u8,
             });
         }
@@ -315,6 +344,7 @@ pub(super) fn local_subnets() -> Vec<Subnet> {
                     } else {
                         adapter.Ipv6IfIndex
                     },
+                    temporary: ip.is_ipv6() && unsafe { row.Anonymous.Anonymous.Flags } & 2 != 0,
                     prefix: row.OnLinkPrefixLength,
                 });
             }
@@ -329,10 +359,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_candidates_include_carrier_grade_nat_and_exclude_other_shared_ranges() -> anyhow::Result<()> {
+        for text in ["100.64.0.1", "100.127.255.254", "172.16.4.2"] { assert!(lan_ip(text.parse()?)); }
+        for text in ["100.63.0.1", "100.128.0.1", "169.254.1.1"] { assert!(!lan_ip(text.parse()?)); }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv6_flags_keep_deprecated_status_alongside_extended_flags() -> anyhow::Result<()> {
+        let rows = "26064700470000000000000000001111 02 40 00 1a0 eth0\n26064700470000000000000000001112 02 40 00 81 eth0\n";
+        let flags = ipv6_address_flags(rows);
+        assert_eq!(flags[&(2, "2606:4700:4700::1111".parse()?)], 0x1a0);
+        assert_eq!(flags[&(2, "2606:4700:4700::1112".parse()?)], 0x81);
+        Ok(())
+    }
+
+    #[test]
     fn lan_requires_unicast_in_the_actual_subnet() -> anyhow::Result<()> {
         let local = Subnet {
             ip: "10.2.4.17".parse()?,
             index: 1,
+            temporary: false,
             prefix: 23,
         };
         assert!(local.contains_peer("10.2.5.110".parse()?));
@@ -342,6 +390,7 @@ mod tests {
         let ula = Subnet {
             ip: "fd45:aa::1".parse()?,
             index: 1,
+            temporary: false,
             prefix: 64,
         };
         assert!(ula.contains_peer("fd45:aa::2".parse()?));

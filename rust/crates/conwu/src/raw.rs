@@ -114,6 +114,8 @@ pub(crate) struct PhantunPunchOptions {
     pub retry_interval_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_ttl: Option<u8>,
 }
 
 impl PhantunPunchOptions {
@@ -127,6 +129,7 @@ impl PhantunPunchOptions {
             timeout_ms: Some(if sprayer { 2500 } else { 3600 }),
             retry_interval_ms: Some(if sprayer { 2500 } else { EDM_SECOND_PULSE_DELAY.as_millis() as u64 }),
             local_port: None,
+            opening_ttl: None,
         }
     }
 }
@@ -145,6 +148,7 @@ pub struct Control {
     round_summary: bool,
     phantun_punch_options: bool,
     multi_source_port: bool,
+    opening_ttl: bool,
 }
 
 struct CollisionBatch {
@@ -183,7 +187,7 @@ impl Control {
         Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
             bridge_socket: Default::default(), collision_batches: Default::default(),
             handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
-            phantun_punch_options: false, multi_source_port: false }
+            phantun_punch_options: false, multi_source_port: false, opening_ttl: false }
     }
     pub(crate) fn visit_handshakes(&self, ip: IpAddr, since: i64, mut visit: impl FnMut(SocketAddr, &'static str, i64, Option<u32>)) {
         for (&(peer, stage), &(at, injected)) in self.handshake_stages.lock().unwrap().iter() {
@@ -257,6 +261,9 @@ impl Control {
     pub(crate) fn supports_multi_source_port(&self) -> bool {
         self.multi_source_port
     }
+    pub(crate) fn supports_opening_ttl(&self) -> bool {
+        self.opening_ttl
+    }
 
     pub(crate) fn track_collision(
         &self, round: uuid::Uuid, index: usize, subround: uuid::Uuid, sprayer: bool, flow: &'static str,
@@ -284,7 +291,8 @@ impl Control {
         }
         Ok(())
     }
-    fn apply_phantun_options(&self, command: &mut Value, options: PhantunPunchOptions) {
+    fn apply_phantun_options(&self, command: &mut Value, mut options: PhantunPunchOptions) {
+        if !self.opening_ttl { options.opening_ttl = None; }
         if self.phantun_punch_options && options != PhantunPunchOptions::default() {
             let Value::Object(fields) = json!(options) else { unreachable!() };
             command.as_object_mut().unwrap().extend(fields);
@@ -715,6 +723,7 @@ async fn spawn(
         round_summary: ready["roundSummary"] == 1,
         phantun_punch_options: conwu_core::code::raw_tcp_mode(mode) && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
         multi_source_port: conwu_core::code::raw_tcp_mode(mode) && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
+        opening_ttl: ready["openingTtl"] == 1,
     });
     Ok((
         Helper {
@@ -789,7 +798,10 @@ async fn connect_from(
     released: Option<CancellationToken>,
 ) -> Result<Pipe> {
     ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
-    ensure!(crate::discovery::raw_route(remote)? == source.ip(), "原始承载对端未使用对应的物理出口");
+    let routed = crate::discovery::raw_route(remote)?;
+    ensure!(routed == source.ip() || source.is_ipv6()
+        && crate::discovery::source_interface(routed)? == crate::discovery::source_interface(source.ip())?,
+        "原始承载对端未使用对应的物理出口");
     if source.port() == 0 {
         let port = if source.is_ipv4() {
             free_tcp()?

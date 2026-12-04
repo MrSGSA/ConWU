@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     assistance::raw_collision::{self, Channel, Completion, MemberChannel, Plan, Reason, Settlement},
-    collision_feedback::{Backoff, Level},
+    collision_feedback::{Backoff, Round, budget},
     runtime::pair_delivery::CollisionPath,
 };
-use conwu_core::{crypto, nat_tcp_punch::handover::connect_bound_on};
+use conwu_core::{crypto, nat_tcp_punch::handover::{connect_bound_on, opening_probe}};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -82,7 +82,7 @@ impl Session<'_> {
         let session = Session { mapping_kind: Some(local), local_port_hint: hint, ..self.clone().enable_dual(estimate.as_ref()) };
         let (prediction, peer, peer_hint) = session.plan_with_mapping(estimate.as_ref(), PLAN_WAIT).await?
             .context("TCP 碰撞等待对端声明超时")?;
-        let plan = peer.and_then(|peer| Plan::first_pair(slot, local, peer));
+        let plan = peer.and_then(|peer| Plan::first_pair(slot, local, peer_hint.as_ref().map_or(peer, |hint| hint.kind)));
         if !plan.as_ref().is_some_and(|plan| plan.directed) {
             match time::timeout_at(prediction_deadline, session.run_native_plan(estimate, &prediction)).await {
                 Ok(Ok(Some(stream))) => return Ok(Some((stream, None))),
@@ -144,16 +144,25 @@ impl Session<'_> {
                 let sprayer = roles.sprayer == slot;
                 let subround = async {
                     self.trace.stage("collision_wait_peer");
-                    let (subround, start) = self.client.wait_raw_collision(channel, self.round, index,
+                    let role = self.collision_opening.then(|| {
+                        let probe_available = !sprayer && socket2::Socket::new(socket2::Domain::IPV4,
+                            socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+                            .and_then(|socket| socket.set_ttl_v4(u32::from(raw_collision::OPENING_TTL))).is_ok();
+                        raw_collision::OpeningRole::new(sprayer, probe_available)
+                    });
+                    let start = self.client.wait_collision_with_opening(channel, self.round, index, role,
                         |timing| self.trace.collision_timing(timing)).await?;
-                    let path = CollisionPath { round: self.round, subround, index };
+                    let path = CollisionPath { round: self.round, subround: start.id, index };
                     self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
-                    if sprayer { time::sleep_until(start + collision::EIM_SPRAY_DELAY).await; }
-                    let end = (start + raw_collision::ACTIVE_WINDOW).min(deadline);
-                    let (stream, counts, cancelled) = self.stream_batch(path, sprayer, hint, feedback.level, end).await;
+                    if sprayer { time::sleep_until(start.spray_at()).await; }
+                    let hairpin_tail = index > 0 && self.path.mapped.ip() == self.target.ip() && feedback.zero_response();
+                    let window = if hairpin_tail { Duration::from_secs(5) } else { raw_collision::ACTIVE_WINDOW };
+                    let end = (start.at + window).min(deadline);
+                    let (stream, counts, cancelled) = self.stream_batch(path, sprayer, hint, &feedback, &start, plan.pressure, end).await;
                     feedback.registered();
                     feedback.reported(counts.commands as u64, counts.response as u64);
                     self.trace.socket_collision_worker(path, sprayer, counts.commands, counts.response, cancelled, counts.timeout);
+                    if hairpin_tail && counts.response == 0 { self.trace.stage("hairpin_unsupported_suspected"); }
                     Ok::<_, anyhow::Error>((stream, path))
                 };
                 let attempted = if sprayer {
@@ -207,14 +216,17 @@ impl Session<'_> {
     }
 
     async fn stream_batch(
-        &self, path: CollisionPath, sprayer: bool, hint: Option<&PortHint>, level: Level, deadline: time::Instant,
+        &self, path: CollisionPath, sprayer: bool, hint: Option<&PortHint>, feedback: &Round,
+        start: &raw_collision::StartTime, pressure: bool, deadline: time::Instant,
     ) -> (Option<TcpStream>, KernelCounts, usize) {
-        let (count, pacing) = crate::collision_feedback::kernel_budget(level, sprayer);
+        let (open, spray, pacing) = budget(feedback.level, true, pressure);
+        self.trace.collision_budget(path.index, (open, spray, pacing));
+        let count = if sprayer { spray } else { open };
         let Ok(interface) = discovery::source_interface((*self.path.local.ip()).into()) else {
             return (None, KernelCounts::default(), 0);
         };
         let seed = u64::from_le_bytes(crypto::random::<8>());
-        let mut ports = if sprayer { collision::stratified_grid_ports_with_hint(seed, count, hint) }
+        let mut ports = if sprayer { feedback.spray_ports(path.round, path.index, count, hint) }
             else { crate::collision_feedback::opener_ports(seed, self.path.local, count, self.local_port_range) }.into_iter().peekable();
         let mut pending = FuturesUnordered::new();
         let mut next = time::Instant::now();
@@ -245,6 +257,19 @@ impl Session<'_> {
                     counts.commands += 1;
                     let setup_end = (time::Instant::now() + CONNECT_WAIT).min(deadline);
                     pending.push(time::timeout_at(setup_end, async move {
+                        if !sprayer && let Some(ttl) = start.opening_ttl() {
+                            match opening_probe(local.into(), peer.into(), interface, ttl) {
+                                Ok(probe) => {
+                                    time::sleep(Duration::from_millis(35)).await;
+                                    drop(probe);
+                                    time::sleep_until(start.spray_at()).await;
+                                }
+                                Err(error) => {
+                                    self.trace.stage("collision_opening_probe_fallback");
+                                    tracing::debug!(parent = %path.round, %error, "低 TTL TCP 探针未送出，使用默认 TTL");
+                                }
+                            }
+                        }
                         let stream = connect_bound_on(local.into(), peer.into(), sprayer, interface).await?;
                         prove_stream(stream, path, sprayer).await
                     }));

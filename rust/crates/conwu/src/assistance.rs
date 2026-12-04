@@ -19,6 +19,17 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod port_prediction;
+pub(crate) mod ipv6_open;
+pub(crate) const TRICKLE: &str = "TrickleCandidates";
+
+#[derive(Debug)]
+pub(crate) struct TricklePending;
+impl std::fmt::Display for TricklePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("主机仍在采样候选，请重试")
+    }
+}
+impl std::error::Error for TricklePending {}
 pub(crate) mod raw_collision;
 pub(crate) use port_prediction::{DualForecast, DualPrediction, FORECAST_CAPABILITY, ForecastBarrierReply,
     ForecastDecision, MAX_PORTS, PredictionOffer, PredictionRole, PredictionUpdate, ROOM_CANDIDATE_WINDOW,
@@ -274,6 +285,10 @@ impl MemberRequest {
         Ok(r)
     }
     pub fn verify(&self, network: &str, member: &Member, source: IpAddr) -> Result<()> {
+        self.verify_family(network, member, source, false)
+    }
+
+    pub(crate) fn verify_family(&self, network: &str, member: &Member, source: IpAddr, ipv6: bool) -> Result<()> {
         ensure!(
             self.version == 1
                 && !self.request_id.is_nil()
@@ -284,7 +299,13 @@ impl MemberRequest {
                 && conwu_core::code::valid_mode(&self.mode),
             "协同请求无效或过期"
         );
-        matches_source(&self.endpoint, source)?;
+        if ipv6 {
+            let endpoint: SocketAddr = self.endpoint.parse()?;
+            ensure!(endpoint.is_ipv6() && endpoint.ip() == source && crate::discovery::public(source),
+                "IPv6 探测端点与请求来源不一致");
+        } else {
+            matches_source(&self.endpoint, source)?;
+        }
         ensure!(
             c::verify(
                 &member.signing_key,
@@ -339,6 +360,7 @@ struct Participant {
     raw_collision_recovery: bool,
     collision_disabled: bool,
     direct_paths: Option<DirectPaths>,
+    ipv6_open: bool,
 }
 
 pub(crate) struct RoomEvent {
@@ -373,6 +395,7 @@ struct Room {
     mode: String,
     probe: Option<ProbePlan>,
     probe_hash: Option<String>,
+    probe_pending: bool,
     create_digest: Option<[u8; 32]>,
     began: Instant,
     expires: i64,
@@ -381,6 +404,7 @@ struct Room {
     attempts: u8,
     prediction: Option<port_prediction::RoomPrediction>,
     collision: raw_collision::Schedule,
+    ipv6_open: ipv6_open::Barrier,
 }
 
 impl Room {
@@ -547,6 +571,7 @@ impl MemberReply {
         if collision {
             response[raw_collision::MEMBER_CAPABILITY] = json!(1);
             response[raw_collision::PORT_HINT_CAPABILITY] = json!(1);
+            response[raw_collision::OPENING_CAPABILITY] = json!(1);
         }
         response
     }
@@ -567,6 +592,7 @@ pub struct Assist {
     members: Mutex<HashMap<(String, u8), MemberReport>>,
     rounds: Mutex<HashMap<String, MemberRound>>,
     predictions: Mutex<HashMap<String, port_prediction::RoundPrediction>>,
+    member_ipv6: Mutex<HashMap<String, ipv6_open::MemberOpen>>,
     rate: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
 fn secret() -> String {
@@ -644,6 +670,7 @@ impl Assist {
 
     pub fn request_logged(&self, action: &str, input: &Value, source: IpAddr, events: &mut Vec<RoomEvent>) -> Result<Value> {
         self.limit(source)?;
+        if action == "capabilities" { return Ok(json!({(TRICKLE):1})); }
         let text = |k: &str| {
             input
                 .get(k)
@@ -737,6 +764,7 @@ impl Assist {
                     raw_collision_recovery: input[raw_collision::RECOVERY_CAPABILITY] == 1,
                     collision_disabled: input[raw_collision::DISABLED] == true,
                     direct_paths: paths,
+                    ipv6_open: input[ipv6_open::CAPABILITY] == 1,
                 },
                 guest: None,
                 withdrawn_guest: None,
@@ -756,6 +784,7 @@ impl Assist {
                 mode,
                 probe,
                 probe_hash,
+                probe_pending: input[TRICKLE] == 1 && input["ProbePlan"].is_null() && source.is_ipv4(),
                 create_digest,
                 began: Instant::now(),
                 expires: unix_seconds() + 300,
@@ -764,6 +793,7 @@ impl Assist {
                 attempts: 0,
                 prediction: None,
                 collision: Default::default(),
+                ipv6_open: Default::default(),
             };
             let result = room_state(&room, &row, &row.owner);
             events.push(row.event("room_created"));
@@ -828,7 +858,9 @@ impl Assist {
                     raw_collision_recovery: input[raw_collision::RECOVERY_CAPABILITY] == 1,
                     collision_disabled: input[raw_collision::DISABLED] == true,
                     direct_paths: paths,
+                    ipv6_open: input[ipv6_open::CAPABILITY] == 1,
                 });
+                r.ipv6_open = Default::default();
                 r.generation = conwu_core::id();
                 if r.requires_host_ack() {
                     r.owner.ready = false;
@@ -860,6 +892,16 @@ impl Assist {
                 .filter(|g| c::eq(token.as_bytes(), g.token.as_bytes()))
                 .context("辅助令牌无效")?
         };
+        if let Some(port) = input.get("RegisterIpv6OpenPort") {
+            ensure!(r.owner.ipv6_open && r.guest.as_ref().is_some_and(|guest| guest.ipv6_open),
+                "双方尚未协商 IPv6 双向探测");
+            let endpoint = observed_ipv6(source, port)?;
+            let offer = r.ipv6_open.ready(usize::from(!owner), endpoint, Instant::now())?;
+            let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
+            let mut response = room_state(&key, r, participant);
+            response["Ipv6Open"] = json!(offer);
+            return Ok(response);
+        }
         if let Some(port) = input.get("RegisterIpv6") {
             let ipv6 = observed_ipv6(source, port)?;
             let paths = p.direct_paths.as_mut().context("此参与方未声明支持直连候选")?;
@@ -868,6 +910,29 @@ impl Assist {
             return Ok(room_state(&key, r, if owner { &r.owner } else { r.guest.as_ref().unwrap() }));
         }
         ensure!(p.source == source, "辅助会话来源已变化");
+        if input["TricklePoll"] == true {
+            let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
+            return Ok(room_state(&key, r, participant));
+        }
+        if let Some(probe) = input.get("TrickleProbe") {
+            ensure!(owner && r.start.is_none(), "只能在启动轮次前补充主机观察结果");
+            let endpoint = probe["Endpoint"].as_str().unwrap_or("");
+            let plan = ProbePlan::read(probe, &r.mode)?;
+            if let Some(plan) = &plan {
+                matches_source(endpoint, source)?;
+                ensure!(!plan.observer.ip().is_loopback() || source.is_loopback(), "公网配对不能指定回环观察器");
+            }
+            if r.probe_pending {
+                if plan.is_some() { r.owner.endpoint = endpoint.to_owned(); }
+                r.probe_hash = plan.as_ref().map(ProbePlan::hash).transpose()?;
+                r.probe = plan;
+                r.probe_pending = false;
+                events.push(r.event("trickle_probe_ready"));
+            } else {
+                ensure!(r.probe == plan && (plan.is_none() || r.owner.endpoint == endpoint), "观察计划已经登记");
+            }
+            return Ok(room_state(&key, r, &r.owner));
+        }
         if owner && let Some(endpoint) = input.get("GatewayEndpoint") {
             r.gateway_endpoint = gateway_candidate(endpoint, source);
         }
@@ -960,6 +1025,9 @@ impl Assist {
                 let plan = r.prediction.as_ref().and_then(port_prediction::RoomPrediction::collision_plan)
                     .ok_or_else(|| Reason::RolesPending.expired())?;
                 let subround = plan.round(index, r.collision.first_skipped()).ok_or_else(|| Reason::InvalidIndex.expired())?;
+                ensure!(request.opening_role.is_none_or(|role| {
+                    (role == raw_collision::OpeningRole::Sprayer) == (usize::from(subround.sprayer) == slot)
+                }), Reason::ContextMismatch.expired());
                 let recovery = r.raw_collision_recovery();
                 if recovery && index == 0 && subround.opener != 0 && r.next_host_endpoint.is_some()
                     && end.saturating_duration_since(now) >= raw_collision::RECOVERY_BUDGET
@@ -990,6 +1058,7 @@ impl Assist {
             };
             if let Some(start) = &start {
                 timing.collision = Some(start.id);
+                timing.opening = start.opening;
                 timing.ack_lead_ms = start.ack_lead_ms;
                 if scheduled {
                     timing.reason = Reason::Scheduled;
@@ -1439,6 +1508,7 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
     if r.raw_collision_sync() { state[raw_collision::PORT_HINT_CAPABILITY] = json!(1); }
     if r.raw_collision_sync() {
         state[raw_collision::CAPABILITY] = json!(1);
+        state[raw_collision::OPENING_CAPABILITY] = json!(1);
     }
     if r.raw_collision_extended() {
         state[raw_collision::EXTENDED_CAPABILITY] = json!(1);
@@ -1463,8 +1533,15 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
         state["HostPaths"] = json!(host_paths);
         state["GuestPaths"] = json!(r.guest.as_ref().and_then(|guest| guest.direct_paths.as_ref()));
         state["SharedLan"] = json!(r.guest.as_ref().is_some_and(|guest| shares_lan(r.owner.source, guest.source)));
+        state["SharedPublicIpv4"] = json!(r.owner.source.is_ipv4()
+            && r.guest.as_ref().is_some_and(|guest| r.owner.source == guest.source));
         if !host_paths.is_empty() { state["ShortCode"] = json!(true); }
     }
+    if r.owner.ipv6_open && r.guest.as_ref().is_some_and(|guest| guest.ipv6_open) {
+        state[ipv6_open::CAPABILITY] = json!(1);
+        state["Ipv6OpenRequested"] = json!(r.ipv6_open.guest_ready());
+    }
+    if r.probe_pending { state["ProbePending"] = json!(true); }
     state
 }
 
@@ -1481,6 +1558,31 @@ mod raw_pair_role_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trickle_room_serves_fast_candidates_before_binding_the_stun_plan() -> Result<()> {
+        let assist = Assist::default();
+        let host = "198.51.100.8".parse()?;
+        let guest = "203.0.113.9".parse()?;
+        let opened = assist.request("create", &json!({"HostRoom":"123456","Commitment":"1".repeat(64),
+            "Endpoint":"","Mode":"tcp","TcpPrediction":true,(TRICKLE):1,
+            "DirectPaths":1,"LanEndpoints":["192.168.7.100:45000"]}), host)?;
+        let room = opened["Room"].as_str().unwrap();
+        let joined = assist.request("join", &json!({"Code":room,"RequestId":conwu_core::id(),
+            "Mode":"tcp","Commitment":"2".repeat(64), "DirectPaths":1,"LanEndpoints":[]}), guest)?;
+        assert_eq!(joined["ProbePending"], true);
+        assert_eq!(joined["HostPaths"]["Lan"][0], "192.168.7.100:45000");
+        let plan = ProbePlan::new("tcp", "203.0.113.17:3478".parse()?);
+        let hash = plan.hash()?;
+        let publish = json!({"Token":opened["Token"],"TrickleProbe":{"Endpoint":"198.51.100.8:45110",
+            "ProbePlan":plan,"ProbeHash":hash}});
+        assist.request(room, &publish, host)?;
+        let updated = assist.request(room, &json!({"Token":joined["Token"],"TricklePoll":true}), guest)?;
+        assert_eq!(updated["ProbeHash"], hash);
+        assert_eq!(updated["HostEndpoint"], "198.51.100.8:45110");
+        assert!(updated["ProbePending"].is_null());
+        Ok(())
+    }
 
     #[test]
     fn native_path_rooms_bind_ipv6_and_keep_the_legacy_ipv4_shape() -> Result<()> {
@@ -2447,6 +2549,25 @@ pub struct Client {
     ipv6: Option<(SocketAddr, reqwest::Client)>,
 }
 impl Client {
+    pub(crate) async fn supports_candidate_trickle(&self) -> bool {
+        tokio::time::timeout(Duration::from_millis(1000),
+            self.post("v1/punch-assist/capabilities", &json!({}), None)).await
+            .is_ok_and(|result| result.is_ok_and(|state| state[TRICKLE] == 1))
+    }
+
+    pub(crate) async fn wait_for_trickle_probe(&self, state: &Value) -> Result<Value> {
+        let room = state["Room"].as_str().context("协调房间编号缺失")?;
+        let input = json!({"Token":state["Token"],"TricklePoll":true});
+        tokio::time::timeout(Duration::from_secs(22), async {
+            loop {
+                let next = self.room(room, &input).await?;
+                ensure!(["Room", "Token", "Mode", "HostRoom", "Commitment", "GuestGeneration"].iter()
+                    .all(|key| next[*key] == state[*key]), "候选更新时配对房间变化");
+                if next["ProbePending"] != true { return Ok(next); }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+        }).await?
+    }
     pub async fn open(service: &str, pin: &str, bootstrap: bool) -> Result<Self> {
         Self::open_resolved(service, pin, bootstrap, false, false).await
     }

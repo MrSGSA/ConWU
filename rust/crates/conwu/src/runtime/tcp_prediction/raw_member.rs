@@ -171,13 +171,15 @@ impl Session<'_> {
     ) -> Result<(Option<Plan>, Option<PortHint>)> {
         let Signal::Member { peer: member, .. } = self.signal else { unreachable!() };
         let (peer, peer_hint) = channel.declare(self.client, self.round, local, hint).await?;
-        let plan = Plan::member(channel.profile.member.slot, local, member.slot, peer);
+        let peer_hint = peer_hint.filter(|hint| hint.valid_for(*self.target.ip()));
+        let plan = Plan::member(channel.profile.member.slot, local, member.slot,
+            peer_hint.as_ref().map_or(peer, |hint| hint.kind));
         if plan.as_ref().is_some_and(|plan| plan.directed) {
             self.trace.stage("collision_direct_eim_edm");
         } else if plan.is_none() {
             self.trace.stage("collision_stopped_different_ip");
         }
-        Ok((plan, peer_hint.filter(|hint| hint.valid_for(*self.target.ip()))))
+        Ok((plan, peer_hint))
     }
 
     async fn run_member_collision(
@@ -214,13 +216,19 @@ impl Session<'_> {
             };
             let start = async {
                 self.trace.stage("collision_wait_peer");
-                let (id, start) = self.client.wait_raw_collision(signal, self.round, index, |timing| self.trace.collision_timing(timing)).await?;
+                let role = self.collision_opening.then(|| raw_collision::OpeningRole::new(sprayer, control.supports_opening_ttl()));
+                let start = self.client.wait_collision_with_opening(signal, self.round, index, role,
+                    |timing| self.trace.collision_timing(timing)).await?;
                 self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
                 self.trace.stage(if sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
-                if sprayer { time::sleep_until(start + collision::EIM_SPRAY_DELAY).await; }
-                self.queue_member_collision(&control, index, id, sprayer, &feedback, peer_hint).await?;
+                if sprayer { time::sleep_until(start.spray_at()).await; }
+                let id = start.id;
+                let hairpin_tail = index > 0 && self.path.mapped.ip() == self.target.ip() && feedback.zero_response();
+                self.queue_member_collision(&control, index, id, sprayer, &feedback, peer_hint, plan.pressure, start.opening_ttl()).await?;
+                let window = if hairpin_tail { Duration::from_secs(5) } else { raw_collision::ACTIVE_WINDOW };
                 self.await_member_collision_bridge(running, channel.profile, &control,
-                    (start + raw_collision::ACTIVE_WINDOW + raw_collision::AUTH_GRACE).min(deadline)).await?;
+                    (start.at + window + raw_collision::AUTH_GRACE).min(deadline)).await?;
+                if hairpin_tail && !member_link_verified(running, None) { self.trace.stage("hairpin_unsupported_suspected"); }
                 Ok(id)
             };
             let execute = async {
@@ -258,16 +266,6 @@ impl Session<'_> {
         Ok(false)
     }
 
-    async fn queue_member_collision(
-        &self, control: &Control, index: usize, id: Uuid, sprayer: bool,
-        feedback: &crate::collision_feedback::Round, hint: Option<&PortHint>,
-    ) -> Result<()> {
-        control.track_collision(self.round, index, id, sprayer, "reconnect", feedback);
-        let queued = feedback.queue(control, self.target, self.path.local, id, sprayer, 1, hint, self.local_port_range, self.stop).await?;
-        self.trace.collision_worker(index, id, sprayer, queued);
-        Ok(())
-    }
-
     async fn await_member_collision_bridge(
         &self, running: &Running, profile: &Profile, control: &Control, deadline: time::Instant,
     ) -> Result<()> {
@@ -279,6 +277,19 @@ impl Session<'_> {
             control.greet_bridges(peer_ip.into(), &running.member_greeting(profile)?)?;
             time::sleep_until(deadline.min(time::Instant::now() + Duration::from_millis(250))).await;
         }
+        Ok(())
+    }
+
+    async fn queue_member_collision(
+        &self, control: &Control, index: usize, id: Uuid, sprayer: bool,
+        feedback: &crate::collision_feedback::Round, hint: Option<&PortHint>, pressure: bool, opening_ttl: Option<u8>,
+    ) -> Result<()> {
+        self.trace.collision_budget(index, crate::collision_feedback::budget(feedback.level, false, pressure));
+        let batch = crate::collision_feedback::Batch { round: self.round, index, subround: id, sprayer,
+            pressure, opening_ttl, opener_attempts: 1, hint, range: self.local_port_range };
+        control.track_collision(self.round, index, id, sprayer, "reconnect", feedback);
+        let queued = feedback.queue(control, self.target, self.path.local, batch, self.stop).await?;
+        self.trace.collision_worker(index, id, sprayer, queued);
         Ok(())
     }
 
@@ -385,6 +396,7 @@ impl Engine {
                 plan_hash: (network.settings.tcp_stun.len() == 1)
                     .then(|| ProbePlan::new(mode, path.observer.into()).hash()).transpose()?,
                 mapping_kind: None, local_port_hint: None, local_port_range: network.settings.local_port_range,
+                collision_opening: state[raw_collision::OPENING_CAPABILITY] == 1,
                 path,
                 observation,
                 target,
@@ -506,14 +518,14 @@ mod tests {
             trace: Trace::new(round, "reconnect", "member", mode),
             components: &a_app.engine.components, client: &client,
             signal: Signal::Member { profile: &owner, peer: &guest.member, boot: a.boot, supports_dual: false },
-            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, path: a_path, observation: &no_lease,
+            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, path: a_path, observation: &no_lease,
             target: b_path.mapped, stop: &a_round,
         };
         let b_session = Session {
             trace: Trace::new(round, "reconnect", "member", mode),
             components: &b_app.engine.components, client: &client,
             signal: Signal::Member { profile: &guest, peer: &owner.member, boot: b.boot, supports_dual: false },
-            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, path: b_path, observation: &no_lease,
+            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, path: b_path, observation: &no_lease,
             target: a_path.mapped, stop: &b_round,
         };
         let samples = PortHint { public_ip: *b_path.mapped.ip(), kind: NatMappingKind::EdmIncremental,
@@ -552,12 +564,12 @@ mod tests {
         assert!(a_start.max(b_start) - a_start.min(b_start) < Duration::from_millis(300));
         let (a_feedback, b_feedback) = (a.collision_backoff.begin(), b.collision_backoff.begin());
         tokio::try_join!(
-            a_session.queue_member_collision(&a_rx.control, 0, subround, true, &a_feedback, a_hint.as_ref()),
-            b_session.queue_member_collision(&b_rx.control, 0, subround, false, &b_feedback, None),
+            a_session.queue_member_collision(&a_rx.control, 0, subround, true, &a_feedback, a_hint.as_ref(), a_plan.pressure, None),
+            b_session.queue_member_collision(&b_rx.control, 0, subround, false, &b_feedback, None, b_plan.pressure, None),
         )?;
         for (commands, count, opener) in [
-            (&mut spray, collision::STRATA_COUNT, false),
-            (&mut open, collision::EDM_OPEN_PORTS, true),
+            (&mut spray, 512, false),
+            (&mut open, 128, true),
         ] {
             let mut ports = std::collections::HashSet::new();
             for index in 0..count {

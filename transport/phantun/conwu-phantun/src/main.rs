@@ -178,7 +178,7 @@ fn event(value: serde_json::Value) {
 
 fn info() -> serde_json::Value {
     json!({"component":"ConWU.Phantun", "abi":ABI, "wire":"phantun-0.8", "maxDatagram":MAX_DATAGRAM_IPV4,
-        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"punchOptions":1,"multiSourcePort":1,
+        "platform":std::env::consts::OS, "fixedSourcePort":true, "boundedConnections":true, "parentWatchdog":true, "inputStop":true, "routeCloseEvents":true, "routeOpenEvents":true,"samePortPhantun":true,"tcpControlGuard":1,"assistedPunch":1,"punchOptions":1,"multiSourcePort":1,"openingTtl":1,
         "ipv6":true,"ipv6MaxDatagram":MAX_DATAGRAM_IPV6,"ipv6MinMtu":IPV6_MIN_MTU,"ipv6Framing":1})
 }
 
@@ -248,7 +248,7 @@ async fn run(config: Config) -> io::Result<()> {
         let port = config.source.port();
         stack.listen(port);
         event(
-            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1,"multiSourcePort":1}),
+            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1,"multiSourcePort":1,"openingTtl":1}),
         );
         let connector=stack.connector();
         let mut peers=std::collections::HashMap::<PeerKey,tokio::sync::mpsc::Sender<Vec<u8>>>::new();

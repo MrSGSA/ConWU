@@ -21,6 +21,8 @@ pub(crate) const CAPABILITY: &str = "RawCollisionSync";
 pub(crate) const EXTENDED_CAPABILITY: &str = "RawCollisionExtended";
 pub(crate) const RECOVERY_CAPABILITY: &str = "RawCollisionRecovery";
 pub(crate) const PORT_HINT_CAPABILITY: &str = "CollisionPortHints";
+pub(crate) const OPENING_CAPABILITY: &str = "CollisionOpeningTtl";
+pub(crate) const OPENING_TTL: u8 = 3;
 pub(crate) const DISABLED: &str = "DisableSymmetricCollision";
 pub(super) const UPDATE: &str = "RawCollisionUpdate";
 pub(super) const REPORT: &str = "RawCollisionReport";
@@ -41,7 +43,8 @@ const MAX_RTT: Duration = Duration::from_millis(1800);
 const LEGACY_WAKE_LATENESS: Duration = Duration::from_millis(250);
 const MAX_WAKE_LATENESS: Duration = Duration::from_millis(1500);
 pub(crate) const RECOVERY_BUDGET: Duration = Duration::from_secs(15);
-pub(crate) const ACTIVE_WINDOW: Duration = EIM_SPRAY_DELAY.saturating_add(WINDOW);
+const OPENER_LEAD: Duration = Duration::from_millis(500);
+pub(crate) const ACTIVE_WINDOW: Duration = OPENER_LEAD.saturating_add(WINDOW);
 
 pub(crate) fn supported(mode: &str) -> bool {
     conwu_core::code::supports_coordinated_direct_paths(mode)
@@ -81,6 +84,7 @@ pub(crate) struct Plan {
     pub rounds: Vec<CollisionRound>,
     pub directed: bool,
     pub dual_edm: bool,
+    pub pressure: bool,
 }
 
 impl Plan {
@@ -90,6 +94,7 @@ impl Plan {
 
     fn for_slots(slot: u8, local: NatMappingKind, peer_slot: u8, peer: NatMappingKind) -> Option<Self> {
         use NatMappingKind::{EdmSameIp, Eim, Unknown};
+        let pressure = local.weak_symmetric() || peer.weak_symmetric();
         let (local, peer) = (local.coarse(), peer.coarse());
         let directed = matches!((local, peer), (Eim, EdmSameIp) | (EdmSameIp, Eim));
         let dual_edm = (local, peer) == (EdmSameIp, EdmSameIp);
@@ -98,7 +103,7 @@ impl Plan {
         let CollisionAction::Run(rounds) = negotiate_collision(slot, local, peer_slot, peer) else {
             return None;
         };
-        Some(Self { rounds, directed, dual_edm })
+        Some(Self { rounds, directed, dual_edm, pressure })
     }
 
     pub(crate) fn round(&self, index: usize, host_opens_second: bool) -> Option<CollisionRound> {
@@ -119,6 +124,48 @@ pub(super) struct Update {
     pub ack: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<Timing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_role: Option<OpeningRole>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum OpeningRole {
+    Sprayer,
+    ProbeOpener,
+    DefaultOpener,
+}
+
+impl OpeningRole {
+    pub(crate) fn new(sprayer: bool, probe_available: bool) -> Self {
+        if sprayer { Self::Sprayer }
+        else if probe_available { Self::ProbeOpener }
+        else { Self::DefaultOpener }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(crate) enum Opening {
+    Probe,
+    LaterSubround,
+    Retry,
+    TtlUnavailable,
+}
+
+impl Opening {
+    fn lead(self) -> Duration {
+        if matches!(self, Self::Probe) { OPENER_LEAD } else { Duration::ZERO }
+    }
+    fn ttl(self) -> Option<u8> {
+        matches!(self, Self::Probe).then_some(OPENING_TTL)
+    }
+    fn fallback(self) -> Option<&'static str> {
+        match self {
+            Self::Probe => None,
+            Self::LaterSubround => Some("later_subround"),
+            Self::Retry => Some("rescheduled"),
+            Self::TtlUnavailable => Some("opening_ttl_unavailable"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -220,6 +267,8 @@ pub(crate) struct Timing {
     pub wakeup_late_ms: Option<u64>,
     pub reason: Reason,
     pub sample_rejection: Option<Reason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<Opening>,
 }
 
 impl Timing {
@@ -233,6 +282,7 @@ impl Timing {
             wakeup_late_ms: None,
             reason: Reason::WaitingForPeerReady,
             sample_rejection: None,
+            opening: None,
         }
     }
 
@@ -241,7 +291,10 @@ impl Timing {
             "index": self.index.saturating_add(1), "collision": self.collision,
             "rtt_ms": self.rtt_ms, "clock_offset_ms": self.clock_offset_ms,
             "ack_lead_ms": self.ack_lead_ms, "wakeup_late_ms": self.wakeup_late_ms,
-            "reason": self.reason, "sample_rejection": self.sample_rejection
+            "reason": self.reason, "sample_rejection": self.sample_rejection,
+            "opening_ttl": self.opening.and_then(Opening::ttl),
+            "opener_lead_ms": self.opening.map(|opening| opening.lead().as_millis() as u64),
+            "opening_fallback": self.opening.and_then(Opening::fallback),
         })
     }
 }
@@ -259,6 +312,23 @@ pub(super) struct Start {
     pub ack_lead_ms: Option<i64>,
     #[serde(default)]
     pub late_milliseconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening: Option<Opening>,
+}
+
+pub(crate) struct StartTime {
+    pub id: Uuid,
+    pub at: time::Instant,
+    pub opening: Option<Opening>,
+}
+
+impl StartTime {
+    pub(crate) fn spray_at(&self) -> time::Instant {
+        self.at + self.opening.map_or(EIM_SPRAY_DELAY, Opening::lead)
+    }
+    pub(crate) fn opening_ttl(&self) -> Option<u8> {
+        self.opening.and_then(Opening::ttl)
+    }
 }
 
 impl Start {
@@ -325,6 +395,7 @@ impl Subround {
 #[derive(Default)]
 struct Subround {
     ready: [bool; 2],
+    opening_roles: [Option<OpeningRole>; 2],
     start: Option<(Uuid, Instant)>,
     ack_leads: [Option<i64>; 2],
     reported: [bool; 2],
@@ -337,6 +408,7 @@ impl Subround {
     fn reset_for_retry(&mut self, id: Uuid, ready: [bool; 2]) {
         self.retried.push(id);
         self.ready = ready;
+        if ready == [false; 2] { self.opening_roles = [None; 2]; }
         self.start = None;
         self.ack_leads = [None; 2];
         self.reported = [false; 2];
@@ -422,6 +494,7 @@ impl Schedule {
                 Reason::RoundBudgetInsufficient.expired()
             );
             row.ready[slot] = true;
+            row.opening_roles[slot] = request.opening_role;
             if row.ready == [true; 2] {
                 row.start = Some((Uuid::new_v4(), now + start_lead));
                 scheduled = true;
@@ -451,6 +524,15 @@ impl Schedule {
             }
             .expired()
         );
+        let opening = match row.opening_roles {
+            [Some(first), Some(second)] if (first == OpeningRole::Sprayer) != (second == OpeningRole::Sprayer) => {
+                Some(if index > 0 { Opening::LaterSubround }
+                else if !row.retried.is_empty() { Opening::Retry }
+                else if row.opening_roles.contains(&Some(OpeningRole::ProbeOpener)) { Opening::Probe }
+                else { Opening::TtlUnavailable })
+            }
+            _ => None,
+        };
         Ok((
             Some(Start {
                 index,
@@ -460,6 +542,7 @@ impl Schedule {
                 server_unix_ms: Some(unix_ms()),
                 ack_lead_ms: row.ack_leads[slot],
                 late_milliseconds: if recovery { now.saturating_duration_since(start).as_millis() as u64 } else { 0 },
+                opening,
             }),
             scheduled,
         ))
@@ -594,17 +677,26 @@ impl CollisionPost {
 }
 
 impl Client {
+    #[cfg(test)]
     pub(crate) async fn wait_raw_collision(
+        &self, channel: Channel<'_>, round: Uuid, index: usize, record: impl FnMut(Timing),
+    ) -> Result<(Uuid, time::Instant)> {
+        let start = self.wait_collision_with_opening(channel, round, index, None, record).await?;
+        Ok((start.id, start.at))
+    }
+
+    pub(crate) async fn wait_collision_with_opening(
         &self,
         channel: Channel<'_>,
         round: Uuid,
         index: usize,
+        opening_role: Option<OpeningRole>,
         mut record: impl FnMut(Timing),
-    ) -> Result<(Uuid, time::Instant)> {
+    ) -> Result<StartTime> {
         loop {
             let mut timing = Timing::new(index);
             record(timing);
-            let result = self.await_collision_start(channel, round, &mut timing, &mut record).await;
+            let result = self.await_collision_start(channel, round, opening_role, &mut timing, &mut record).await;
             if let Err(error) = &result
                 && let Some(reason) = error.downcast_ref::<Reason>()
             {
@@ -627,15 +719,16 @@ impl Client {
     }
 
     async fn await_collision_start(
-        &self, channel: Channel<'_>, round: Uuid, timing: &mut Timing, mut record: impl FnMut(Timing),
-    ) -> Result<(Uuid, time::Instant)> {
+        &self, channel: Channel<'_>, round: Uuid, opening_role: Option<OpeningRole>,
+        timing: &mut Timing, mut record: impl FnMut(Timing),
+    ) -> Result<StartTime> {
         let recovery = channel.recovery();
         let grace = if recovery { MAX_WAKE_LATENESS } else { LEGACY_WAKE_LATENESS };
         let index = timing.index;
         let mut schedule: Option<(Uuid, time::Instant)> = None;
         loop {
             let ack = schedule.map(|(id, _)| id);
-            let update = Update { round, index, ack, timing: timing.rtt_ms.map(|_| *timing) };
+            let update = Update { round, index, ack, timing: timing.rtt_ms.map(|_| *timing), opening_role };
             let post = channel.post(MemberMessage::Update { update, completion: None })?;
             let sent = time::Instant::now();
             let sent_wall = unix_ms();
@@ -667,6 +760,7 @@ impl Client {
                 );
                 ensure!(recovery || schedule.is_none_or(|(id, _)| reply.id == id), Reason::ScheduleChanged.expired());
                 if let Some((id, start)) = schedule.filter(|(id, _)| reply.id == *id) {
+                    timing.opening = reply.opening;
                     timing.ack_lead_ms = reply.ack_lead_ms.or(timing.ack_lead_ms);
                     if reply.armed {
                         let start = reply.confirmed_start(start, received);
@@ -677,7 +771,7 @@ impl Client {
                         timing.wakeup_late_ms = Some(late);
                         timing.reason = reason;
                         ensure!(reason == Reason::Started, reason.expired());
-                        return Ok((id, start));
+                        return Ok(StartTime { id, at: start, opening: reply.opening });
                     }
                     timing.reason = Reason::WaitingForPeerAck;
                     ensure!(recovery || received <= start + grace, Reason::PeerAckTimeout.expired());
@@ -688,6 +782,7 @@ impl Client {
                         *timing = Timing::new(index);
                     }
                     timing.collision = Some(reply.id);
+                    timing.opening = reply.opening;
                     timing.rtt_ms = Some(rtt.as_millis() as u64);
                     timing.clock_offset_ms = reply.server_unix_ms.map(|server| {
                         server.saturating_sub(sent_wall.saturating_add((rtt / 2).as_millis() as i64))
@@ -727,7 +822,7 @@ impl Client {
         &self, channel: Channel<'_>, round: Uuid, index: usize, id: Uuid, completion: Completion,
     ) -> Result<Settlement> {
         loop {
-            let update = Update { round, index, ack: Some(id), timing: None };
+            let update = Update { round, index, ack: Some(id), timing: None, opening_role: None };
             let post = channel.post(MemberMessage::Update { update, completion: Some(completion) })?;
             match post.send(self).await {
                 Ok(response) => {
@@ -758,6 +853,38 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[test]
+    fn opening_ttl_requires_both_roles_and_falls_back_on_retry_and_second_subround() -> Result<()> {
+        let now = Instant::now();
+        let end = now + Duration::from_secs(60);
+        let round = Uuid::new_v4();
+        let message = |index, ack, opening_role| Update { round, index, ack, opening_role, timing: None };
+        let roles = [Some(OpeningRole::ProbeOpener), Some(OpeningRole::Sprayer)];
+        let mut schedule = Schedule::default();
+        let ready = |schedule: &mut Schedule, index, when| -> Result<Start> {
+            assert!(schedule.update_with_timing(0, message(index, None, roles[0]), when, end, true, true)?.0.is_none());
+            Ok(schedule.update_with_timing(1, message(index, None, roles[1]), when, end, true, true)?.0.unwrap())
+        };
+        let first = ready(&mut schedule, 0, now)?;
+        assert_eq!(first.opening.and_then(Opening::ttl), Some(3));
+        assert!((300..=600).contains(&first.opening.unwrap().lead().as_millis()));
+        let acknowledged = now + Duration::from_millis(400);
+        for (slot, role) in roles.into_iter().enumerate() {
+            schedule.update_with_timing(slot, message(0, Some(first.id), role), acknowledged, end, true, true)?;
+        }
+        let second = ready(&mut schedule, 1, now + START_LEAD + ACTIVE_WINDOW)?;
+        assert!(matches!(second.opening, Some(Opening::LaterSubround)));
+        let mut retry = Schedule::default();
+        ready(&mut retry, 0, now)?;
+        let replacement = retry.update_with_timing(0, message(0, None, roles[0]), now + START_LEAD, end, true, true)?.0.unwrap();
+        assert!(matches!(replacement.opening, Some(Opening::Retry)));
+        let mut legacy = Schedule::default();
+        legacy.update_with_timing(0, message(0, None, roles[0]), now, end, true, true)?;
+        let mixed = legacy.update_with_timing(1, message(0, None, None), now, end, true, true)?.0.unwrap();
+        assert!(mixed.opening.is_none());
+        Ok(())
+    }
+
     fn check_both_subrounds(later_fallback: Duration) -> Result<()> {
         let mut schedule = Schedule::default();
         let round = Uuid::new_v4();
@@ -772,7 +899,7 @@ mod tests {
                 round,
                 index,
                 ack,
-                timing: None,
+                timing: None, opening_role: None,
             };
             let prepare =
                 |slot, now, schedule: &mut Schedule| schedule.update(slot, request(None), now, end);
@@ -859,7 +986,7 @@ mod tests {
                 round,
                 index,
                 ack,
-                timing: None,
+                timing: None, opening_role: None,
             };
             assert!(
                 schedule
@@ -935,7 +1062,7 @@ mod tests {
             round,
             index,
             ack,
-            timing: None,
+            timing: None, opening_role: None,
         };
         assert!(schedule.update(0, update(1, None), now, end).is_err());
         assert!(
@@ -997,7 +1124,7 @@ mod tests {
         let now = Instant::now();
         let end = now + RESERVE;
         let rtt = Duration::from_millis(1200);
-        let update = |ack| Update { round, index: 0, ack, timing: None };
+        let update = |ack| Update { round, index: 0, ack, timing: None, opening_role: None, };
         schedule.update_with_timing(0, update(None), now, end, true, true)?;
         let offer = schedule.update_with_timing(1, update(None), now, end, true, true)?.0.unwrap();
         let host_sample = schedule.update_with_timing(0, update(None), now + POLL, end, true, true)?.0.unwrap();
@@ -1028,7 +1155,7 @@ mod tests {
         let round = Uuid::new_v4();
         let now = Instant::now();
         let end = now + RESERVE;
-        let ready = |ack| Update { round, index: 0, ack, timing: None };
+        let ready = |ack| Update { round, index: 0, ack, timing: None, opening_role: None, };
         schedule.update_with_timing(0, ready(None), now, end, true, true)?;
         let first = schedule.update_with_timing(1, ready(None), now, end, true, true)?.0.unwrap();
         schedule.update_with_timing(0, ready(Some(first.id)), now, end, true, true)?;
@@ -1050,7 +1177,7 @@ mod tests {
         let round = Uuid::new_v4();
         let now = Instant::now();
         let end = now + RESERVE;
-        let ready = |ack| Update { round, index: 0, ack, timing: None };
+        let ready = |ack| Update { round, index: 0, ack, timing: None, opening_role: None, };
         schedule.update_with_timing(0, ready(None), now, end, true, true)?;
         let first = schedule.update_with_timing(1, ready(None), now, end, true, true)?.0.unwrap();
         for slot in 0..2 {

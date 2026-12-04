@@ -152,6 +152,8 @@ pub(crate) struct Summary {
     collision_sync: BTreeMap<usize, raw_collision::Timing>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     collision_workers: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    collision_budgets: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     collision_backoff: Option<crate::collision_feedback::Level>,
 }
@@ -201,6 +203,7 @@ impl Trace {
                 stun_lease: None,
                 collision_sync: Default::default(),
                 collision_workers: Vec::new(),
+                collision_budgets: Vec::new(),
                 collision_backoff: None,
             })),
         }
@@ -273,6 +276,11 @@ impl Trace {
     }
     pub(super) fn collision_backoff(&self, level: crate::collision_feedback::Level) {
         self.inner.lock().unwrap().collision_backoff = Some(level);
+    }
+    pub(super) fn collision_budget(&self, index: usize, (open, spray, pacing): (usize, usize, std::time::Duration)) {
+        self.inner.lock().unwrap().collision_budgets.push(serde_json::json!({
+            "index":index + 1,"opener_ports":open,"spray_ports":spray,"pacing_interval_ms":pacing.as_millis(),
+        }));
     }
 
     pub(super) fn socket_collision_worker(

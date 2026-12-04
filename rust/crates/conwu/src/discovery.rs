@@ -506,9 +506,7 @@ pub(crate) fn raw_route(remote: SocketAddr) -> Result<IpAddr> {
 }
 pub fn ipv6_candidate(port: u16) -> Option<SocketAddr> {
     let remote = "[2606:4700:4700::1111]:3478".parse().ok()?;
-    let ip = local_route(remote).ok()?;
-    matches!(ip,IpAddr::V6(ip)if conwu_core::code::global_ipv6(ip))
-        .then(|| SocketAddr::new(ip, port))
+    direct_paths::ipv6_source(remote).map(|ip| SocketAddr::new(ip, port))
 }
 pub struct TcpObservation {
     pub stream: TcpStream,

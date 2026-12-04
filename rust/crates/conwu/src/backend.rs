@@ -506,6 +506,7 @@ impl App {
                         let mut settings = settings;
                         settings.listen_port = n.settings.listen_port;
                         settings.source_port = n.settings.source_port;
+                        settings.local_port_range = n.settings.local_port_range;
                         n.settings = settings.clone();
                         n.approved_settings = Some(approved);
                         n.peer_name = peer_name;
@@ -619,6 +620,11 @@ impl App {
                     };
                     if Self::log_enabled(level, &self.db.read().unwrap().log_level) {
                         self.logs.gateway_mapping(level, fields);
+                    }
+                }
+                Event::PathDiagnostic(fields) => {
+                    if Self::log_enabled("INFO", &self.db.read().unwrap().log_level) {
+                        self.logs.path_diagnostic(fields);
                     }
                 }
                 Event::PairRpc(fields) => {

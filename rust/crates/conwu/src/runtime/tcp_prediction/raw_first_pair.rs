@@ -111,7 +111,8 @@ impl Engine {
             trace: trace.clone(), components: &self.components, client,
             signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
             plan_hash: Some(plan.hash()?), mapping_kind: None, local_port_hint: None,
-            local_port_range: self.local_port_range(id), path, observation, target, stop,
+            local_port_range: self.local_port_range(id), collision_opening: state[raw_collision::OPENING_CAPABILITY] == 1,
+            path, observation, target, stop,
         };
         let window = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
             .filter(|window| !window.is_zero() && *window <= crate::assistance::prediction_window_limit(state))
@@ -187,7 +188,8 @@ impl Engine {
                 let selection = session.plan_with_mapping(prediction, role_wait(remaining)).await?;
                 let peer_hint = selection.as_ref().and_then(|(_, _, hint)| hint.clone());
                 let collision_plan = if collision_capable && let Some(pm) = selection.as_ref().and_then(|(_, pm, _)| *pm) {
-                    let Some(plan) = raw_collision::Plan::first_pair(u8::from(guest), local_mapping, pm) else {
+                    let peer_mapping = peer_hint.as_ref().map_or(pm, |hint| hint.kind);
+                    let Some(plan) = raw_collision::Plan::first_pair(u8::from(guest), local_mapping, peer_mapping) else {
                         trace.stage("collision_stopped_different_ip");
                         anyhow::bail!("对端或本端跨目标公网 IPv4 出口变化，一维碰撞无法收敛。请启用双方公网 IPv6 或在一端配置端口转发");
                     };
@@ -338,7 +340,7 @@ impl Engine {
         lease: &CollisionLease,
         round_deadline: time::Instant,
     ) -> Result<Option<Selected>> {
-        use raw_collision::{Completion, Reason, Settlement};
+        use raw_collision::{Completion, OpeningRole, Reason, Settlement, StartTime};
 
         enum Carrier {
             Sprayer(crate::raw::Control),
@@ -376,9 +378,13 @@ impl Engine {
                 ensure!(opener.control.supports_multi_source_port(), "{mode} 承载组件不支持多源口碰撞");
                 Carrier::Opener(opener)
             };
-            let (sub_round, start) = if synchronized {
+            let start = if synchronized {
                 trace.stage("collision_wait_peer");
-                match session.client.wait_raw_collision(channel, session.round, idx,
+                let role = session.collision_opening.then(|| OpeningRole::new(is_sprayer, match &carrier {
+                    Carrier::Sprayer(_) => false,
+                    Carrier::Opener(rx) => rx.control.supports_opening_ttl(),
+                }));
+                match session.client.wait_collision_with_opening(channel, session.round, idx, role,
                     |timing| trace.collision_timing(timing)).await
                 {
                     Err(error) if recovering && idx == 0 && rounds.len() > 1
@@ -391,10 +397,18 @@ impl Engine {
                     }
                     result => result?,
                 }
-            } else { (Uuid::new_v4(), time::Instant::now()) };
+            } else { StartTime { id: Uuid::new_v4(), at: time::Instant::now(), opening: None } };
+            let sub_round = start.id;
             let collision = CollisionPath { round: session.round, subround: sub_round, index: idx };
-            let subround_end = || if synchronized { start + raw_collision::ACTIVE_WINDOW }
+            let hairpin_tail = idx > 0 && path.mapped.ip() == target.ip() && feedback.zero_response();
+            let subround_end = || if hairpin_tail { start.at + Duration::from_secs(5) }
+                else if synchronized { start.at + raw_collision::ACTIVE_WINDOW }
                 else { time::Instant::now() + collision::COLLISION_ROUND_WINDOW };
+            let pressure = plan.pressure;
+            let batch = crate::collision_feedback::Batch { round: session.round, index: idx, subround: sub_round,
+                sprayer: is_sprayer, pressure, opening_ttl: start.opening_ttl(), opener_attempts: 2,
+                hint: peer_hint, range: session.local_port_range };
+            trace.collision_budget(idx, crate::collision_feedback::budget(feedback.level, false, pressure));
             trace.stage(if is_sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
             trace.stage(if idx == 0 { "collision_subround_1" } else { "collision_subround_2" });
             let _ = self.events.try_send(crate::runtime::Event::Log {
@@ -405,10 +419,10 @@ impl Engine {
             if let Carrier::Sprayer(control) = carrier {
                 tokio::select! {
                     _ = stop.cancelled() => return Ok(None),
-                    _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
+                    _ = time::sleep_until(start.spray_at()) => {}
                 }
                 control.track_collision(session.round, idx, sub_round, true, "first_pair", &feedback);
-                let queued = feedback.queue(&control, target, path.local, sub_round, true, 2, peer_hint, session.local_port_range, stop).await?;
+                let queued = feedback.queue(&control, target, path.local, batch, stop).await?;
                 trace.collision_worker(idx, sub_round, true, queued);
                 match side {
                     Participant::Host(_) => tokio::select! {
@@ -433,7 +447,7 @@ impl Engine {
                         let listener = Arc::new(CollisionListener::new(id, collision));
                         let member_rx = opener.serve_first_pair(self, mode, &running.cancel, &running.raw_reconnect_workers, listener.clone());
                         member_rx.control.track_collision(session.round, idx, sub_round, false, "first_pair", &feedback);
-                        let queued = feedback.queue(&member_rx.control, target, path.local, sub_round, false, 2, None, session.local_port_range, stop).await?;
+                        let queued = feedback.queue(&member_rx.control, target, path.local, batch, stop).await?;
                         trace.collision_worker(idx, sub_round, false, queued);
                         tokio::select! {
                             _ = stop.cancelled() => {}
@@ -449,7 +463,7 @@ impl Engine {
                     }
                     Participant::Guest(_, _, request) => {
                         opener.control.track_collision(session.round, idx, sub_round, false, "first_pair", &feedback);
-                        let queued = feedback.queue(&opener.control, target, path.local, sub_round, false, 2, None, session.local_port_range, stop).await?;
+                        let queued = feedback.queue(&opener.control, target, path.local, batch, stop).await?;
                         trace.collision_worker(idx, sub_round, false, queued);
                         let deadline = subround_end();
                         let mut opener_tried = std::collections::HashSet::new();
@@ -465,6 +479,7 @@ impl Engine {
                 }
             }
             if recovering {
+                if hairpin_tail { trace.stage("hairpin_unsupported_suspected"); }
                 match session.client.finish_raw_collision(channel, session.round, idx, sub_round, Completion::Finished).await? {
                     Settlement::Retry => {
                         trace.stage("collision_subround_rescheduled");
@@ -840,7 +855,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         let session = Session {
             trace: Trace::new(round, "first_pair", "guest", "phantun"), components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state: &state, slot: 1, supports_dual: false },
-            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, local_port_range: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
+            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
             observation: &observation, target: "127.0.0.1:43000".parse()?, stop: &stop,
         };
         let plan = SenderPlan { senders: vec![0], local_slot: 1, can_burst: false, role_hint: None, dual: false };
@@ -917,7 +932,7 @@ async fn late_forecast_decline_keeps_the_mapping_declaration_through_candidate_p
             trace: Trace::new(round, "first_pair", "test", "phantun"),
             components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state, slot, supports_dual: true },
-            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None, local_port_range: None,
+            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None, local_port_range: None, collision_opening: false,
             path: ObservedPath::new(local, local, observation_endpoint).unwrap(),
             observation: &observation, target: peer, stop: &stop,
         };
