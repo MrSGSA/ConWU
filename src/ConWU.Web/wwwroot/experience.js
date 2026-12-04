@@ -83,7 +83,7 @@ function directGroups(value,placeholder=false){
 function helpLink(kind){return `<div class="form-help"><button class="help-link" type="button" data-ui-action="help-${kind}">如何${kind==='create'?'创建':'加入'}网络？</button></div>`;}
 function openHelp(kind){
  const create=kind==='create';$('help-title').textContent=create?'如何创建网络？':'如何加入网络？';
- const steps=create?['首先输入“网络名称”与设置“网络设置”；','在本机生成“直连码”（IPv4 为 16 位；TCP／HTTPS 可选择 36 位 IPv6 码）。']:['在“输入框”处填写目标主机所生成的“直连码”','等待目标主机通过“加入申请”批准本机加入'];
+ const steps=create?['首先输入“网络名称”与设置“网络设置”；','在本机生成“直连码”（IPv4 为 16 位；纯 TCP 可选择 36 位 IPv6 码）。']:['在“输入框”处填写目标主机所生成的“直连码”','等待目标主机通过“加入申请”批准本机加入'];
  $('help-content').innerHTML=steps.map((s,i)=>`<p class="help-step"><span>${i?'②':'①'}</span>${esc(s)}</p>`).join('');$('help-dialog').showModal();
 }
 function initializeDrafts(){

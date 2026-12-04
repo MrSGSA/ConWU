@@ -322,7 +322,7 @@ impl Trace {
     }
     pub(super) fn stream_fallback_guidance(&self) {
         self.inner.lock().unwrap().ipv4_recommendation
-            .get_or_insert("原始承载未完成连接，可用 TCP 或 HTTPS 配置复测相同入口");
+            .get_or_insert("原始承载未完成连接，可用纯 TCP 配置复测相同入口");
     }
     pub(super) fn dual_drift(&self, attempt: usize, gaps: [i32; 2]) {
         self.inner.lock().unwrap().attempts.entry(attempt).or_default().egress_drift = Some(gaps);
