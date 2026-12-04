@@ -76,6 +76,10 @@ async fn stun_list_rechecks_the_primary_on_the_same_local_port_after_eof() -> Re
     let alternate = TcpListener::bind((Ipv4Addr::new(127, 0, 1, 2), primary_address.port())).await?;
     let servers = [primary_address.to_string(), alternate.local_addr()?.to_string()];
     let mapped = "198.51.100.10:43000".parse()?;
+    let free = std::net::TcpListener::bind((LOCAL, 0))?;
+    let port = free.local_addr()?.port();
+    let range = crate::model::LocalPortRange { min: port, max: port };
+    drop(free);
     let ((first, checked), second, observation) = time::timeout(TEST_WAIT, async {
         tokio::try_join!(
             async {
@@ -85,12 +89,13 @@ async fn stun_list_rechecks_the_primary_on_the_same_local_port_after_eof() -> Re
             },
             reflect(&alternate, mapped, 1),
             async { Ok(discovery::tcp_nat::dual_ip_from_stun_list(
-                primary_address, &servers, time::Instant::now() + WARMUP_WAIT / 2,
+                primary_address, &servers, time::Instant::now() + WARMUP_WAIT / 2, Some(range),
             ).await?) },
         )
     }).await??;
     assert_eq!(first, second);
     assert_eq!(first, checked);
+    assert_eq!(first.port(), port);
     assert_eq!(observation.context("缺少双 IP 观测")?.mapping, DualIpMapping::Same);
     Ok(())
 }
@@ -116,7 +121,7 @@ async fn stun_list_keeps_the_alternate_binding_timeout_at_the_shared_deadline() 
                 Ok(source)
             },
             async { Ok(discovery::tcp_nat::dual_ip_from_stun_list(primary_address, &servers,
-                time::Instant::now() + discovery::TCP_OBSERVER_ATTEMPT + Duration::from_millis(800)).await?) },
+                time::Instant::now() + discovery::TCP_OBSERVER_ATTEMPT + Duration::from_millis(800), None).await?) },
         )
     }).await??;
     assert_eq!(source, alternate_source);
@@ -186,7 +191,7 @@ async fn native_first_pair_retries_the_same_role_declaration() -> Result<()> {
     let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
     let session = Session {
         trace: Trace::new(round, "first_pair", "host", "tcp"), components: std::path::Path::new("."),
-        client: &client, signal, round, plan_hash: None, mapping_kind: None, local_port_hint: None, stop: &stop,
+        client: &client, signal, round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, stop: &stop,
         path: ObservedPath { local, mapped: local, observer: SocketAddrV4::new(LOCAL, 3478) },
         observation: &observation, target,
     };
@@ -389,7 +394,7 @@ async fn phantun_missing_receipt_keeps_anchors_and_recovers_on_a_new_sender() ->
     let local = SocketAddrV4::new(LOCAL, socket_port()?);
     let peer = SocketAddr::from((LOCAL, socket_port()?));
     let original = ObservedPath { local, mapped: local, observer };
-    let entry = Cache::default().entry(Egress { local: LOCAL, public: LOCAL, interface: 1, observer });
+    let entry = Cache::default().entry(Egress { local: LOCAL, public: LOCAL, interface: 1, gateway: None, observer });
     let trace = Trace::new(Uuid::new_v4(), "reconnect", "burst", "phantun");
     let policy = SenderRecovery::default();
     assert!(policy.replacement(original, peer).await?.is_none());
@@ -426,7 +431,7 @@ async fn mimic_first_pair_retries_observe_distinct_ports_on_the_same_reflector()
     let mut local = SocketAddr::from((LOCAL, socket_port()?));
     let mut used = vec![local.port()];
     for _ in 0..5 {
-        let observed = crate::raw::ClientObservation::rotated(local, observer, &used).await?;
+        let observed = crate::raw::ClientObservation::rotated(local, observer, &used, None).await?;
         assert!(!used.contains(&observed.local.port()));
         assert_eq!(observed.observer, observer);
         assert_eq!(observed.mapped, observed.local);
@@ -486,7 +491,7 @@ fn raw_anchor_rounds_keep_the_middle_and_change_both_neighbors() -> Result<()> {
     let middle = SocketAddrV4::new(LOCAL, socket_port()?);
     let egress = Cache::default().entry(Egress {
         observer: SocketAddrV4::new(LOCAL, 3478),
-        interface: 1,
+        interface: 1, gateway: None,
         local: LOCAL,
         public: LOCAL,
     });
@@ -512,7 +517,7 @@ async fn hotspot_pairs_replay_live_cache_offers_and_anchor_reservations() -> Res
         local: SocketAddrV4::new(LOCAL, 44680), mapped: SocketAddrV4::new(LOCAL, 50590),
         observer: SocketAddrV4::new(LOCAL, 3478),
     };
-    let key = Egress { observer: path.observer, interface: 1, local: LOCAL, public: LOCAL };
+    let key = Egress { observer: path.observer, interface: 1, gateway: None, local: LOCAL, public: LOCAL };
     let entry = Cache::default().entry(key);
     let initial = Estimate {
         stale: Default::default(), samples: 8, preserves_ports: false, domain: PortDomain::default(),
@@ -909,7 +914,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
-        mapping_kind: None, local_port_hint: None,
+        mapping_kind: None, local_port_hint: None, local_port_range: None,
         path: a_path,
         observation: &sender_observation,
         target: b_mapped,
@@ -926,7 +931,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
-        mapping_kind: None, local_port_hint: None,
+        mapping_kind: None, local_port_hint: None, local_port_range: None,
         path: b_path,
         observation: &receiver_observation,
         target: a_mapped,
@@ -1028,13 +1033,13 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
 }
 
 #[tokio::test]
-async fn egress_changes_discard_the_cached_nat_profile() -> Result<()> {
+async fn egress_changes_isolate_and_reuse_the_cached_nat_profile() -> Result<()> {
     let cache = Cache::default();
     let first = Egress {
         observer: SocketAddrV4::new(LOCAL, 3478),
         local: LOCAL,
         public: Ipv4Addr::new(203, 0, 113, 11),
-        interface: 1,
+        interface: 1, gateway: None,
     };
     let original = cache.entry(first.clone());
     *original.profile.lock().await = Some(Estimate {
@@ -1061,6 +1066,16 @@ async fn egress_changes_discard_the_cached_nat_profile() -> Result<()> {
     });
     assert!(moved.retired.is_cancelled());
     assert!(remapped.profile.lock().await.is_none());
+    let moved_gateway = cache.entry(Egress {
+        gateway: Some(Ipv4Addr::new(192, 168, 0, 1)),
+        ..first
+    });
+    assert!(moved_gateway.profile.lock().await.is_none());
+    let returned = cache.entry(first);
+    assert!(!returned.retired.is_cancelled());
+    assert!(original.retired.is_cancelled());
+    assert!(Arc::ptr_eq(&original.data, &returned.data));
+    assert_eq!(returned.profile.lock().await.as_ref().unwrap().samples, 6);
     Ok(())
 }
 
@@ -1115,7 +1130,7 @@ async fn a_silent_resample_leaves_live_anchors_available_and_the_next_sample_rep
     let observer = ipv4(listener.local_addr()?);
     let public = Ipv4Addr::new(203, 0, 113, 5);
     let cache = Cache::default();
-    let entry = cache.entry(Egress { observer, local: LOCAL, public, interface: 1 });
+    let entry = cache.entry(Egress { observer, local: LOCAL, public, interface: 1, gateway: None, });
     let path = ObservedPath { local: SocketAddrV4::new(LOCAL, 48000),
         mapped: SocketAddrV4::new(public, 23820), observer };
     let stale = Arc::new(std::sync::atomic::AtomicBool::new(true));

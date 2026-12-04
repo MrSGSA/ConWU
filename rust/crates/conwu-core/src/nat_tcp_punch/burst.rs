@@ -129,6 +129,10 @@ impl PreparedBurst {
         self.local_ports
     }
 
+    pub fn bind_interface(&self, interface: Option<u32>) -> io::Result<()> {
+        self.sockets.iter().try_for_each(|socket| super::bind_interface(socket, false, interface))
+    }
+
     /// Start the first anchor, peer, and last anchor connects in that order.
     /// Every call is attempted, with immediate failures recorded per socket.
     pub fn connect(self, targets: [SocketAddrV4; 3]) -> Burst {
@@ -249,6 +253,10 @@ impl PreparedAnchor {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn bind_interface(&self, interface: Option<u32>) -> io::Result<()> {
+        super::bind_interface(&self.socket, false, interface)
     }
 
     pub fn connect(self, target: SocketAddrV4) -> ConnectAttempt {

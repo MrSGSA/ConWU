@@ -35,6 +35,30 @@ pub struct Entry {
     #[serde(alias = "Source")]
     pub source: String,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPortRange {
+    pub min: u16,
+    pub max: u16,
+}
+
+impl LocalPortRange {
+    pub fn contains(self, port: u16) -> bool {
+        (self.min..=self.max).contains(&port)
+    }
+
+    pub(crate) fn ports(self, preferred: u16) -> impl Iterator<Item = u16> {
+        let size = u32::from(self.max.saturating_sub(self.min)) + 1;
+        let offset = if self.contains(preferred) {
+            u32::from(preferred - self.min)
+        } else {
+            rand::random::<u32>() % size
+        };
+        (0..size).map(move |i| self.min + ((offset + i) % size) as u16)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -44,6 +68,8 @@ pub struct Settings {
     pub path_selection: String,
     pub listen_port: u16,
     pub source_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_port_range: Option<LocalPortRange>,
     pub stream_flow_lanes: bool,
     #[serde(alias = "pacing_interval_ms", skip_serializing_if = "Option::is_none")]
     pub pacing_interval_ms: Option<u32>,
@@ -75,6 +101,7 @@ impl Default for Settings {
             path_selection: "phantun-only".into(),
             listen_port: 44680,
             source_port: 44691,
+            local_port_range: None,
             stream_flow_lanes: false,
             pacing_interval_ms: None,
             tcp_peer_reflexive: true,
@@ -117,6 +144,9 @@ impl Settings {
                 && self.listen_port != self.source_port,
             "监听端口与源端口必须是不同的1024–65535端口"
         );
+        if let Some(range) = self.local_port_range {
+            ensure!(range.min >= 1024 && range.min <= range.max, "本地端口区间必须在 1024–65535 内");
+        }
         ensure!(
             matches!(self.connection_source.as_str(), "custom" | "existing"),
             "连接方式无效"
@@ -245,6 +275,22 @@ fn symmetric_collision_opt_out_is_optional_and_preserved_on_approval() -> Result
     let mut guest = Settings::default();
     guest.inherit(&profile, &approval)?;
     assert!(guest.disable_symmetric_collision);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn local_port_range_is_optional_validated_and_round_trips() -> Result<()> {
+    let mut settings: Settings = serde_json::from_value(json!({}))?;
+    assert!(settings.local_port_range.is_none());
+    settings.local_port_range = Some(LocalPortRange { min: 53000, max: 53002 });
+    settings.validate()?;
+    let decoded: Settings = serde_json::from_value(serde_json::to_value(&settings)?)?;
+    assert_eq!(decoded.local_port_range.unwrap().ports(53001).collect::<Vec<_>>(), [53001, 53002, 53000]);
+    for (min, max) in [(1023, 1024), (2049, 2048)] {
+        settings.local_port_range = Some(LocalPortRange { min, max });
+        assert!(settings.validate().is_err());
+    }
     Ok(())
 }
 #[derive(Clone, Serialize, Deserialize)]

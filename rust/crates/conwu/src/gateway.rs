@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,8 +15,8 @@ pub struct Lease {
     pub renew: Instant,
     pub expires: Instant,
     kind: Kind,
-    local: Ipv4Addr,
-    gateway: Ipv4Addr,
+    local: IpAddr,
+    gateway: SocketAddr,
     port: u16,
 }
 enum Kind {
@@ -30,6 +30,13 @@ enum Kind {
     },
 }
 impl Lease {
+    fn ipv4_gateway(&self) -> Result<(Ipv4Addr, Ipv4Addr)> {
+        match (self.local, self.gateway.ip()) {
+            (IpAddr::V4(local), IpAddr::V4(gateway)) => Ok((local, gateway)),
+            _ => anyhow::bail!("该网关协议需要 IPv4"),
+        }
+    }
+
     fn protocol(&self) -> &'static str {
         match self.kind {
             Kind::Pcp(_) => "pcp",
@@ -47,23 +54,24 @@ impl Lease {
                     self.local,
                     self.gateway,
                     self.port,
-                    self.endpoint.port(),
+                    self.endpoint,
                     *nonce,
                     3600,
                 )
                 .await?
             }
             Kind::Pmp => {
-                let ip = pmp_public(self.local, self.gateway).await?;
+                let (local, gateway) = self.ipv4_gateway()?;
+                let ip = pmp_public(local, gateway).await?;
                 let (port, lifetime) = pmp_exchange(
-                    self.local,
-                    self.gateway,
+                    local,
+                    gateway,
                     self.port,
                     self.endpoint.port(),
                     3600,
                 )
                 .await?;
-                (ip, port, lifetime)
+                (ip.into(), port, lifetime)
             }
             Kind::Upnp {
                 client,
@@ -75,7 +83,7 @@ impl Lease {
                 let response =
                     soap(client, url, service, "GetSpecificPortMappingEntry", &query).await?;
                 ensure!(
-                    upnp_owned(&response, self.local, self.port, description)?,
+                    upnp_owned(&response, self.ipv4_gateway()?.0, self.port, description)?,
                     "UPnP 映射已不属于本机，拒绝覆盖"
                 );
                 let ip = upnp_ip(client, url, service).await?;
@@ -85,11 +93,11 @@ impl Lease {
                     self.port, self.local
                 );
                 soap(client, url, service, "AddPortMapping", &args).await?;
-                (ip, self.endpoint.port(), 3600)
+                (ip.into(), self.endpoint.port(), 3600)
             }
         };
         ensure!(lifetime >= 30, "映射续租的租期过短");
-        self.endpoint = public_endpoint(ip, external)?;
+        self.endpoint = mapped_endpoint(self.local, ip, external)?;
         self.renew = Instant::now() + Duration::from_secs(lifetime as u64 / 2);
         self.expires = Instant::now() + Duration::from_secs(lifetime as u64);
         Ok(())
@@ -101,14 +109,15 @@ impl Lease {
                     self.local,
                     self.gateway,
                     self.port,
-                    self.endpoint.port(),
+                    self.endpoint,
                     *nonce,
                     0,
                 )
                 .await?;
             }
             Kind::Pmp => {
-                pmp_exchange(self.local, self.gateway, self.port, 0, 0).await?;
+                let (local, gateway) = self.ipv4_gateway()?;
+                pmp_exchange(local, gateway, self.port, 0, 0).await?;
             }
             Kind::Upnp {
                 client,
@@ -120,7 +129,7 @@ impl Lease {
                 if let Ok(response) =
                     soap(client, url, service, "GetSpecificPortMappingEntry", &query).await
                 {
-                    if upnp_owned(&response, self.local, self.port, description)? {
+                    if upnp_owned(&response, self.ipv4_gateway()?.0, self.port, description)? {
                         soap(client, url, service, "DeletePortMapping", &query).await?;
                     }
                 }
@@ -155,7 +164,7 @@ impl Gateway {
         match self {
             Self::Upnp(igd) => upnp_lease(igd.client, igd.url, igd.service, local, gateway, port).await,
             Self::Pmp(ip) => pmp(local, gateway, port, ip).await,
-            Self::Pcp => pcp(local, gateway, port).await,
+            Self::Pcp => pcp(local.into(), SocketAddr::new(gateway.into(), 5351), port).await,
         }
     }
 }
@@ -170,7 +179,7 @@ enum ProbeFailure {
 impl ProbeFailure {
     fn reason(&self) -> &'static str {
         match self {
-            Self::NoGateway => "no_default_ipv4_gateway",
+            Self::NoGateway => "no_default_gateway",
             Self::Unsupported => "no_gateway_with_public_ipv4",
             Self::Timeout => "probe_timeout",
         }
@@ -203,9 +212,9 @@ async fn probe_gateway(port: u16) -> Result<(Ipv4Addr, Ipv4Addr, Gateway), Probe
         Ok(Gateway::Pmp(ip))
     }.boxed());
     probes.push(async move {
-        let mut request = pcp_wire(local, port, port, [0; 12], 0);
+        let mut request = pcp_wire(local.into(), port, (Ipv4Addr::UNSPECIFIED, port).into(), [0; 12], 0);
         request[1] = 0; // ANNOUNCE
-        let reply = exchange(local, gateway, &request[..24], 24).await?;
+        let reply = exchange(local.into(), (gateway, 5351).into(), &request[..24], 24).await?;
         ensure!(reply[..4] == [2, 128, 0, 0], "PCP ANNOUNCE 应答无效");
         Ok(Gateway::Pcp)
     }.boxed());
@@ -222,7 +231,19 @@ async fn probe_gateway(port: u16) -> Result<(Ipv4Addr, Ipv4Addr, Gateway), Probe
     fallback.ok_or(failure)
 }
 
-type EndpointState = Arc<Mutex<Option<(SocketAddr, Ipv4Addr, Instant)>>>;
+async fn probe_ipv6(port: u16) -> Result<Lease, ProbeFailure> {
+    probe_within(async {
+        let route = tokio::task::spawn_blocking(|| crate::discovery::physical_route(
+            "[2606:4700:4700::1111]:3478".parse().unwrap(),
+        )).await.ok().and_then(Result::ok).ok_or(ProbeFailure::NoGateway)?;
+        let mut gateway = route.gateway.filter(SocketAddr::is_ipv6).ok_or(ProbeFailure::NoGateway)?;
+        if !crate::discovery::public(route.source) { return Err(ProbeFailure::NoGateway); }
+        gateway.set_port(5351);
+        pcp(route.source, gateway, port).await.map_err(|_| ProbeFailure::Unsupported)
+    }).await
+}
+
+type EndpointState = Arc<Mutex<[Option<(SocketAddr, IpAddr, Instant)>; 2]>>;
 
 pub(crate) struct Mapping {
     endpoint: EndpointState,
@@ -231,18 +252,33 @@ pub(crate) struct Mapping {
 }
 
 impl Mapping {
-    pub(crate) fn start(port: u16, parent: &CancellationToken, tracker: &TaskTracker,
+    pub(crate) fn start(port: u16, ipv4: bool, ipv6: bool, parent: &CancellationToken, tracker: &TaskTracker,
         events: mpsc::Sender<crate::runtime::Event>) -> Self
     {
         let mapping = Self { endpoint: Arc::default(), stop: parent.child_token(), finished: CancellationToken::new() };
         let (endpoint, stop, finished) = (mapping.endpoint.clone(), mapping.stop.clone(), mapping.finished.clone());
         tracker.spawn(async move {
             let _finished = finished.drop_guard();
+            tokio::join!(
+                Self::maintain(false, ipv4, port, &endpoint, &stop, &events),
+                Self::maintain(true, ipv6, port, &endpoint, &stop, &events),
+            );
+        });
+        mapping
+    }
+
+    async fn maintain(
+        ipv6: bool, enabled: bool, port: u16, endpoint: &EndpointState,
+        stop: &CancellationToken, events: &mpsc::Sender<crate::runtime::Event>,
+    ) {
+            if !enabled { return; }
+            let family = usize::from(ipv6);
             let mut lease: Option<Lease> = None;
             let mut delay = Duration::ZERO;
-            let record = |protocol, status, reason: Option<&str>, endpoint| {
+            let record = |protocol, status, reason: Option<&str>, endpoint, began: Instant| {
                 let _ = events.try_send(crate::runtime::Event::GatewayMapping(serde_json::json!({
                     "port":port, "protocol":protocol, "status":status, "reason":reason, "endpoint":endpoint,
+                    "family":if ipv6 { "ipv6" } else { "ipv4" }, "elapsed_ms":began.elapsed().as_millis(),
                 })));
             };
             loop {
@@ -251,74 +287,89 @@ impl Mapping {
                     _ = stop.cancelled() => break,
                     _ = time::sleep(delay) => {}
                 }
+                let began = Instant::now();
                 if let Some(current) = lease.as_mut() {
                     if current.expires <= Instant::now() {
                         lease = None;
                     } else if current.extend().await.is_ok() {
-                        *endpoint.lock().unwrap() = Some((current.endpoint, current.local, current.expires));
-                        record(Some(current.protocol()), "renewed", None, Some(current.endpoint));
+                        endpoint.lock().unwrap()[family] = Some((current.endpoint, current.local, current.expires));
+                        record(Some(current.protocol()), "renewed", None, Some(current.endpoint), began);
                         delay = current.renew.saturating_duration_since(Instant::now());
                         continue;
                     } else {
-                        record(Some(current.protocol()), "renew_failed", Some("lease_renewal_failed"), Some(current.endpoint));
+                        record(Some(current.protocol()), "renew_failed", Some("lease_renewal_failed"), Some(current.endpoint), began);
                         delay = RETRY.min(current.expires.saturating_duration_since(Instant::now()));
                         continue;
                     }
                 }
-                *endpoint.lock().unwrap() = None;
+                endpoint.lock().unwrap()[family] = None;
                 delay = RETRY;
-                match probe_gateway(port).await {
-                    Ok((local, gateway, protocol)) if !stop.is_cancelled() => {
-                        let name = protocol.protocol();
-                        match protocol.map(local, gateway, port).await {
+                let selected = if ipv6 {
+                    probe_ipv6(port).await.map(|lease| ("pcp", Ok(lease)))
+                } else {
+                    match probe_gateway(port).await {
+                        Ok((local, gateway, protocol)) if !stop.is_cancelled() => {
+                            let name = protocol.protocol();
+                            Ok((name, protocol.map(local, gateway, port).await))
+                        }
+                        Ok(_) => break,
+                        Err(error) => Err(error),
+                    }
+                };
+                match selected {
+                    Ok((name, result)) => match result {
                             Ok(current) => {
-                                *endpoint.lock().unwrap() = Some((current.endpoint, current.local, current.expires));
-                                record(Some(name), "mapped", None, Some(current.endpoint));
+                                endpoint.lock().unwrap()[family] = Some((current.endpoint, current.local, current.expires));
+                                record(Some(name), "mapped", None, Some(current.endpoint), began);
                                 delay = current.renew.saturating_duration_since(Instant::now());
                                 lease = Some(current);
                             }
                             Err(error) => {
                                 let reason = crate::logging::redact(&error.to_string());
-                                record(Some(name), "mapping_failed", Some(&reason), None);
+                                record(Some(name), "mapping_failed", Some(&reason), None, began);
                             }
-                        }
-                    }
-                    Ok(_) => break,
-                    Err(error) => record(None, "unavailable", Some(error.reason()), None),
+                    },
+                    Err(error) => record(ipv6.then_some("pcp"), "unavailable", Some(error.reason()), None, began),
                 }
             }
-            *endpoint.lock().unwrap() = None;
+            endpoint.lock().unwrap()[family] = None;
             if let Some(lease) = lease {
+                let began = Instant::now();
                 let result = lease.close().await;
                 record(Some(lease.protocol()), if result.is_ok() { "released" } else { "release_failed" },
-                    result.is_err().then_some("lease_cleanup_failed"), Some(lease.endpoint));
+                    result.is_err().then_some("lease_cleanup_failed"), Some(lease.endpoint), began);
             }
-        });
-        mapping
     }
 
-    pub(crate) fn endpoint(&self) -> Option<(SocketAddr, Ipv4Addr)> {
+    pub(crate) fn endpoint(&self, ipv6: bool) -> Option<(SocketAddr, IpAddr)> {
         if self.stop.is_cancelled() { return None; }
-        self.endpoint.lock().unwrap().filter(|(_, _, expires)| *expires > Instant::now())
+        self.endpoint.lock().unwrap()[usize::from(ipv6)].filter(|(_, _, expires)| *expires > Instant::now())
             .map(|(endpoint, local, _)| (endpoint, local))
     }
 }
 fn public_endpoint(ip: Ipv4Addr, port: u16) -> Result<SocketAddr> {
-    let e = SocketAddr::new(IpAddr::V4(ip), port);
+    mapped_endpoint(ip.into(), ip.into(), port)
+}
+fn mapped_endpoint(local: IpAddr, ip: IpAddr, port: u16) -> Result<SocketAddr> {
     ensure!(
-        crate::discovery::public(e.ip()) && port > 0,
+        local.is_ipv6() == ip.is_ipv6() && crate::discovery::public(ip) && port > 0,
         "网关仍位于上游 NAT 内，未取得公网入口"
     );
-    Ok(e)
+    Ok(SocketAddr::new(ip, port))
 }
 async fn exchange(
-    local: Ipv4Addr,
-    gateway: Ipv4Addr,
+    local: IpAddr,
+    gateway: SocketAddr,
     request: &[u8],
     minimum: usize,
 ) -> Result<Vec<u8>> {
-    let socket = UdpSocket::bind((local, 0)).await?;
-    socket.connect((gateway, 5351)).await?;
+    let socket = socket2::Socket::new(socket2::Domain::for_address(gateway),
+        socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    crate::discovery::bind_source(&socket, local)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::new(local, 0).into())?;
+    let socket = UdpSocket::from_std(socket.into())?;
+    socket.connect(gateway).await?;
     socket.send(request).await?;
     let mut response = vec![0; 1100];
     let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut response)).await??;
@@ -326,27 +377,34 @@ async fn exchange(
     response.truncate(n);
     Ok(response)
 }
-fn pcp_wire(local: Ipv4Addr, port: u16, external: u16, nonce: [u8; 12], lifetime: u32) -> [u8; 60] {
+fn pcp_ip(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(ip) if ip.is_unspecified() => [0; 16],
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+        IpAddr::V6(ip) => ip.octets(),
+    }
+}
+fn pcp_wire(local: IpAddr, port: u16, external: SocketAddr, nonce: [u8; 12], lifetime: u32) -> [u8; 60] {
     let mut request = [0; 60];
     request[0] = 2;
     request[1] = 1;
     request[4..8].copy_from_slice(&lifetime.to_be_bytes());
-    request[18..20].copy_from_slice(&[255, 255]);
-    request[20..24].copy_from_slice(&local.octets());
+    request[8..24].copy_from_slice(&pcp_ip(local));
     request[24..36].copy_from_slice(&nonce);
     request[36] = 6;
     request[40..42].copy_from_slice(&port.to_be_bytes());
-    request[42..44].copy_from_slice(&external.to_be_bytes());
+    request[42..44].copy_from_slice(&external.port().to_be_bytes());
+    request[44..60].copy_from_slice(&pcp_ip(external.ip()));
     request
 }
 async fn pcp_exchange(
-    local: Ipv4Addr,
-    gateway: Ipv4Addr,
+    local: IpAddr,
+    gateway: SocketAddr,
     port: u16,
-    external: u16,
+    external: SocketAddr,
     nonce: [u8; 12],
     lifetime: u32,
-) -> Result<(Ipv4Addr, u16, u32)> {
+) -> Result<(IpAddr, u16, u32)> {
     let response = exchange(
         local,
         gateway,
@@ -354,31 +412,36 @@ async fn pcp_exchange(
         60,
     )
     .await?;
+    let result = pcp_reply(&response, port, nonce)?;
+    ensure!(lifetime != 0 || result.2 == 0, "PCP 未确认释放映射");
+    Ok(result)
+}
+fn pcp_reply(response: &[u8], port: u16, nonce: [u8; 12]) -> Result<(IpAddr, u16, u32)> {
     ensure!(
-        response[0] == 2
+        response.len() >= 60 && response[0] == 2
             && response[1] == 0x81
             && response[3] == 0
             && response[24..36] == nonce
             && response[36] == 6
-            && response[40..42] == port.to_be_bytes()
-            && response[44..56] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255],
+            && response[40..42] == port.to_be_bytes(),
         "PCP 映射身份或结果无效"
     );
     Ok((
-        Ipv4Addr::from(<[u8; 4]>::try_from(&response[56..60])?),
+        IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&response[44..60])?)).to_canonical(),
         u16::from_be_bytes(response[42..44].try_into()?),
         u32::from_be_bytes(response[4..8].try_into()?),
     ))
 }
-async fn pcp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16) -> Result<Lease> {
+async fn pcp(local: IpAddr, gateway: SocketAddr, port: u16) -> Result<Lease> {
     let nonce = conwu_core::crypto::random();
-    let (ip, external, lifetime) = pcp_exchange(local, gateway, port, port, nonce, 3600).await?;
+    let suggested = SocketAddr::new(if local.is_ipv6() { local } else { Ipv4Addr::UNSPECIFIED.into() }, port);
+    let (ip, external, lifetime) = pcp_exchange(local, gateway, port, suggested, nonce, 3600).await?;
     let endpoint = (|| {
         ensure!(lifetime >= 30, "PCP 租期过短");
-        public_endpoint(ip, external)
+        mapped_endpoint(local, ip, external)
     })();
     if endpoint.is_err() && external != 0 && lifetime > 0 {
-        let _ = pcp_exchange(local, gateway, port, external, nonce, 0).await;
+        let _ = pcp_exchange(local, gateway, port, SocketAddr::new(ip, external), nonce, 0).await;
     }
     Ok(Lease {
         endpoint: endpoint?,
@@ -402,7 +465,7 @@ async fn pmp_exchange(
     request[4..6].copy_from_slice(&internal.to_be_bytes());
     request[6..8].copy_from_slice(&external.to_be_bytes());
     request[8..12].copy_from_slice(&lifetime.to_be_bytes());
-    let response = exchange(local, gateway, &request, 16).await?;
+    let response = exchange(local.into(), (gateway, 5351).into(), &request, 16).await?;
     pmp_mapping(&response, internal)
 }
 fn pmp_mapping(response: &[u8], internal: u16) -> Result<(u16, u32)> {
@@ -414,7 +477,7 @@ fn pmp_mapping(response: &[u8], internal: u16) -> Result<(u16, u32)> {
     ))
 }
 async fn pmp_public(local: Ipv4Addr, gateway: Ipv4Addr) -> Result<Ipv4Addr> {
-    let response = exchange(local, gateway, &[0, 0], 12).await?;
+    let response = exchange(local.into(), (gateway, 5351).into(), &[0, 0], 12).await?;
     pmp_address(&response)
 }
 fn pmp_address(response: &[u8]) -> Result<Ipv4Addr> {
@@ -436,8 +499,8 @@ async fn pmp(local: Ipv4Addr, gateway: Ipv4Addr, port: u16, ip: Ipv4Addr) -> Res
         renew: Instant::now() + Duration::from_secs(lifetime as u64 / 2),
         expires: Instant::now() + Duration::from_secs(lifetime as u64),
         kind: Kind::Pmp,
-        local,
-        gateway,
+        local: local.into(),
+        gateway: (gateway, 5351).into(),
         port,
     })
 }
@@ -678,58 +741,17 @@ async fn upnp_lease(
             service,
             description,
         },
-        local,
-        gateway,
+        local: local.into(),
+        gateway: (gateway, 5351).into(),
         port,
     })
 }
-#[cfg(target_os = "linux")]
 fn route() -> Result<(Ipv4Addr, Ipv4Addr)> {
-    let output = std::process::Command::new("ip")
-        .args(["-j", "route", "get", "1.1.1.1"])
-        .output()?;
-    ensure!(output.status.success(), "默认出口查询失败");
-    let rows: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    Ok((
-        rows[0]["prefsrc"]
-            .as_str()
-            .context("出口无 IPv4")?
-            .parse()?,
-        rows[0]["gateway"].as_str().context("出口无网关")?.parse()?,
-    ))
-}
-#[cfg(windows)]
-fn route() -> Result<(Ipv4Addr, Ipv4Addr)> {
-    use windows_sys::Win32::{
-        NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
-        Networking::WinSock::{AF_INET, SOCKADDR_INET},
+    let route = crate::discovery::physical_route(([1, 1, 1, 1], 5351).into())?;
+    let (IpAddr::V4(local), Some(SocketAddr::V4(gateway))) = (route.source, route.gateway) else {
+        anyhow::bail!("出口无 IPv4 网关");
     };
-    unsafe {
-        let mut remote: SOCKADDR_INET = std::mem::zeroed();
-        remote.Ipv4.sin_family = AF_INET;
-        remote.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
-        let mut route: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
-        let mut source: SOCKADDR_INET = std::mem::zeroed();
-        ensure!(
-            GetBestRoute2(
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                &remote,
-                0,
-                &mut route,
-                &mut source
-            ) == 0,
-            "默认网关查询失败"
-        );
-        let local = Ipv4Addr::from(source.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
-        let gateway = Ipv4Addr::from(route.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
-        ensure!(
-            !gateway.is_unspecified() && !local.is_unspecified(),
-            "出口无网关"
-        );
-        Ok((local, gateway))
-    }
+    Ok((local, *gateway.ip()))
 }
 #[cfg(test)]
 mod tests {
@@ -903,11 +925,44 @@ mod tests {
     }
     #[test]
     fn pcp_nonce_and_ports() {
-        let request = pcp_wire(Ipv4Addr::new(192, 168, 1, 2), 40000, 50000, [7; 12], 3600);
+        let request = pcp_wire(Ipv4Addr::new(192, 168, 1, 2).into(), 40000, (Ipv4Addr::UNSPECIFIED, 50000).into(), [7; 12], 3600);
         assert_eq!(&request[24..36], &[7; 12]);
         assert_eq!(&request[40..42], &40000u16.to_be_bytes());
         assert_eq!(&request[42..44], &50000u16.to_be_bytes());
         assert_eq!(request[36], 6);
+    }
+
+    #[tokio::test]
+    async fn pcp_ipv6_map_reuses_the_nonce_to_renew_and_release() -> Result<()> {
+        let socket = UdpSocket::bind("[::1]:0").await?;
+        let gateway = socket.local_addr()?;
+        let external: SocketAddr = "[2606:4700:4700::1112]:41000".parse()?;
+        let gateway_task = tokio::spawn(async move {
+            let mut input = [0; 60];
+            let mut nonce = None;
+            for lifetime in [3600u32, 3600, 0] {
+                let (size, from) = socket.recv_from(&mut input).await?;
+                assert_eq!(size, 60);
+                assert_eq!(input[..2], [2, 1]);
+                assert_eq!(input[4..8], lifetime.to_be_bytes());
+                assert_eq!(input[8..24], Ipv6Addr::LOCALHOST.octets());
+                let current: [u8; 12] = input[24..36].try_into()?;
+                assert_eq!(*nonce.get_or_insert(current), current);
+                assert_eq!(input[36], 6);
+                assert_eq!(input[40..42], 41000u16.to_be_bytes());
+                if lifetime == 0 { assert_eq!(input[44..60], pcp_ip(external.ip())); }
+                input[1] = 0x81;
+                input[44..60].copy_from_slice(&pcp_ip(external.ip()));
+                socket.send_to(&input, from).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+        let mut lease = pcp(Ipv6Addr::LOCALHOST.into(), gateway, 41000).await?;
+        assert_eq!(lease.endpoint, external);
+        lease.extend().await?;
+        lease.close().await?;
+        gateway_task.await??;
+        Ok(())
     }
     #[test]
     fn upnp_urls_stay_on_gateway() {
@@ -952,8 +1007,8 @@ mod tests {
             endpoint: "203.0.113.1:40000".parse()?,
             renew: Instant::now(),
             expires: Instant::now(),
-            local: Ipv4Addr::LOCALHOST,
-            gateway: Ipv4Addr::LOCALHOST,
+            local: Ipv4Addr::LOCALHOST.into(),
+            gateway: (Ipv4Addr::LOCALHOST, 5351).into(),
             port: 40000,
             kind: Kind::Upnp {
                 client: crate::discovery::http_client()?,

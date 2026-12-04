@@ -310,10 +310,7 @@ impl ServerCertVerifier for PinVerifier {
     }
 }
 pub async fn connect(endpoint: SocketAddr, parent: &CancellationToken) -> Result<Pipe> {
-    let socket = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(endpoint))
-        .await
-        .context("TCP connection timeout")??;
-    socket_pipe(socket, parent)
+    connect_on_port(endpoint, 0, parent).await
 }
 
 pub async fn connect_on_port(endpoint: SocketAddr, port: u16, parent: &CancellationToken) -> Result<Pipe> {
@@ -356,6 +353,7 @@ pub async fn tcp_open_from(endpoint: SocketAddr, local: SocketAddr) -> Result<Tc
     #[cfg(target_os = "linux")]
     socket.set_reuse_port(true)?;
     socket.set_nonblocking(true)?;
+    crate::discovery::bind_source(&socket, local.ip())?;
     socket.bind(&local.into())?;
     let socket: std::net::TcpStream = socket.into();
     let future = tokio::net::TcpSocket::from_std_stream(socket).connect(endpoint);

@@ -1206,6 +1206,8 @@ impl App {
                 .map(|value| value.as_bool().context("碰撞设置必须为布尔值"))
                 .transpose()?.unwrap_or_default();
             settings.disable_symmetric_collision = disable_collision;
+            settings.local_port_range = serde_json::from_value(action["localPortRange"].clone())?;
+            let local_port_range = settings.local_port_range;
             settings.path_selection = format!("{}-only", code.mode);
             let mut reserved = next
                 .networks
@@ -1248,7 +1250,7 @@ impl App {
             let retained = next.rejoin_credentials.last().cloned();
             self.commit(next)?;
             self.engine
-                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, disable_collision);
+                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, disable_collision, local_port_range);
             return Ok(Value::Null);
         }
         if kind == "resolve-entries" {

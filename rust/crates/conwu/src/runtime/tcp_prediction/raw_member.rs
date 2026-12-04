@@ -21,7 +21,9 @@ pub(in crate::runtime) struct RawMemberReconnect {
 }
 
 impl RawMemberReconnect {
-    pub(in crate::runtime) async fn prepare(&mut self, base: ObservedPath) -> Result<SocketAddr> {
+    pub(in crate::runtime) async fn prepare(&mut self, base: ObservedPath,
+        range: Option<crate::model::LocalPortRange>,
+    ) -> Result<SocketAddr> {
         if let Some(pending) = &self.pending
             && pending.measured.elapsed() < REPORT_MAX_AGE
             && pending.path.local.ip() == base.local.ip()
@@ -33,7 +35,7 @@ impl RawMemberReconnect {
 
         self.pending = None;
         let observation = ClientObservation::rotated(
-            base.local.into(), base.observer.into(), self.used_ports.make_contiguous(),
+            base.local.into(), base.observer.into(), self.used_ports.make_contiguous(), range,
         ).await?;
         let path = ObservedPath::new(observation.local, observation.mapped, observation.observer)
             .context("原始承载成员重连缺少新端口的 IPv4 映射")?;
@@ -124,7 +126,7 @@ impl Session<'_> {
         let declaration_deadline = deadline - raw_collision::RECOVERY_BUDGET - raw_collision::AUTH_GRACE;
         let plan = async {
             let (local, hint) = entry.triage_profile(self.path, &network.settings.tcp_stun, self.stop,
-                &self.trace, supports_port_hints).await;
+                &self.trace, supports_port_hints, self.local_port_range).await;
             self.trace.stage("collision_declare_mapping");
             self.member_collision_plan(channel, local, hint.as_ref()).await
         };
@@ -261,7 +263,7 @@ impl Session<'_> {
         feedback: &crate::collision_feedback::Round, hint: Option<&PortHint>,
     ) -> Result<()> {
         control.track_collision(self.round, index, id, sprayer, "reconnect", feedback);
-        let queued = feedback.queue(control, self.target, self.path.local.port(), id, sprayer, 1, hint, self.stop).await?;
+        let queued = feedback.queue(control, self.target, self.path.local, id, sprayer, 1, hint, self.local_port_range, self.stop).await?;
         self.trace.collision_worker(index, id, sprayer, queued);
         Ok(())
     }
@@ -327,7 +329,7 @@ impl Engine {
         let _stop_guard = stop.clone().drop_guard();
         let mut helper = None;
         let operation = async {
-            ensure!(discovery::local_route(target.into())? == IpAddr::V4(*path.local.ip()),
+            ensure!(discovery::raw_route(target.into())? == IpAddr::V4(*path.local.ip()),
                 "重连对端与新 TCP STUN 观察使用不同的本机出口");
             let create_receiver = async {
                 if collision_deadline.is_some() {
@@ -382,7 +384,7 @@ impl Engine {
                 round: trace.round(),
                 plan_hash: (network.settings.tcp_stun.len() == 1)
                     .then(|| ProbePlan::new(mode, path.observer.into()).hash()).transpose()?,
-                mapping_kind: None, local_port_hint: None,
+                mapping_kind: None, local_port_hint: None, local_port_range: network.settings.local_port_range,
                 path,
                 observation,
                 target,
@@ -504,14 +506,14 @@ mod tests {
             trace: Trace::new(round, "reconnect", "member", mode),
             components: &a_app.engine.components, client: &client,
             signal: Signal::Member { profile: &owner, peer: &guest.member, boot: a.boot, supports_dual: false },
-            round, plan_hash: None, mapping_kind: None, local_port_hint: None, path: a_path, observation: &no_lease,
+            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, path: a_path, observation: &no_lease,
             target: b_path.mapped, stop: &a_round,
         };
         let b_session = Session {
             trace: Trace::new(round, "reconnect", "member", mode),
             components: &b_app.engine.components, client: &client,
             signal: Signal::Member { profile: &guest, peer: &owner.member, boot: b.boot, supports_dual: false },
-            round, plan_hash: None, mapping_kind: None, local_port_hint: None, path: b_path, observation: &no_lease,
+            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, path: b_path, observation: &no_lease,
             target: a_path.mapped, stop: &b_round,
         };
         let samples = PortHint { public_ip: *b_path.mapped.ip(), kind: NatMappingKind::EdmIncremental,
@@ -633,8 +635,8 @@ mod tests {
         let mut reconnect = RawMemberReconnect::default();
         let mut used = vec![base.local.port()];
         for _ in 0..3 {
-            let endpoint = reconnect.prepare(base).await?;
-            assert_eq!(reconnect.prepare(base).await?, endpoint, "Keep the same endpoint while negotiating one round");
+            let endpoint = reconnect.prepare(base, None).await?;
+            assert_eq!(reconnect.prepare(base, None).await?, endpoint, "Keep the same endpoint while negotiating one round");
             let prepared = reconnect.take().unwrap();
             assert_eq!(prepared.path.mapped, prepared.path.local);
             assert_eq!(prepared.path.mapped.port(), endpoint.port());
@@ -661,12 +663,12 @@ mod tests {
         let base = fresh_base(observer).await?;
         let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?;
         let entry = Cache::default().entry(Egress {
-            local: *base.local.ip(), public: *base.mapped.ip(), interface: 1, observer: base.observer,
+            local: *base.local.ip(), public: *base.mapped.ip(), interface: 1, gateway: None, observer: base.observer,
         });
         let mut reconnect = RawMemberReconnect::default();
         let mut previous = base.local.port();
         for _ in 0..2 {
-            reconnect.prepare(base).await?;
+            reconnect.prepare(base, None).await?;
             let prepared = reconnect.take().unwrap();
             let path = prepared.path;
             assert_ne!(path.local.port(), previous);
@@ -743,8 +745,8 @@ mod tests {
 
         let mut left_retry = RawMemberReconnect::default();
         let mut right_retry = RawMemberReconnect::default();
-        let left_endpoint = left_retry.prepare(base_left).await?;
-        let right_endpoint = right_retry.prepare(base_right).await?;
+        let left_endpoint = left_retry.prepare(base_left, None).await?;
+        let right_endpoint = right_retry.prepare(base_right, None).await?;
         let left_path = left_retry.take().unwrap();
         let right_path = right_retry.take().unwrap();
         assert_ne!(left_path.path.local, base_left.local);

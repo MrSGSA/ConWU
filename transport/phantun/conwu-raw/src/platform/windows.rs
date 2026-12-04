@@ -81,6 +81,10 @@ impl Device {
             config.source.ip(), config.remote.ip(), config.source.port())
         } else { exact };
         let filter = format!("({filter}) or (outbound and {family} and tcp and tcp.Rst and {reset_scope})");
+        let filter = match std::env::var("CONWU_OUTBOUND_IF_INDEX").ok().and_then(|value| value.parse::<u32>().ok()) {
+            Some(index) if index != 0 => format!("({filter}) and (outbound or ifIdx == {index})"),
+            _ => filter,
+        };
         let handle = Arc::new(
             WinDivert::network(&filter, 0, WinDivertFlags::default())
                 .map_err(|error| io::Error::other(format!("{}; filter={}", error, filter)))?,

@@ -4,7 +4,7 @@ use crate::{
     collision_feedback::{Backoff, Level},
     runtime::pair_delivery::CollisionPath,
 };
-use conwu_core::{crypto, nat_tcp_punch::handover::connect_bound};
+use conwu_core::{crypto, nat_tcp_punch::handover::connect_bound_on};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,7 +74,7 @@ impl Session<'_> {
         let deadline = time::Instant::now() + window;
         let prediction_deadline = deadline - raw_collision::reserve(state).min(window);
         let (local, hint) = entry.triage_profile(self.path, servers, self.stop, &self.trace,
-            state[raw_collision::PORT_HINT_CAPABILITY] == 1).await;
+            state[raw_collision::PORT_HINT_CAPABILITY] == 1, self.local_port_range).await;
         let estimate = if local.weak_symmetric() || local == NatMappingKind::Unknown {
             time::timeout_at(prediction_deadline, entry.estimate(self.path, self.stop, Some(&self.trace), servers,
                 Some(self.target))).await.unwrap_or(Ok(None))?
@@ -108,7 +108,7 @@ impl Session<'_> {
         let prediction_deadline = deadline - raw_collision::RESERVE;
         let (plan, hint) = time::timeout_at(deadline - raw_collision::RECOVERY_BUDGET, async {
             let (local, hint) = entry.triage_profile(self.path, &network.settings.tcp_stun, self.stop, &self.trace,
-                supports_port_hints).await;
+                supports_port_hints, self.local_port_range).await;
             self.member_collision_plan(channel, local, hint.as_ref()).await
         }).await.map_err(|_| Reason::RoundDeadline.expired())??;
         if !plan.as_ref().is_some_and(|plan| plan.directed) {
@@ -210,9 +210,12 @@ impl Session<'_> {
         &self, path: CollisionPath, sprayer: bool, hint: Option<&PortHint>, level: Level, deadline: time::Instant,
     ) -> (Option<TcpStream>, KernelCounts, usize) {
         let (count, pacing) = crate::collision_feedback::kernel_budget(level, sprayer);
+        let Ok(interface) = discovery::source_interface((*self.path.local.ip()).into()) else {
+            return (None, KernelCounts::default(), 0);
+        };
         let seed = u64::from_le_bytes(crypto::random::<8>());
         let mut ports = if sprayer { collision::stratified_grid_ports_with_hint(seed, count, hint) }
-            else { collision::opener_local_ports_count(seed, self.path.local.port(), count) }.into_iter().peekable();
+            else { crate::collision_feedback::opener_ports(seed, self.path.local, count, self.local_port_range) }.into_iter().peekable();
         let mut pending = FuturesUnordered::new();
         let mut next = time::Instant::now();
         let mut counts = KernelCounts::default();
@@ -242,7 +245,7 @@ impl Session<'_> {
                     counts.commands += 1;
                     let setup_end = (time::Instant::now() + CONNECT_WAIT).min(deadline);
                     pending.push(time::timeout_at(setup_end, async move {
-                        let stream = connect_bound(local.into(), peer.into(), sprayer).await?;
+                        let stream = connect_bound_on(local.into(), peer.into(), sprayer, interface).await?;
                         prove_stream(stream, path, sprayer).await
                     }));
                 }
@@ -267,7 +270,7 @@ async fn selected_socket_carries_data_after_collision_proof() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     let client = async {
-        let stream = connect_bound("127.0.0.1:0".parse()?, address, false).await?;
+        let stream = connect_bound_on("127.0.0.1:0".parse()?, address, false, None).await?;
         let stream = prove_stream(stream, path, true).await?;
         let mut stream = nominate(stream, time::Instant::now() + Duration::from_secs(1)).await.context("socket not selected")?;
         stream.write_all(b"mesh").await?;

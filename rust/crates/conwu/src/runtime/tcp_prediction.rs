@@ -77,7 +77,7 @@ pub(super) struct SenderRecovery(Mutex<Option<SocketAddr>>);
 impl SenderRecovery {
     async fn replacement(&self, path: ObservedPath, peer: SocketAddr) -> Result<Option<crate::raw::ClientObservation>> {
         if *self.0.lock().unwrap() != Some(peer) { return Ok(None); }
-        let observation = crate::raw::ClientObservation::rotated(path.local.into(), path.observer.into(), &[]).await?;
+        let observation = crate::raw::ClientObservation::rotated(path.local.into(), path.observer.into(), &[], None).await?;
         if observation.mapped.ip() != IpAddr::V4(*path.mapped.ip()) { return Err(ExitChanged.into()); }
         Ok(Some(observation))
     }
@@ -142,11 +142,12 @@ impl ObservedPath {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Egress {
     observer: SocketAddrV4,
     interface: u32,
     local: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
     public: Ipv4Addr,
 }
 
@@ -159,6 +160,7 @@ impl Egress {
             observer: path.observer,
             interface: route.interface,
             local,
+            gateway: route.gateway,
             public: *path.mapped.ip(),
         })
     }
@@ -311,17 +313,35 @@ impl Estimate {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(Mutex<HashMap<SocketAddrV4, Arc<CachedEgress>>>);
+pub(super) struct Cache(Mutex<EgressCache>);
+
+#[derive(Default)]
+struct EgressCache {
+    active: HashMap<SocketAddrV4, Arc<CachedEgress>>,
+    recent: HashMap<Egress, (time::Instant, Arc<Observations>)>,
+}
 
 struct CachedEgress {
     key: Egress,
+    data: Arc<Observations>,
+    retired: CancellationToken,
+}
+
+#[derive(Default)]
+struct Observations {
     profile: tokio::sync::Mutex<Option<Estimate>>,
     raw_anchor_ports: Mutex<HashMap<u16, time::Instant>>,
     raw_pool_samples: Mutex<VecDeque<(time::Instant, [(u16, u16); 2])>>,
     target_pools: tokio::sync::Mutex<Option<TargetPools>>,
     dual_ip: tokio::sync::Mutex<Option<CachedDualIp>>,
     symmetric_ports: tokio::sync::Mutex<Option<CachedPortHint>>,
-    retired: CancellationToken,
+}
+
+impl std::ops::Deref for CachedEgress {
+    type Target = Observations;
+    fn deref(&self) -> &Observations {
+        &self.data
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -351,44 +371,54 @@ impl Cache {
         else {
             return;
         };
-        let entry = self.0.lock().unwrap().get(&path.observer).cloned();
-        if let Some(entry) = entry
-            && Egress::read(path).await.as_ref().ok() != Some(&entry.key)
-        {
-            self.retire(&entry);
+        match Egress::read(path).await {
+            Ok(key) => { self.entry(key); }
+            Err(_) => {
+                let mut entries = self.0.lock().unwrap();
+                if let Some(entry) = entries.active.remove(&path.observer) {
+                    entry.retired.cancel();
+                    entries.recent.insert(entry.key, (time::Instant::now(), entry.data.clone()));
+                }
+            }
         }
     }
 
     fn entry(&self, key: Egress) -> Arc<CachedEgress> {
         let mut entries = self.0.lock().unwrap();
-        if let Some(existing) = entries.get(&key.observer) {
+        if let Some(existing) = entries.active.get(&key.observer).cloned() {
             if existing.key == key {
-                return existing.clone();
+                return existing;
             }
             existing.retired.cancel();
+            entries.recent.insert(existing.key, (time::Instant::now(), existing.data.clone()));
         }
-        let observer = key.observer;
+        entries.recent.retain(|_, (at, _)| at.elapsed() < TARGET_POOL_RECHECK);
+        if entries.recent.len() > 32
+            && let Some(oldest) = entries.recent.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| *key)
+        {
+            entries.recent.remove(&oldest);
+        }
+        let data = entries.recent.remove(&key).map(|(_, data)| data).unwrap_or_default();
         let entry = Arc::new(CachedEgress {
             key,
-            profile: Default::default(),
-            raw_anchor_ports: Default::default(),
-            raw_pool_samples: Default::default(),
-            target_pools: Default::default(),
-            dual_ip: Default::default(),
-            symmetric_ports: Default::default(),
+            data,
             retired: CancellationToken::new(),
         });
-        entries.insert(observer, entry.clone());
+        entries.active.insert(key.observer, entry.clone());
         entry
     }
 
     fn retire(&self, entry: &Arc<CachedEgress>) {
         let mut entries = self.0.lock().unwrap();
-        if entries
+        if entries.active
             .get(&entry.key.observer)
             .is_some_and(|current| Arc::ptr_eq(current, entry))
         {
-            entries.remove(&entry.key.observer);
+            entries.active.remove(&entry.key.observer);
+        }
+        // A stale worker must not invalidate a revived generation of the same key.
+        if !entries.active.get(&entry.key.observer).is_some_and(|current| current.key == entry.key) {
+            entries.recent.remove(&entry.key);
         }
         entry.retired.cancel();
     }
@@ -447,6 +477,7 @@ impl CachedEgress {
         servers: &[String],
         deadline: time::Instant,
         measure_pools: bool,
+        range: Option<crate::model::LocalPortRange>,
     ) -> std::result::Result<Option<DualIpCheck>, time::error::Elapsed> {
         if servers.len() < 2 {
             return Ok(None);
@@ -460,7 +491,7 @@ impl CachedEgress {
             };
             saved.servers != servers || saved.measured.elapsed() >= ttl
         }) {
-            let observed = discovery::tcp_nat::dual_ip_from_stun_list(primary, servers, deadline).await;
+            let observed = discovery::tcp_nat::dual_ip_from_stun_list(primary, servers, deadline, range).await;
             *cached = Some(CachedDualIp {
                 servers: servers.to_vec(),
                 measured: time::Instant::now(),
@@ -486,13 +517,14 @@ impl CachedEgress {
         stop: &CancellationToken,
         trace: &Trace,
         sample_ports: bool,
+        range: Option<crate::model::LocalPortRange>,
     ) -> (NatMappingKind, Option<PortHint>) {
         if path.local == path.mapped {
             trace.stage("dual_ip_direct_public");
             return (NatMappingKind::Eim, None);
         }
         let deadline = time::Instant::now() + WARMUP_WAIT / 2;
-        let check = self.observe_dual_ip(path.observer, servers, deadline, false);
+        let check = self.observe_dual_ip(path.observer, servers, deadline, false, range);
         let observed = tokio::select! {
             _ = stop.cancelled() => return (NatMappingKind::Unknown, None),
             _ = self.retired.cancelled() => return (NatMappingKind::Unknown, None),
@@ -540,7 +572,7 @@ impl CachedEgress {
 
     #[cfg(test)]
     async fn triage_mapping(&self, path: ObservedPath, servers: &[String], stop: &CancellationToken, trace: &Trace) -> NatMappingKind {
-        self.triage_profile(path, servers, stop, trace, false).await.0
+        self.triage_profile(path, servers, stop, trace, false, None).await.0
     }
 
     async fn symmetric_port_profile(&self, primary: SocketAddrV4, alternate: SocketAddrV4) -> Option<PortHint> {
@@ -587,7 +619,7 @@ impl CachedEgress {
         if stun_servers.len() >= 2 {
             // Basic and optional observations share the first half of the existing budget.
             let check_deadline = began + WARMUP_WAIT / 2;
-            let check = self.observe_dual_ip(path.observer, stun_servers, check_deadline, true);
+            let check = self.observe_dual_ip(path.observer, stun_servers, check_deadline, true, None);
             let observation = tokio::select! {
                 _ = stop.cancelled() => return Ok(None),
                 _ = self.retired.cancelled() => return Ok(None),
@@ -716,6 +748,7 @@ async fn start_burst(
                 error.into()
             }
         })?;
+        prepared.bind_interface(discovery::source_interface((*path.local.ip()).into())?)?;
         ensure!(!stop.is_cancelled(), "TCP 预测已取消");
         let watch = watch.and_then(|(components, trace, attempt)| {
             trace.local_ports(attempt, prepared.local_ports());
@@ -1042,6 +1075,7 @@ struct Session<'a> {
     plan_hash: Option<String>,
     mapping_kind: Option<NatMappingKind>,
     local_port_hint: Option<PortHint>,
+    local_port_range: Option<crate::model::LocalPortRange>,
     path: ObservedPath,
     observation: &'a tokio::sync::Mutex<Option<TcpObservation>>,
     target: SocketAddrV4,
@@ -1844,7 +1878,10 @@ impl Session<'_> {
             wire::PeerPorts::Candidates(ports), &self.trace, attempt,
         ) };
         let trace = self.trace.clone();
-        let mut options = DialOptions { reuse_address: !dual, ..Default::default() };
+        let mut options = DialOptions {
+            reuse_address: !dual, interface: discovery::source_interface((*self.path.local.ip()).into())?,
+            ..Default::default()
+        };
         if dual && attempt > 0 { options.initial_delay += Duration::from_millis(45); }
         let stream = dial_candidates_observed(ports, (*self.target.ip()).into(), local.into(),
             options, self.stop,
@@ -2151,6 +2188,7 @@ impl Engine {
             round,
             plan_hash: state["ProbeHash"].as_str().map(str::to_owned),
             mapping_kind: None, local_port_hint: None,
+            local_port_range: self.local_port_range(id),
             path,
             observation,
             target,
@@ -2238,6 +2276,7 @@ impl Engine {
             round,
             plan_hash: (network.settings.tcp_stun.len() == 1).then(|| ProbePlan::new(&profile.pair.mode, path.observer.into()).hash()).transpose()?,
             mapping_kind: None, local_port_hint: None,
+            local_port_range: network.settings.local_port_range,
             path,
             observation: &running.tcp_observation,
             target,
@@ -2393,6 +2432,9 @@ impl RawPunch<'_> {
         trace.stage("anchor_burst");
         let [first, last] = egress.reserve_raw_anchors(path.local, estimate.and_then(|estimate| estimate.pools))
             .inspect_err(|_| trace.stage("adjacent_ports_unavailable"))?;
+        let interface = discovery::source_interface((*path.local.ip()).into())?;
+        first.bind_interface(interface)?;
+        last.bind_interface(interface)?;
         let ports = (first.port(), path.local.port(), last.port());
         trace.local_ports(attempt, ports);
         ensure!(!stop.is_cancelled(), "原始 TCP 三连发已取消");

@@ -39,6 +39,8 @@ fn option<T>(socket: i32, level: i32, name: i32, value: &T) -> io::Result<()> {
 
 impl Device {
     pub fn open(config: &Config, peer_scope: Option<Ipv4Addr>) -> io::Result<Self> {
+        let interface = std::env::var("CONWU_OUTBOUND_IF_INDEX").ok()
+            .and_then(|value| value.parse::<i32>().ok()).filter(|index| *index > 0);
         let ipv6 = config.source.is_ipv6();
         let ethertype = if ipv6 { libc::ETH_P_IPV6 } else { libc::ETH_P_IP };
         let protocol = (ethertype as u16).to_be();
@@ -54,6 +56,7 @@ impl Device {
         let address = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as _,
             sll_protocol: protocol,
+            sll_ifindex: interface.unwrap_or(0),
             ..unsafe { mem::zeroed() }
         };
         if unsafe {
@@ -165,6 +168,13 @@ impl Device {
             )
         })?;
         option(transmit.as_raw_fd(), level, header, &1i32)?;
+        if let Some(index) = interface {
+            let mut name = [0; libc::IF_NAMESIZE];
+            if unsafe { libc::if_indextoname(index as u32, name.as_mut_ptr()) }.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            option(transmit.as_raw_fd(), libc::SOL_SOCKET, libc::SO_BINDTODEVICE, &name)?;
+        }
         // OwnedFd is never replaced or closed through another handle while
         // registered. This upholds Tokio's explicit I/O lifetime contract.
         let receive = unsafe { AsyncFd::register(receive) }.map_err(io::Error::other)?;

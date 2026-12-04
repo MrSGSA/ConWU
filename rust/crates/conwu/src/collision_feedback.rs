@@ -116,8 +116,9 @@ impl Round {
     }
 
     pub(crate) async fn queue(
-        &self, control: &Control, target: SocketAddrV4, source_port: u16, subround: Uuid,
-        sprayer: bool, opener_attempts: u8, hint: Option<&PortHint>, stop: &CancellationToken,
+        &self, control: &Control, target: SocketAddrV4, source: SocketAddrV4, subround: Uuid,
+        sprayer: bool, opener_attempts: u8, hint: Option<&PortHint>, range: Option<crate::model::LocalPortRange>,
+        stop: &CancellationToken,
     ) -> Result<usize> {
         let seed = u64::from_le_bytes(conwu_core::crypto::random::<8>());
         let gentle = self.level == Level::Gentle;
@@ -130,7 +131,7 @@ impl Round {
         let ports = if sprayer {
             collision::stratified_grid_ports_with_hint(seed, count, hint)
         } else {
-            collision::opener_local_ports_count(seed, source_port, count)
+            opener_ports(seed, source, count, range)
         };
         let options = PhantunPunchOptions::collision(sprayer, if gentle { 1 } else { opener_attempts }, pacing);
         let mut queued = 0;
@@ -154,6 +155,33 @@ impl Round {
         }
         Ok(queued)
     }
+}
+
+pub(crate) fn opener_ports(
+    seed: u64, source: SocketAddrV4, count: usize, range: Option<crate::model::LocalPortRange>,
+) -> Vec<u16> {
+    let Some(range) = range else {
+        return collision::opener_local_ports_count(seed, source.port(), count);
+    };
+    let mut reserved = Vec::with_capacity(count);
+    for port in range.ports(0).filter(|port| *port != source.port()) {
+        if let Ok(listener) = std::net::TcpListener::bind((*source.ip(), port)) {
+            reserved.push((port, listener));
+            if reserved.len() == count { break; }
+        }
+    }
+    if reserved.len() < count {
+        tracing::warn!(purpose = "collision", preferred = reserved.len(), requested = count,
+            "本地端口区间用尽，使用系统动态端口");
+        while reserved.len() < count {
+            let Ok(listener) = std::net::TcpListener::bind((*source.ip(), 0)) else { break; };
+            let Ok(address) = listener.local_addr() else { break; };
+            if address.port() != source.port() {
+                reserved.push((address.port(), listener));
+            }
+        }
+    }
+    reserved.into_iter().map(|(port, _)| port).collect()
 }
 
 #[cfg(test)]
@@ -205,7 +233,8 @@ mod tests {
         ).await?;
         let mut commands = receiver.test_collision_commands();
         let id = Uuid::new_v4();
-        let count = round.queue(&receiver.control, target, 45000, id, false, 2, None, &CancellationToken::new()).await?;
+        let count = round.queue(&receiver.control, target, "127.0.0.1:45000".parse()?, id, false, 2,
+            None, None, &CancellationToken::new()).await?;
         assert_eq!(count, collision::EDM_OPEN_PORTS / 2);
         for _ in 0..count {
             let command = commands.try_recv()?;
@@ -215,6 +244,25 @@ mod tests {
             assert_eq!(command["suppress_timeout_rst"], true);
         }
         assert!(commands.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_ports_skip_a_busy_range_and_prefer_a_free_port() -> Result<()> {
+        use crate::model::LocalPortRange;
+        use std::collections::HashSet;
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = occupied.local_addr()?.port();
+        let source = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+        let range = LocalPortRange { min: port, max: port };
+        let ports = opener_ports(42, source, 4, Some(range));
+        assert_eq!(ports.iter().collect::<HashSet<_>>().len(), 4);
+        assert!(!ports.contains(&port));
+        drop(occupied);
+        let some_other_source = SocketAddrV4::new(*source.ip(), 0);
+        let ports = opener_ports(42, some_other_source, 4, Some(range));
+        assert_eq!(ports.first(), Some(&port));
+        assert_eq!(ports.iter().collect::<HashSet<_>>().len(), 4);
         Ok(())
     }
 }

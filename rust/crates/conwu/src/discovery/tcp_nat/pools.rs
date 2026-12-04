@@ -55,8 +55,9 @@ impl Evidence {
     }
 }
 
-fn bind_sources(source: Ipv4Addr) -> Result<Vec<TcpSocket>> {
+fn bind_sources(source: Ipv4Addr, interface: u32) -> Result<Vec<TcpSocket>> {
     let seed = TcpSocket::new_v4()?;
+    conwu_core::nat_tcp_punch::bind_interface(&socket2::SockRef::from(&seed), false, Some(interface))?;
     seed.bind(SocketAddrV4::new(source, 0).into())?;
     let start = seed.local_addr()?.port();
     let mut sockets = vec![seed];
@@ -64,6 +65,7 @@ fn bind_sources(source: Ipv4Addr) -> Result<Vec<TcpSocket>> {
     for offset in 1..32u16 {
         let port = (start & 0xff00) | (start.wrapping_add(2 * offset) & 0x00ff);
         let socket = TcpSocket::new_v4()?;
+        conwu_core::nat_tcp_punch::bind_interface(&socket2::SockRef::from(&socket), false, Some(interface))?;
         if socket.bind(SocketAddrV4::new(source, port).into()).is_ok() {
             sockets.push(socket);
             if sockets.len() == ORDER.len() {
@@ -122,7 +124,7 @@ pub(super) async fn measure_before(primary: SocketAddrV4, alternate: SocketAddrV
             check_route(alternate, route).await.is_ok(),
             "TCP 目标端口池对照需要同一出口"
         );
-        let sockets = bind_sources(route.source)?;
+        let sockets = bind_sources(route.source, route.interface)?;
         let mut leases = Vec::with_capacity(ORDER.len());
         for (socket, index) in sockets.into_iter().zip(ORDER) {
             if Instant::now() >= samples_by { break; }

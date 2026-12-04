@@ -448,6 +448,9 @@ async fn spawn(
         .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
+    if let Some(index) = crate::discovery::source_interface(source.ip())? {
+        cmd.env("CONWU_OUTBOUND_IF_INDEX", index.to_string());
+    }
     cmd.args([
         if server { "--server" } else { "--client" },
         "--source",
@@ -786,6 +789,7 @@ async fn connect_from(
     released: Option<CancellationToken>,
 ) -> Result<Pipe> {
     ensure!(source.is_ipv4() == remote.is_ipv4() && !source.ip().is_unspecified(), "原始承载源地址无效");
+    ensure!(crate::discovery::raw_route(remote)? == source.ip(), "原始承载对端未使用对应的物理出口");
     if source.port() == 0 {
         let port = if source.is_ipv4() {
             free_tcp()?
@@ -1072,15 +1076,18 @@ impl ClientObservation {
     }
 
     /// Bind and observe the actual replacement socket on the agreed reflector.
-    pub(crate) async fn rotated(local: SocketAddr, observer: SocketAddr, used: &[u16]) -> Result<Self> {
+    pub(crate) async fn rotated(local: SocketAddr, observer: SocketAddr, used: &[u16],
+        range: Option<crate::model::LocalPortRange>,
+    ) -> Result<Self> {
+        let mut excluded = used.to_vec();
+        excluded.push(local.port());
         for _ in 0..8 {
-            let port = free_tcp()?;
-            if port == local.port() || used.contains(&port) { continue; }
+            let port = free_tcp_in(range, &excluded)?;
             let source = SocketAddr::new(local.ip(), port);
             match tokio::time::timeout(crate::discovery::TCP_OBSERVER_ATTEMPT,
                 crate::discovery::observe_tcp_from(source, observer)).await? {
                 Ok(observation) => return Ok(Self::tcp(observation)),
-                Err(error) if crate::discovery::stun_address_in_use(&error) => continue,
+                Err(error) if crate::discovery::stun_address_in_use(&error) => excluded.push(port),
                 Err(error) => return Err(error),
             }
         }
@@ -1162,9 +1169,10 @@ pub async fn observe_client(
     mode: &str,
     observers: &[String],
     require_keepalive: bool,
+    range: Option<crate::model::LocalPortRange>,
     parent: &CancellationToken,
 ) -> Result<ClientObservation> {
-    let port = free_tcp()?;
+    let port = free_tcp_in(range, &[])?;
     let observe = async {
         if require_keepalive {
             crate::discovery::observe_tcp_with_keepalive(port, observers, engine, mode).await
@@ -1491,6 +1499,7 @@ pub(crate) async fn open_collision_opener(
     observer: SocketAddr,
 ) -> Result<CandidateReceiver> {
     ensure!(conwu_core::code::raw_tcp_mode(mode), "该承载不支持多源口碰撞");
+    ensure!(crate::discovery::raw_route(peer.into())? == local.ip(), "碰撞对端未使用对应的物理出口");
     let socket = bind_bridge().await?;
     let capture = Capture::RemoteEndpoint(peer);
     let guard = Firewall::open_for_scope(mode, true, local, peer.into(), capture.peer_scope(), capture.peer_port())?;
@@ -1509,6 +1518,18 @@ pub(crate) async fn open_collision_opener(
 
 pub(crate) fn free_tcp() -> Result<u16> {
     free_tcp_excluding(&[])
+}
+
+pub(crate) fn free_tcp_in(range: Option<crate::model::LocalPortRange>, excluded: &[u16]) -> Result<u16> {
+    if let Some(range) = range {
+        for port in range.ports(0).filter(|port| !excluded.contains(port)) {
+            if std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() {
+                return Ok(port);
+            }
+        }
+        tracing::warn!(purpose = "stun", "本地端口区间用尽，使用系统动态端口");
+    }
+    free_tcp_excluding(excluded)
 }
 
 pub(crate) fn free_tcp_excluding(excluded: &[u16]) -> Result<u16> {

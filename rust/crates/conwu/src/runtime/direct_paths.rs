@@ -71,14 +71,14 @@ impl Engine {
             return DirectPaths::default();
         };
         let port = network.settings.listen_port;
-        let ipv6 = {
+        let (ipv6, mapped_ipv6) = {
             let listeners = self.listeners.lock().unwrap();
             let Some(listener) = listeners.get(&(mode.to_owned(), port)).filter(|listener| {
                 !listener.cancel.is_cancelled() && !listener.finished.is_cancelled()
             }) else {
                 return DirectPaths::default();
             };
-            listener.ipv6
+            (listener.ipv6, listener.gateway.as_ref().and_then(|mapping| mapping.endpoint(true)))
         };
         let virtual_ip = network
             .profile
@@ -105,6 +105,11 @@ impl Engine {
                 paths.lan.retain(|endpoint| endpoint.is_ipv4() || endpoint.ip() == address);
             }
             _ => {}
+        }
+        if let (Some(address), Some((endpoint, local))) = (ipv6, mapped_ipv6)
+            && (address.is_unspecified() || address == local)
+        {
+            paths.ipv6 = Some(endpoint);
         }
         paths
     }

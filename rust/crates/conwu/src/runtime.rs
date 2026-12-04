@@ -149,6 +149,7 @@ struct GuestAttempt {
     stop: CancellationToken,
     finished: CancellationToken,
     disable_collision: bool,
+    local_port_range: Option<crate::model::LocalPortRange>,
     collision_backoff: Arc<crate::collision_feedback::Backoff>,
 }
 
@@ -552,6 +553,10 @@ impl Engine {
     pub fn current(&self, id: &str) -> Option<Arc<Running>> {
         self.networks.read().unwrap().get(id).cloned()
     }
+    fn local_port_range(&self, id: &str) -> Option<crate::model::LocalPortRange> {
+        self.current(id).and_then(|running| running.config.read().unwrap().settings.local_port_range)
+            .or_else(|| self.guests.lock().unwrap().get(id).and_then(|attempt| attempt.local_port_range))
+    }
     pub async fn notify_directory(&self, id: &str, directory: identity::Directory) -> Result<()> {
         let Some(running) = self.current(id) else {
             return Ok(());
@@ -614,7 +619,7 @@ impl Engine {
             })
             .cloned()
     }
-    pub async fn install(self: &Arc<Self>, network: Network) -> Result<()> {
+    pub async fn install(self: &Arc<Self>, mut network: Network) -> Result<()> {
         // A signed snapshot or departure can be queued before a cold stop
         // and applied afterwards. Persisting it must respect the local stop.
         if !network.enabled {
@@ -643,12 +648,8 @@ impl Engine {
                 previous.pair.network == profile.pair.network && previous.member == profile.member,
                 "运行中的本机身份不可替换"
             );
-            self.listen(
-                network.settings.mode()?,
-                &network.settings,
-                !network.settings.existing_only(),
-            )
-            .await?;
+            let mode = network.settings.mode()?.to_owned();
+            self.listen(&mode, &mut network.settings, Some(&old.settings)).await?;
             let changed_member = remote_member(previous) != remote_member(profile);
             if changed_member {
                 let next_peer = remote_member(profile)
@@ -768,12 +769,7 @@ impl Engine {
         let id = network.id.clone();
         let mode = network.settings.mode()?.to_string();
         let listener_started = Instant::now();
-        self.listen(
-            &mode,
-            &network.settings,
-            !network.settings.existing_only(),
-        )
-        .await?;
+        self.listen(&mode, &mut network.settings, None).await?;
         tracing::info!(%mode, adapter_ms = adapter_time.as_millis(),
             listener_ms = listener_started.elapsed().as_millis(),
             setup_ms = setup_started.elapsed().as_millis(), "网络运行实例已就绪");
@@ -915,10 +911,12 @@ impl Engine {
     }
 
     fn sync_gateway(&self, listener: &mut Listener, port: u16, enabled: bool) {
-        if enabled && !listener.ipv4_finished.is_cancelled() && !listener.cancel.is_cancelled() {
+        let ipv4 = !listener.ipv4_finished.is_cancelled();
+        let ipv6 = listener.ipv6.is_some();
+        if enabled && (ipv4 || ipv6) && !listener.cancel.is_cancelled() {
             if listener.gateway.as_ref().is_none_or(|mapping| mapping.finished.is_cancelled()) {
                 listener.gateway = Some(crate::gateway::Mapping::start(
-                    port, &listener.cancel, &self.tracker, self.events.clone(),
+                    port, ipv4, ipv6, &listener.cancel, &self.tracker, self.events.clone(),
                 ));
             }
         } else if let Some(mapping) = &listener.gateway {
@@ -934,7 +932,7 @@ impl Engine {
         let listener = listeners.get_mut(&(mode.to_owned(), port))?;
         self.sync_gateway(listener, port, true);
         if listener.ipv4_finished.is_cancelled() { return None; }
-        let (endpoint, local) = listener.gateway.as_ref()?.endpoint()?;
+        let (endpoint, local) = listener.gateway.as_ref()?.endpoint(false)?;
         if raw_tcp_mode(mode) {
             let controls = self.raw_controls.lock().unwrap();
             let source = controls.get(&(mode.into(), port))?.source.ip();
@@ -1026,10 +1024,42 @@ impl Engine {
     async fn listen(
         self: &Arc<Self>,
         mode: &str,
+        settings: &mut Settings,
+        old: Option<&Settings>,
+    ) -> Result<()> {
+        let _transaction = self.listener_transaction.lock().await;
+        let autonomous = !settings.existing_only();
+        if let Some(range) = settings.local_port_range {
+            let preferred = settings.listen_port;
+            let current = old.filter(|old| old.local_port_range == Some(range) && old.mode().ok() == Some(mode))
+                .map(|old| old.listen_port)
+                .filter(|current| !range.contains(preferred) || *current == preferred);
+            let choices = current.into_iter().chain(range.ports(preferred));
+            for port in choices.filter(|port| *port != settings.source_port) {
+                let key = (mode.to_owned(), port);
+                if !self.listeners.lock().unwrap().contains_key(&key)
+                    && std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err()
+                {
+                    continue;
+                }
+                settings.listen_port = port;
+                match self.listen_selected(mode, settings, autonomous).await {
+                    Err(error) if discovery::stun_address_in_use(&error) => continue,
+                    result => return result,
+                }
+            }
+            settings.listen_port = crate::raw::free_tcp_excluding(&[settings.source_port])?;
+            tracing::warn!(purpose = "listener", port = settings.listen_port, "本地端口区间用尽，使用系统动态端口");
+        }
+        self.listen_selected(mode, settings, autonomous).await
+    }
+
+    async fn listen_selected(
+        self: &Arc<Self>,
+        mode: &str,
         settings: &Settings,
         autonomous: bool,
     ) -> Result<()> {
-        let _transaction = self.listener_transaction.lock().await;
         let port = settings.listen_port;
         let gateway = autonomous && self.gateway_allowed(settings);
         let stun = &settings.tcp_stun;
@@ -1157,6 +1187,10 @@ impl Engine {
         Ok(())
     }
 
+    async fn restore_listener(self: &Arc<Self>, mode: &str, settings: &Settings) -> Result<()> {
+        let _transaction = self.listener_transaction.lock().await;
+        self.listen_selected(mode, settings, !settings.existing_only()).await
+    }
 
 
     async fn try_dial(
@@ -2658,7 +2692,7 @@ impl Engine {
             let prepared = tokio::select! {
                 _ = running.cancel.cancelled() => return false,
                 _ = request.cancelled() => return true,
-                result = raw_reconnect.prepare(base) => result,
+                result = raw_reconnect.prepare(base, network.settings.local_port_range) => result,
             };
             match prepared {
                 Ok(mapped) => endpoint = mapped,
@@ -2967,7 +3001,7 @@ impl Engine {
                             && Arc::ptr_eq(&network, &running.config.read().unwrap())
                         {
                             let mode = network.settings.mode().unwrap();
-                            let restart = engine.listen(mode, &network.settings, !network.settings.existing_only());
+                            let restart = engine.restore_listener(mode, &network.settings);
                             let result = tokio::select! {
                                 _ = running.cancel.cancelled() => Ok(()),
                                 result = restart => result,
@@ -2984,11 +3018,7 @@ impl Engine {
                 }
             } else if restart {
                 if let Err(e) = self
-                    .listen(
-                        mode,
-                        &n.settings,
-                        !n.settings.existing_only(),
-                    )
+                    .restore_listener(mode, &n.settings)
                     .await
                 {
                     running.metrics.write().unwrap().error = format!("接收器恢复失败：{e}");
@@ -3331,13 +3361,14 @@ impl Engine {
         requested_ip: String,
         retained: Option<conwu_core::rejoin::Credential>,
         disable_collision: bool,
+        local_port_range: Option<crate::model::LocalPortRange>,
     ) {
         self.cancel_guest(&id);
         self.guest_states.write().unwrap().insert(id.clone(),json!({"active":true,"owner":false,"state":"正在联系目标主机","code":"","verification":"","candidate":"","peerName":"","expires":unix_seconds()+300,"format":"compact","method":"direct","direct":true}));
         let stop = self.cancel.child_token();
         let finished = CancellationToken::new();
         self.guests.lock().unwrap().insert(id.clone(), GuestAttempt {
-            stop: stop.clone(), finished: finished.clone(), disable_collision, collision_backoff: Arc::default(),
+            stop: stop.clone(), finished: finished.clone(), disable_collision, local_port_range, collision_backoff: Arc::default(),
         });
         let engine = self.clone();
         self.tracker.spawn(async move {
@@ -3878,7 +3909,9 @@ impl Engine {
                     trace.stage("observe_stun");
                     tcp_prediction::diagnostics::RoundLog::new(trace, &self.events)
                 });
-                let observe = || crate::raw::observe_client(self, &code.mode, observers, scoped_mimic && probe.is_none(), stop);
+                let local_port_range = self.guests.lock().unwrap().get(id).and_then(|attempt| attempt.local_port_range);
+                let observe = || crate::raw::observe_client(self, &code.mode, observers, scoped_mimic && probe.is_none(),
+                    local_port_range, stop);
                 let mut observed = if probe.is_some() {
                     retry_pair_step("从机 TCP STUN 观察", discovery::transient_observer, |_| observe()).await?
                 } else {
@@ -4102,7 +4135,7 @@ impl Engine {
                                         let local = observed.local;
                                         let observer = observed.observer;
                                         *observed = retry_pair_step("轮换 Mimic 从机映射", discovery::transient_observer,
-                                            |_| crate::raw::ClientObservation::rotated(local, observer, &used_ports)).await?;
+                                            |_| crate::raw::ClientObservation::rotated(local, observer, &used_ports, local_port_range)).await?;
                                         used_ports.push(observed.local.port());
                                         prepared = observed.prepare_mimic_candidates(self, target.endpoint).await?;
                                         stun_lease = Some(observed.retain_stun().await?);

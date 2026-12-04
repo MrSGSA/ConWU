@@ -121,8 +121,9 @@ impl DirectPaths {
 }
 
 #[derive(Clone, Copy)]
-struct Subnet {
-    ip: IpAddr,
+pub(super) struct Subnet {
+    pub(super) ip: IpAddr,
+    pub(super) index: u32,
     prefix: u8,
 }
 
@@ -149,7 +150,7 @@ impl Subnet {
 }
 
 #[cfg(target_os = "linux")]
-fn local_subnets() -> Vec<Subnet> {
+pub(super) fn local_subnets() -> Vec<Subnet> {
     use std::ptr;
     struct Interfaces(*mut libc::ifaddrs);
     impl Drop for Interfaces {
@@ -189,6 +190,13 @@ fn local_subnets() -> Vec<Subnet> {
         {
             continue;
         }
+        let name = unsafe { std::ffi::CStr::from_ptr(row.ifa_name) }.to_string_lossy();
+        if super::ipv4_route::virtual_interface(&name)
+            || std::path::Path::new("/sys/class/net").join(name.as_ref()).join("tun_flags").exists()
+        {
+            continue;
+        }
+        let index = unsafe { libc::if_nametoindex(row.ifa_name) };
         let Some(ip) = (unsafe { address(row.ifa_addr) }) else {
             continue;
         };
@@ -206,6 +214,7 @@ fn local_subnets() -> Vec<Subnet> {
         if let Some(prefix) = prefix {
             subnets.push(Subnet {
                 ip,
+                index,
                 prefix: prefix as u8,
             });
         }
@@ -214,7 +223,7 @@ fn local_subnets() -> Vec<Subnet> {
 }
 
 #[cfg(windows)]
-fn local_subnets() -> Vec<Subnet> {
+pub(super) fn local_subnets() -> Vec<Subnet> {
     use std::{mem::size_of, ptr};
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
@@ -259,8 +268,20 @@ fn local_subnets() -> Vec<Subnet> {
             const LOOPBACK: u32 = 24;
             const PROPRIETARY_VIRTUAL: u32 = 53;
             const TUNNEL: u32 = 131;
+            let description = [adapter.FriendlyName, adapter.Description].map(|value| {
+                if value.is_null() { return String::new(); }
+                // Both strings belong to the GetAdaptersAddresses buffer.
+                unsafe {
+                    let mut len = 0;
+                    while *value.add(len) != 0 {
+                        len += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(value, len))
+                }
+            });
             if adapter.OperStatus != IfOperStatusUp
                 || matches!(adapter.IfType, LOOPBACK | PROPRIETARY_VIRTUAL | TUNNEL)
+                || description.iter().any(|name| super::ipv4_route::virtual_interface(name))
             {
                 continue;
             }
@@ -289,6 +310,11 @@ fn local_subnets() -> Vec<Subnet> {
                 };
                 subnets.push(Subnet {
                     ip,
+                    index: if ip.is_ipv4() {
+                        unsafe { adapter.Anonymous1.Anonymous.IfIndex }
+                    } else {
+                        adapter.Ipv6IfIndex
+                    },
                     prefix: row.OnLinkPrefixLength,
                 });
             }
@@ -306,6 +332,7 @@ mod tests {
     fn lan_requires_unicast_in_the_actual_subnet() -> anyhow::Result<()> {
         let local = Subnet {
             ip: "10.2.4.17".parse()?,
+            index: 1,
             prefix: 23,
         };
         assert!(local.contains_peer("10.2.5.110".parse()?));
@@ -314,6 +341,7 @@ mod tests {
         }
         let ula = Subnet {
             ip: "fd45:aa::1".parse()?,
+            index: 1,
             prefix: 64,
         };
         assert!(ula.contains_peer("fd45:aa::2".parse()?));

@@ -4,16 +4,67 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use conwu_core::nat_tcp_punch::collision::{NatMappingKind, PortHint};
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::{sync::{LazyLock, Mutex}, time::Duration};
 use tokio::time::{Instant, error::Elapsed, timeout_at};
 
 pub(crate) mod filter;
 mod pools;
+
+#[derive(Default)]
+struct ObserverHealth {
+    rtt: Option<Duration>,
+    cooling_until: Option<Instant>,
+}
+
+static HEALTH: LazyLock<Mutex<HashMap<SocketAddr, ObserverHealth>>> = LazyLock::new(Mutex::default);
+const OBSERVER_COOLDOWN: Duration = Duration::from_secs(300);
+
+pub(super) fn observer_rank(endpoint: SocketAddr) -> (bool, Duration) {
+    HEALTH.lock().unwrap().get(&endpoint)
+        .map(|health| (health.cooling_until.is_some_and(|until| until > Instant::now()),
+            health.rtt.unwrap_or(Duration::from_millis(350))))
+        .unwrap_or((false, Duration::from_millis(350)))
+}
+
+pub(super) fn reset_if_all_cooling(endpoints: impl IntoIterator<Item = SocketAddr>) {
+    let mut table = HEALTH.lock().unwrap();
+    let endpoints: Vec<_> = endpoints.into_iter().collect();
+    let now = Instant::now();
+    if endpoints.iter().all(|endpoint| table.get(endpoint)
+        .and_then(|health| health.cooling_until).is_some_and(|until| until > now))
+    {
+        for endpoint in endpoints {
+            if let Some(health) = table.get_mut(&endpoint) { health.cooling_until = None; }
+        }
+    }
+}
+
+pub(super) fn note_observer(endpoint: SocketAddr, elapsed: Duration, error: Option<&anyhow::Error>) {
+    if error.is_some_and(|error| !matches!(error.downcast_ref::<ObserverTimeout>().map(|e| e.stage),
+        Some(ObserverStage::Connect | ObserverStage::Binding)))
+    {
+        return;
+    }
+    let mut table = HEALTH.lock().unwrap();
+    if table.len() >= 1024 && !table.contains_key(&endpoint)
+        && let Some(old) = table.keys().next().copied()
+    {
+        table.remove(&old);
+    }
+    let health = table.entry(endpoint).or_default();
+    if error.is_none() {
+        health.rtt = Some(health.rtt.map_or(elapsed, |rtt| rtt * 3 / 4 + elapsed / 4));
+        health.cooling_until = None;
+    } else {
+        health.cooling_until = Some(Instant::now() + OBSERVER_COOLDOWN);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Observers {
@@ -234,7 +285,9 @@ impl Report {
         }
     }
 
-    async fn open_primary(&mut self, deadline: Instant) -> Option<(TcpIpv4Route, SocketAddrV4, TcpObservation)> {
+    async fn open_primary(&mut self, deadline: Instant, range: Option<crate::model::LocalPortRange>)
+        -> Option<(TcpIpv4Route, SocketAddrV4, TcpObservation)>
+    {
         let target = self.primary.observer;
         let route = match route_before(target, deadline).await {
             Ok(route) => route,
@@ -243,7 +296,8 @@ impl Report {
                 return None;
             }
         };
-        let primary = match open(SocketAddrV4::new(route.source, 0), target, deadline).await {
+        let port = range.and_then(|range| crate::raw::free_tcp_in(Some(range), &[]).ok()).unwrap_or(0);
+        let primary = match open(SocketAddrV4::new(route.source, port), target, deadline).await {
             Ok(primary) => primary,
             Err(state) => {
                 self.primary.state = state;
@@ -350,9 +404,10 @@ fn observer_failure(error: anyhow::Error) -> State {
 }
 
 async fn open(local: SocketAddrV4, observer: SocketAddrV4, deadline: Instant) -> Result<TcpObservation, State> {
-    let observation = observe_tcp_before(local.into(), observer.into(), Some(deadline))
-        .await
-        .map_err(observer_failure)?;
+    let started = Instant::now();
+    let result = observe_tcp_before(local.into(), observer.into(), Some(deadline)).await;
+    note_observer(observer.into(), started.elapsed(), result.as_ref().err());
+    let observation = result.map_err(observer_failure)?;
     if observation.local.ip() != IpAddr::V4(*local.ip())
         || local.port() != 0 && observation.local.port() != local.port()
     {
@@ -422,7 +477,7 @@ async fn measure(targets: Observers) -> Report {
         report.different_ip = Some(Sample::unavailable(other, State::InvalidObserverPair));
         return report;
     }
-    let Some((route, local, primary)) = report.open_primary(Instant::now() + TCP_OBSERVER_ATTEMPT).await else {
+    let Some((route, local, primary)) = report.open_primary(Instant::now() + TCP_OBSERVER_ATTEMPT, None).await else {
         return report;
     };
     for sample in [&mut report.same_ip, &mut report.different_ip]
@@ -467,6 +522,7 @@ pub(crate) async fn dual_ip_from_stun_list(
     primary: SocketAddrV4,
     servers: &[String],
     deadline: Instant,
+    range: Option<crate::model::LocalPortRange>,
 ) -> Result<Option<DualIpCheck>, Elapsed> {
     // Treat different spellings of the same configured server as one entry.
     let mut seen = HashSet::new();
@@ -491,11 +547,12 @@ pub(crate) async fn dual_ip_from_stun_list(
         .flat_map(stream::iter)
         .filter(move |candidate| std::future::ready(tried.insert(*candidate)))
         .take(8)
+        .fuse()
         .boxed();
     let mut report = Report::new(Observers { primary, same_ip: None, different_ip: None });
     let (first, lease) = tokio::join!(
         timeout_at(deadline, candidates.next()),
-        report.open_primary(deadline.min(Instant::now() + TCP_OBSERVER_ATTEMPT)),
+        report.open_primary(deadline.min(Instant::now() + TCP_OBSERVER_ATTEMPT), range),
     );
     let Some(first) = first? else {
         return Ok(None);
@@ -506,8 +563,23 @@ pub(crate) async fn dual_ip_from_stun_list(
         // Save enough time to recheck A on the same TCP connection after B replies.
         let recheck_budget = TCP_OBSERVER_ATTEMPT.min(deadline.saturating_duration_since(Instant::now()) / 2);
         let alternate_deadline = deadline - recheck_budget;
-        let mut candidate = first;
+        let mut available = vec![first];
         loop {
+            while let Some(Some(next)) = candidates.next().now_or_never() {
+                available.push(next);
+            }
+            if available.iter().all(|candidate| observer_rank((*candidate).into()).0) {
+                // Give in-flight DNS a chance to return a healthy observer.
+                let until = alternate_deadline.min(Instant::now() + Duration::from_millis(150));
+                if let Ok(Some(next)) = timeout_at(until, candidates.next()).await {
+                    available.push(next);
+                    continue;
+                }
+                reset_if_all_cooling(available.iter().copied().map(SocketAddr::V4));
+            }
+            let Some((index, _)) = available.iter().enumerate()
+                .min_by_key(|(_, candidate)| observer_rank((**candidate).into())) else { break; };
+            let candidate = available.swap_remove(index);
             let attempt_end = alternate_deadline.min(Instant::now() + TCP_OBSERVER_ATTEMPT);
             let sample = measure_other(local, candidate, route, attempt_end).await;
             report.different_ip = Some(sample);
@@ -516,10 +588,10 @@ pub(crate) async fn dual_ip_from_stun_list(
                 break;
             }
             if Instant::now() >= alternate_deadline { break; }
-            let Ok(Some(next)) = timeout_at(alternate_deadline, candidates.next()).await else {
-                break;
-            };
-            candidate = next;
+            if available.is_empty() {
+                let Ok(Some(next)) = timeout_at(alternate_deadline, candidates.next()).await else { break; };
+                available.push(next);
+            }
         }
     }
     Ok(report.different_ip.map(|alternate| report.triage(alternate)))
@@ -560,6 +632,26 @@ pub(crate) async fn diagnose(args: &[String]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stun_ranking_smooths_latency_and_retries_after_all_observers_cool() -> Result<()> {
+        let first = "198.51.100.17:54321".parse()?;
+        let second = "203.0.113.17:54321".parse()?;
+        let error = anyhow::Error::from(ObserverTimeout {
+            stage: ObserverStage::Binding, local: "127.0.0.1:50000".parse()?, remote: first,
+        });
+        note_observer(first, Duration::from_millis(100), None);
+        note_observer(first, Duration::from_millis(300), None);
+        assert_eq!(observer_rank(first), (false, Duration::from_millis(150)));
+        note_observer(first, Duration::from_secs(1), Some(&error));
+        reset_if_all_cooling([first, second]);
+        assert!(observer_rank(first) > observer_rank(second));
+        note_observer(second, Duration::from_secs(1), Some(&error));
+        reset_if_all_cooling([first, second]);
+        assert_eq!(observer_rank(first), (false, Duration::from_millis(150)));
+        assert!(!observer_rank(second).0);
+        Ok(())
+    }
 
     fn endpoints(values: &[&str]) -> Result<Observers> {
         Observers::parse(

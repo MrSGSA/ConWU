@@ -51,7 +51,12 @@ pub async fn handover(
 
 /// Open one nonblocking TCP connection from a reserved local address.
 pub async fn connect_bound(local: SocketAddr, peer: SocketAddr, reuse_address: bool) -> io::Result<TcpStream> {
+    connect_bound_on(local, peer, reuse_address, None).await
+}
+
+pub async fn connect_bound_on(local: SocketAddr, peer: SocketAddr, reuse_address: bool, interface: Option<u32>) -> io::Result<TcpStream> {
     let socket = bind_tcp(local, reuse_address)?;
+    super::bind_interface(&socket, local.is_ipv6(), interface)?;
     tokio::net::TcpSocket::from_std_stream(socket.into()).connect(peer).await
 }
 
@@ -61,6 +66,7 @@ pub struct DialOptions {
     pub candidate_interval: Duration,
     pub timeout: Duration,
     pub reuse_address: bool,
+    pub interface: Option<u32>,
 }
 
 impl Default for DialOptions {
@@ -70,6 +76,7 @@ impl Default for DialOptions {
             candidate_interval: Duration::from_millis(15),
             timeout: Duration::from_millis(2500),
             reuse_address: false,
+            interface: None,
         }
     }
 }
@@ -153,7 +160,10 @@ fn dial_on_worker(
             && let Some(port) = ports.next()
         {
             let target = SocketAddr::new(peer_ip, port);
-            match bind_tcp(local, options.reuse_address) {
+            match bind_tcp(local, options.reuse_address).and_then(|socket| {
+                super::bind_interface(&socket, local.is_ipv6(), options.interface)?;
+                Ok(socket)
+            }) {
                 Err(error) => {
                     observe(local, target, "bind_failed", Some(&error));
                     last_error = Some(error);

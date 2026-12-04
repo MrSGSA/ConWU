@@ -45,6 +45,10 @@ impl Device {
                 config.source.port()
             )
         };
+        let filter = match std::env::var("CONWU_OUTBOUND_IF_INDEX").ok().and_then(|value| value.parse::<u32>().ok()) {
+            Some(index) if index != 0 => format!("({filter}) and ifIdx == {index}"),
+            _ => filter,
+        };
         let handle = Arc::new(
             WinDivert::network(&filter, 0, WinDivertFlags::default()).map_err(io::Error::other)?,
         );

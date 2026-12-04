@@ -92,7 +92,7 @@ impl Engine {
             && state[local_key] == path.mapped.to_string() && state[peer_key] == peer.to_string(),
             RawRoundExpired);
         let SocketAddr::V4(target) = peer else { anyhow::bail!("首配角色协商需要 IPv4 对端"); };
-        ensure!(discovery::local_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
+        ensure!(discovery::raw_route(peer)? == IpAddr::V4(*path.local.ip()), "对端与观察器使用不同的出口");
         let id = match side { Participant::Host(id) | Participant::Guest(id, ..) => id };
         let (locally_disabled, backoff) = if guest {
             self.guests.lock().unwrap().get(id)
@@ -110,7 +110,8 @@ impl Engine {
         let session = Session {
             trace: trace.clone(), components: &self.components, client,
             signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
-            plan_hash: Some(plan.hash()?), mapping_kind: None, local_port_hint: None, path, observation, target, stop,
+            plan_hash: Some(plan.hash()?), mapping_kind: None, local_port_hint: None,
+            local_port_range: self.local_port_range(id), path, observation, target, stop,
         };
         let window = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
             .filter(|window| !window.is_zero() && *window <= crate::assistance::prediction_window_limit(state))
@@ -135,7 +136,7 @@ impl Engine {
                 trace.stage("warmup");
                 let (local_mapping, local_hint) = if collision_capable {
                     entry.triage_profile(path, stun_servers, stop, &trace,
-                        state[raw_collision::PORT_HINT_CAPABILITY] == 1).await
+                        state[raw_collision::PORT_HINT_CAPABILITY] == 1, session.local_port_range).await
                 } else {
                     (NatMappingKind::Unknown, None)
                 };
@@ -407,7 +408,7 @@ impl Engine {
                     _ = time::sleep_until(start + collision::EIM_SPRAY_DELAY) => {}
                 }
                 control.track_collision(session.round, idx, sub_round, true, "first_pair", &feedback);
-                let queued = feedback.queue(&control, target, path.local.port(), sub_round, true, 2, peer_hint, stop).await?;
+                let queued = feedback.queue(&control, target, path.local, sub_round, true, 2, peer_hint, session.local_port_range, stop).await?;
                 trace.collision_worker(idx, sub_round, true, queued);
                 match side {
                     Participant::Host(_) => tokio::select! {
@@ -432,7 +433,7 @@ impl Engine {
                         let listener = Arc::new(CollisionListener::new(id, collision));
                         let member_rx = opener.serve_first_pair(self, mode, &running.cancel, &running.raw_reconnect_workers, listener.clone());
                         member_rx.control.track_collision(session.round, idx, sub_round, false, "first_pair", &feedback);
-                        let queued = feedback.queue(&member_rx.control, target, path.local.port(), sub_round, false, 2, None, stop).await?;
+                        let queued = feedback.queue(&member_rx.control, target, path.local, sub_round, false, 2, None, session.local_port_range, stop).await?;
                         trace.collision_worker(idx, sub_round, false, queued);
                         tokio::select! {
                             _ = stop.cancelled() => {}
@@ -448,7 +449,7 @@ impl Engine {
                     }
                     Participant::Guest(_, _, request) => {
                         opener.control.track_collision(session.round, idx, sub_round, false, "first_pair", &feedback);
-                        let queued = feedback.queue(&opener.control, target, path.local.port(), sub_round, false, 2, None, stop).await?;
+                        let queued = feedback.queue(&opener.control, target, path.local, sub_round, false, 2, None, session.local_port_range, stop).await?;
                         trace.collision_worker(idx, sub_round, false, queued);
                         let deadline = subround_end();
                         let mut opener_tried = std::collections::HashSet::new();
@@ -629,7 +630,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
         let probe_stop = CancellationToken::new();
         let guest_finished = CancellationToken::new();
         guest.engine.guests.lock().unwrap().insert(guest_id.clone(), GuestAttempt {
-            stop: probe_stop.clone(), finished: guest_finished.clone(), disable_collision: false, collision_backoff: Arc::default(),
+            stop: probe_stop.clone(), finished: guest_finished.clone(), disable_collision: false, local_port_range: None, collision_backoff: Arc::default(),
         });
         let deadline = time::Instant::now() + raw_collision::ACTIVE_WINDOW;
         let (pipe, ticket, peer) = guest.engine.await_collision_guest_bridge(&mut sprayer, Ipv4Addr::new(198, 51, 100, 1),
@@ -839,7 +840,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         let session = Session {
             trace: Trace::new(round, "first_pair", "guest", "phantun"), components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state: &state, slot: 1, supports_dual: false },
-            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
+            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, local_port_range: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
             observation: &observation, target: "127.0.0.1:43000".parse()?, stop: &stop,
         };
         let plan = SenderPlan { senders: vec![0], local_slot: 1, can_burst: false, role_hint: None, dual: false };
@@ -916,7 +917,7 @@ async fn late_forecast_decline_keeps_the_mapping_declaration_through_candidate_p
             trace: Trace::new(round, "first_pair", "test", "phantun"),
             components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state, slot, supports_dual: true },
-            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None,
+            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None, local_port_range: None,
             path: ObservedPath::new(local, local, observation_endpoint).unwrap(),
             observation: &observation, target: peer, stop: &stop,
         };

@@ -19,7 +19,7 @@ pub(crate) mod direct_paths;
 mod ipv4_route;
 mod stun_lease;
 pub(crate) mod tcp_nat;
-pub(crate) use ipv4_route::tcp_ipv4_route;
+pub(crate) use ipv4_route::{bind_source, physical_route, source_interface, tcp_ipv4_route};
 pub(crate) use stun_lease::{StunLease, StunLeaseLost, StunLeaseStatus};
 
 pub fn validate_service(text: &str) -> Result<()> {
@@ -490,13 +490,19 @@ mod document_tests {
     }
 }
 pub fn local_route(remote: SocketAddr) -> Result<IpAddr> {
-    let socket = std::net::UdpSocket::bind(if remote.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })?;
-    socket.connect(remote)?;
-    Ok(socket.local_addr()?.ip())
+    ipv4_route::local_source(remote)
+}
+
+/// WinDivert follows the kernel route on outbound injection.
+pub(crate) fn raw_route(remote: SocketAddr) -> Result<IpAddr> {
+    #[cfg(windows)]
+    {
+        let source = ipv4_route::system_source(remote)?;
+        source_interface(source)?;
+        Ok(source)
+    }
+    #[cfg(not(windows))]
+    local_route(remote)
 }
 pub fn ipv6_candidate(port: u16) -> Option<SocketAddr> {
     let remote = "[2606:4700:4700::1111]:3478".parse().ok()?;
@@ -634,6 +640,7 @@ async fn observe_tcp_before(
 ) -> Result<TcpObservation> {
     let socket = reusable_tcp_v4()?;
     socket.set_linger(Some(Duration::ZERO))?;
+    bind_source(&socket, local.ip())?;
     socket.bind(&local.into()).with_context(|| format!("绑定 TCP STUN 源端口 {local}"))?;
     let socket: std::net::TcpStream = socket.into();
     let connect = tokio::net::TcpSocket::from_std_stream(socket).connect(remote);
@@ -699,7 +706,11 @@ async fn next_observer_address(
 
         // Another server's first address can use the budget before retrying
         // the remaining addresses from an already tried server.
-        let observer = ready.iter_mut().min_by_key(|observer| observer.next)?;
+        tcp_nat::reset_if_all_cooling(ready.iter().map(|observer| observer.addresses[observer.next]));
+        let observer = ready.iter_mut().min_by_key(|observer| {
+            let (cooling, rtt) = tcp_nat::observer_rank(observer.addresses[observer.next]);
+            (cooling, observer.next, rtt)
+        })?;
         let address = observer.addresses[observer.next];
         observer.next += 1;
         return Some((observer.index, address));
@@ -984,7 +995,10 @@ async fn observe_tcp_impl(
             continue;
         }
         let budget = std::cmp::min(deadline, tokio::time::Instant::now() + TCP_OBSERVER_ATTEMPT);
-        let mut result = match observe_tcp_endpoint(port, remote, engine, mode, budget).await {
+        let started = tokio::time::Instant::now();
+        let observed = observe_tcp_endpoint(port, remote, engine, mode, budget).await;
+        tcp_nat::note_observer(remote, started.elapsed(), observed.as_ref().err());
+        let mut result = match observed {
             Ok(result) => result,
             Err(error) if stun_address_in_use(&error) => {
                 occupied = Some(error);
