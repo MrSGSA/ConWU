@@ -82,6 +82,7 @@ pub(super) struct PeerPresence {
     direct_paths: Option<DirectPaths>,
     gateway: Option<SocketAddr>,
     expires: i64,
+    pub(super) prewarm: Option<Uuid>,
 }
 
 impl PeerPresence {
@@ -103,8 +104,10 @@ impl PeerPresence {
             });
         let gateway = announcement.gateway_endpoint.and_then(|text| text.parse::<SocketAddr>().ok())
             .filter(|endpoint| endpoint.is_ipv4() && crate::discovery::public(endpoint.ip()));
+        let prewarm = announcement.traversal.as_ref().and_then(|value| value["Prewarm"].as_str()?.parse::<Uuid>().ok())
+            .filter(|id| !id.is_nil() && announcement.expires > conwu_core::unix_seconds());
         Some(Self { revision: envelope.revision, device: peer.device, boot: announcement.boot_id,
-            endpoints, paused: announcement.connection_paused, direct_paths, gateway, expires: announcement.expires })
+            endpoints, paused: announcement.connection_paused, direct_paths, gateway, expires: announcement.expires, prewarm })
     }
 }
 
@@ -190,10 +193,11 @@ impl Reconnect {
         let preserve = self.collision_peer_boot.is_some() && self.collision_peer_boot == next.boot
             && !next.paused && self.peer.as_ref().is_none_or(|peer| peer.device == next.device && !peer.paused)
             && !restarted;
+        let new_prewarm = next.prewarm.is_some() && self.peer.as_ref().is_none_or(|peer| peer.prewarm != next.prewarm);
         self.peer = Some(next);
         if restarted { self.reflexive = None; }
         if changed && !preserve { self.reset(); }
-        (changed, restarted)
+        (changed || new_prewarm, restarted)
     }
 
     pub(super) fn update_fallback(&mut self, endpoints: &[SocketAddr], boot: Option<Uuid>) -> bool {
@@ -423,7 +427,7 @@ mod tests {
     fn presence(revision: i64, boot: Uuid, port: u16) -> PeerPresence {
         PeerPresence { revision, device: "peer".into(), boot: Some(boot),
             endpoints: vec![SocketAddr::from(([127,0,0,1], port))], paused: false,
-            direct_paths: None, gateway: None, expires: conwu_core::unix_seconds() + 120 }
+            direct_paths: None, gateway: None, expires: conwu_core::unix_seconds() + 120, prewarm: None }
     }
 
     #[test]

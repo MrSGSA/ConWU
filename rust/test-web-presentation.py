@@ -521,12 +521,10 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         joined = page.locator('#joined-networks .network-entry').first
         disconnect = joined.get_by_role('button', name='断开连接', exact=True)
         disconnect.click()
-        assert page.locator('#confirm-dialog').is_hidden()
-        reconnect = joined.get_by_role('button', name='重新连接', exact=True)
         page.wait_for_function("() => !busy && !!document.querySelector('#joined-networks [data-ui-action=reconnect-network]')")
-        reconnect.click()
+        joined.get_by_role('button', name='重新连接', exact=True).click()
         page.wait_for_function("() => !busy && !!document.querySelector('#joined-networks [data-ui-action=disconnect-network]')")
-        assert decisions.count('disconnect') == decisions.count('reconnect') == 1
+        assert decisions == ['disconnect', 'reconnect']
 
         owner = copy.deepcopy(original_status['networks'][0])
         owner.update(id=uuid.uuid4().hex, name='本机创建的测试网络')

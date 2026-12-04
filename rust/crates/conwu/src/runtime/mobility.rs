@@ -1,0 +1,479 @@
+use super::{Event, Peer, Running};
+use conwu_core::{identity::Profile, link};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+const DRAIN: Duration = Duration::from_millis(750);
+const WARMUP_WINDOW: Duration = Duration::from_secs(102);
+const WARMUP_RETRY: Duration = Duration::from_secs(30);
+const HANDOFF_ACK: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Fingerprint {
+    pub interface: u32,
+    pub gateway: Option<Ipv4Addr>,
+    pub local: Ipv4Addr,
+    pub public: Ipv4Addr,
+}
+
+struct Warmup {
+    id: Uuid,
+    reason: &'static str,
+    previous: String,
+    began: Instant,
+    candidate: Option<String>,
+    committed: Option<Instant>,
+    confirmed: Option<Instant>,
+    direct_attempted: bool,
+}
+
+pub(super) struct Mobility {
+    fingerprint: Option<Fingerprint>,
+    edm: bool,
+    tighter: HashMap<Fingerprint, u8>,
+    warmup: Option<Warmup>,
+    last_remote: Option<Uuid>,
+    cooldown: Instant,
+    last_data: Instant,
+}
+
+impl Default for Mobility {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            fingerprint: None,
+            edm: false,
+            tighter: HashMap::new(),
+            warmup: None,
+            last_remote: None,
+            cooldown: now,
+            last_data: now,
+        }
+    }
+}
+
+impl Mobility {
+    pub(super) fn observed(&mut self, fingerprint: Fingerprint, edm: bool) {
+        self.fingerprint = Some(fingerprint);
+        self.edm = edm;
+    }
+
+    pub(super) fn interval(&self, mode: &str, path: Option<&str>) -> Duration {
+        let base = if self.edm && path != Some("lan") && path != Some("ipv6") {
+            12
+        } else {
+            20
+        };
+        // Mimic uses a 15 second idle boundary when accepting replacement SYNs.
+        let base = if mode == "mimic" { base.min(12) } else { base };
+        let reduction = self
+            .fingerprint
+            .and_then(|key| self.tighter.get(&key))
+            .copied()
+            .unwrap_or(0);
+        Duration::from_secs((base - i64::from(reduction) * 4).max(5) as u64)
+    }
+
+    pub(super) fn data(&mut self) {
+        self.last_data = Instant::now();
+    }
+
+    pub(super) fn idle_disconnected(&mut self, interval: Duration) -> bool {
+        let Some(key) = self.fingerprint else {
+            return false;
+        };
+        if self.last_data.elapsed() < interval {
+            return false;
+        }
+        if self.tighter.len() >= 32
+            && !self.tighter.contains_key(&key)
+            && let Some(old) = self.tighter.keys().next().copied()
+        {
+            self.tighter.remove(&old);
+        }
+        let level = self.tighter.entry(key).or_default();
+        let raised = *level < 3;
+        *level = (*level + 1).min(3);
+        raised
+    }
+
+    pub(super) fn goal(&self) -> Option<(Uuid, Instant)> {
+        self.warmup
+            .as_ref()
+            .filter(|warmup| warmup.confirmed.is_none() && warmup.began.elapsed() < WARMUP_WINDOW)
+            .map(|warmup| (warmup.id, warmup.began))
+    }
+
+    pub(super) fn try_direct_prewarm(&mut self) -> Option<Instant> {
+        let warm = self.warmup.as_mut().filter(|warm| {
+            warm.confirmed.is_none()
+                && warm.began.elapsed() < WARMUP_WINDOW
+                && !warm.direct_attempted
+        })?;
+        warm.direct_attempted = true;
+        Some(warm.began)
+    }
+
+    fn start(&mut self, id: Uuid, previous: String, reason: &'static str, remote: bool) -> bool {
+        if remote {
+            if self.last_remote == Some(id) {
+                return false;
+            }
+            self.last_remote = Some(id);
+        }
+        if !remote && (Instant::now() < self.cooldown || self.warmup.is_some()) {
+            return false;
+        }
+        if self
+            .warmup
+            .as_ref()
+            .is_some_and(|warm| warm.id <= id || warm.committed.is_some())
+        {
+            return false;
+        }
+        self.warmup = Some(Warmup {
+            id,
+            previous,
+            reason,
+            began: Instant::now(),
+            candidate: None,
+            committed: None,
+            confirmed: None,
+            direct_attempted: false,
+        });
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Message {
+    Prepare,
+    Select,
+    Ready,
+    Commit,
+    Committed,
+}
+
+impl Message {
+    fn decode(bytes: &[u8]) -> Option<(Self, Uuid)> {
+        let values: &[u8; 21] = bytes.try_into().ok()?;
+        if &values[..4] != b"CWH1" {
+            return None;
+        }
+        let kind = match values[4] {
+            0 => Self::Prepare,
+            1 => Self::Select,
+            2 => Self::Ready,
+            3 => Self::Commit,
+            4 => Self::Committed,
+            _ => return None,
+        };
+        let id = Uuid::from_bytes(values[5..].try_into().ok()?);
+        (!id.is_nil()).then_some((kind, id))
+    }
+
+    fn send(self, peer: &mut Peer, profile: &Profile, route: &str, id: Uuid) {
+        let Some(route) = peer
+            .routes
+            .get(route)
+            .filter(|route| route.verified && !route.cancel.is_cancelled())
+        else {
+            return;
+        };
+        let mut bytes = [0; 21];
+        bytes[..4].copy_from_slice(b"CWH1");
+        bytes[4] = self as u8;
+        bytes[5..].copy_from_slice(id.as_bytes());
+        if let Ok(Some(frame)) = peer.link.control(&bytes)
+            && let Ok(frame) = link::wrap(&profile.pair.network, &frame)
+        {
+            let _ = route.tx.try_send(frame);
+        }
+    }
+}
+
+fn initiator(profile: &Profile) -> bool {
+    super::remote_member(profile).is_some_and(|peer| profile.member.slot < peer.slot)
+}
+
+fn record(events: &mpsc::Sender<Event>, network: &str, warm: &Warmup, status: &str) {
+    let _ = events.try_send(Event::PathDiagnostic(json!({"event":"path_prewarm","network_id":network,
+        "attempt":warm.id,"reason":warm.reason,"status":status,"elapsed_ms":warm.began.elapsed().as_millis(),
+        "carrier":warm.candidate})));
+}
+
+fn available(peer: &Peer, route: &str) -> bool {
+    peer.routes
+        .get(route)
+        .is_some_and(|route| route.verified && !route.cancel.is_cancelled())
+}
+
+pub(super) struct RouteDrain {
+    previous: String,
+    replacement: String,
+    deadline: Instant,
+}
+
+fn switch_route(peer: &mut Peer, warm: &mut Warmup, replacement: &str) {
+    let now = Instant::now();
+    warm.confirmed = Some(now);
+    peer.chosen = Some(replacement.into());
+    peer.drain = Some(RouteDrain {
+        previous: warm.previous.clone(),
+        replacement: replacement.into(),
+        deadline: now + DRAIN,
+    });
+}
+
+pub(super) fn finish_drain(peer: &mut Peer) {
+    if peer
+        .drain
+        .as_ref()
+        .is_some_and(|drain| drain.deadline <= Instant::now())
+        && let Some(drain) = peer.drain.take()
+        && peer.chosen.as_deref() == Some(drain.replacement.as_str())
+        && available(peer, &drain.replacement)
+        && let Some(old) = peer.routes.get(&drain.previous)
+    {
+        old.cancel.cancel();
+    }
+}
+
+impl Running {
+    pub(super) fn accept_peer_prewarm(&self, id: Uuid, events: &mpsc::Sender<Event>) {
+        let network = self.config.read().unwrap().clone();
+        if network.paused || !network.enabled || self.pair_delivery_pending() {
+            return;
+        }
+        let mut guard = self.peer.lock().unwrap();
+        let Some(peer) = guard.as_mut() else {
+            return;
+        };
+        let Some(old) = peer.chosen.clone().filter(|route| available(peer, route)) else {
+            return;
+        };
+        let mut mobility = self.mobility.lock().unwrap();
+        if mobility.start(id, old, "peer_requested", true) {
+            record(
+                events,
+                &network.id,
+                mobility.warmup.as_ref().unwrap(),
+                "started",
+            );
+            self.reconnect.lock().unwrap().reset();
+            self.refresh.notify_one();
+        }
+    }
+
+    pub(super) fn request_prewarm(&self, reason: &'static str, events: &mpsc::Sender<Event>) {
+        let network = self.config.read().unwrap().clone();
+        if network.paused || !network.enabled || self.pair_delivery_pending() {
+            return;
+        }
+        let Some(profile) = &network.profile else {
+            return;
+        };
+        let mut guard = self.peer.lock().unwrap();
+        let Some(peer) = guard.as_mut() else {
+            return;
+        };
+        self.request_prewarm_on(peer, profile, &network.id, reason, events);
+    }
+
+    pub(super) fn request_prewarm_on(
+        &self,
+        peer: &mut Peer,
+        profile: &Profile,
+        network: &str,
+        reason: &'static str,
+        events: &mpsc::Sender<Event>,
+    ) {
+        let Some(prior) = peer.chosen.clone().filter(|route| available(peer, route)) else {
+            return;
+        };
+        let mut mobility = self.mobility.lock().unwrap();
+        let id = Uuid::new_v4();
+        if mobility.start(id, prior.clone(), reason, false) {
+            record(
+                events,
+                network,
+                mobility.warmup.as_ref().unwrap(),
+                "started",
+            );
+            Message::Prepare.send(peer, profile, &prior, id);
+            self.reconnect.lock().unwrap().reset();
+            self.refresh.notify_one();
+        }
+    }
+
+    pub(super) fn warmup_control(
+        &self,
+        peer: &mut Peer,
+        profile: &Profile,
+        network: &str,
+        route: &str,
+        data: &[u8],
+        events: &mpsc::Sender<Event>,
+    ) -> bool {
+        let Some((message, id)) = Message::decode(data) else {
+            return false;
+        };
+        if !available(peer, route) {
+            return true;
+        }
+        let mut mobility = self.mobility.lock().unwrap();
+        if message == Message::Prepare {
+            if peer.chosen.as_deref() == Some(route)
+                && mobility.start(id, route.into(), "peer_requested", true)
+            {
+                record(
+                    events,
+                    network,
+                    mobility.warmup.as_ref().unwrap(),
+                    "started",
+                );
+                self.reconnect.lock().unwrap().reset();
+                self.refresh.notify_one();
+            }
+            return true;
+        }
+        let Some(warm) = mobility.warmup.as_mut().filter(|warm| {
+            warm.id == id
+                && warm.previous != route
+                && peer
+                    .routes
+                    .get(route)
+                    .is_some_and(|route| route.opened >= warm.began)
+        }) else {
+            return true;
+        };
+        let leader = initiator(profile);
+        match message {
+            Message::Select if !leader && warm.committed.is_none() => {
+                warm.candidate = Some(route.into());
+                Message::Ready.send(peer, profile, route, id);
+            }
+            Message::Ready if leader && warm.candidate.as_deref() == Some(route) => {
+                if warm.committed.is_none() {
+                    warm.committed = Some(Instant::now());
+                }
+                Message::Commit.send(peer, profile, route, id);
+            }
+            Message::Commit if !leader && warm.candidate.as_deref() == Some(route) => {
+                Message::Committed.send(peer, profile, route, id);
+                if warm.confirmed.is_none() {
+                    warm.committed = Some(Instant::now());
+                    switch_route(peer, warm, route);
+                    record(events, network, warm, "switched");
+                }
+            }
+            Message::Committed
+                if leader
+                    && warm.candidate.as_deref() == Some(route)
+                    && warm.committed.is_some()
+                    && warm.confirmed.is_none() =>
+            {
+                switch_route(peer, warm, route);
+                record(events, network, warm, "switched");
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn service_prewarm(
+        &self,
+        peer: &mut Peer,
+        profile: &Profile,
+        network: &str,
+        events: &mpsc::Sender<Event>,
+    ) {
+        let mut mobility = self.mobility.lock().unwrap();
+        let Some(warm) = mobility.warmup.as_mut() else {
+            return;
+        };
+        let selected = warm
+            .candidate
+            .as_deref()
+            .filter(|route| available(peer, route));
+        if warm.committed.is_some() && selected.is_none()
+            || warm.confirmed.is_none()
+                && (warm.began.elapsed() >= WARMUP_WINDOW
+                    || warm.committed.is_some_and(|at| at.elapsed() >= HANDOFF_ACK))
+        {
+            if available(peer, &warm.previous) {
+                peer.chosen = Some(warm.previous.clone());
+            }
+            if let Some(route) = selected.and_then(|id| peer.routes.get(id)) {
+                route.cancel.cancel();
+            }
+            record(events, network, warm, "failed");
+            mobility.warmup = None;
+            mobility.cooldown = Instant::now() + WARMUP_RETRY;
+            return;
+        }
+        if let Some(confirmed) = warm.confirmed {
+            if confirmed.elapsed() >= HANDOFF_ACK {
+                mobility.warmup = None;
+                mobility.cooldown = Instant::now() + WARMUP_RETRY;
+            }
+            return;
+        }
+        if let Some(route) = selected.filter(|_| warm.committed.is_some()) {
+            Message::Commit.send(peer, profile, route, warm.id);
+            return;
+        }
+        Message::Prepare.send(peer, profile, &warm.previous, warm.id);
+        if initiator(profile) {
+            if selected.is_none() {
+                warm.candidate = peer
+                    .routes
+                    .iter()
+                    .find(|(id, route)| {
+                        **id != warm.previous
+                            && route.opened >= warm.began
+                            && route.verified
+                            && !route.cancel.is_cancelled()
+                    })
+                    .map(|(id, _)| id.clone());
+            }
+            if let Some(route) = &warm.candidate {
+                Message::Select.send(peer, profile, route, warm.id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_failures_tighten_only_the_current_fingerprint() {
+    let base = Fingerprint {
+        interface: 2,
+        gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
+        local: Ipv4Addr::new(10, 0, 0, 4),
+        public: Ipv4Addr::new(198, 51, 100, 8),
+    };
+    let hotspot = Fingerprint {
+        interface: 3,
+        ..base
+    };
+    let mut state = Mobility::default();
+    state.observed(base, false);
+    assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(20));
+    state.observed(hotspot, true);
+    assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(12));
+    assert!(!state.idle_disconnected(Duration::from_secs(12)));
+    state.last_data -= Duration::from_secs(20);
+    assert!(state.idle_disconnected(Duration::from_secs(12)));
+    assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(8));
+    state.observed(base, false);
+    assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(20));
+    state.observed(hotspot, true);
+    assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(8));
+}

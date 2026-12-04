@@ -191,7 +191,7 @@ async fn native_first_pair_retries_the_same_role_declaration() -> Result<()> {
     let signal = Signal::Room { state: &state, slot: 0, supports_dual: false };
     let session = Session {
         trace: Trace::new(round, "first_pair", "host", "tcp"), components: std::path::Path::new("."),
-        client: &client, signal, round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, stop: &stop,
+        client: &client, signal, round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None, stop: &stop,
         path: ObservedPath { local, mapped: local, observer: SocketAddrV4::new(LOCAL, 3478) },
         observation: &observation, target,
     };
@@ -678,6 +678,99 @@ fn coordinated_config(running: &Running, service: &str) -> Arc<Network> {
 }
 
 #[tokio::test]
+async fn prewarm_keeps_the_old_path_until_the_new_route_is_mutually_authenticated() -> Result<()> {
+    for lanes in [false, true] {
+        let host = crate::tests::app().await?;
+        let guest = crate::tests::app().await?;
+        let mut a_profile = Profile::create("tcp")?;
+        let b_profile = Profile::import(&a_profile.issue(None)?.export()?)?;
+        let a = install_peer_with_listener(&host, a_profile.clone(), true, "tcp").await?;
+        let b = install_peer_with_listener(&guest, b_profile.clone(), false, "tcp").await?;
+        for running in [&a, &b] {
+            Arc::make_mut(&mut running.config.write().unwrap()).settings.stream_flow_lanes = lanes;
+        }
+        let b_listen = SocketAddr::from((LOCAL, b.config.read().unwrap().settings.listen_port));
+        let a_id = a.config.read().unwrap().id.clone();
+        let endpoint: SocketAddr = "203.0.113.45:44123".parse()?;
+        let pipe = transport::connect(b_listen, &a.cancel).await?;
+        host.engine.tracker.spawn(host.engine.clone().serve(pipe, "tcp".into(), endpoint, Some(a_id)));
+        let deadline = time::Instant::now() + TEST_WAIT;
+        assert!(wait_for_member_link(&a, deadline, Some(endpoint)).await);
+        assert!(wait_for_member_link(&b, deadline, None).await);
+        assert_eq!(a.reconnect.lock().unwrap().reflexive_endpoint(), Some(endpoint));
+        let active = |running: &Running| {
+            let guard = running.peer.lock().unwrap();
+            let peer = guard.as_ref().unwrap();
+            let id = peer.chosen.as_ref().unwrap();
+            (id.clone(), peer.routes[id].cancel.clone())
+        };
+        let (a_old, a_cancel) = active(&a);
+        let (b_old, b_cancel) = active(&b);
+        a.request_prewarm("fixture_link_changed", &host.engine.events);
+        let began = a.mobility.lock().unwrap().goal().context("主机预热未启动")?.1;
+        time::timeout(TEST_WAIT, async {
+            loop {
+                if b.mobility.lock().unwrap().goal().is_some() { break; }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await?;
+        assert!(!member_link_verified_since(&a, None, Some(began)));
+
+        // A TCP handshake without an authenticated ConWU member never displaces the live route.
+        let invalid_listener = TcpListener::bind((LOCAL, 0)).await?;
+        let invalid_endpoint = invalid_listener.local_addr()?;
+        let request = CancellationToken::new();
+        let (failed, _) = tokio::join!(
+            host.engine.dial_replacement(&a, "tcp", invalid_endpoint, began, &request),
+            async {
+                let (foreign, _) = invalid_listener.accept().await?;
+                drop(foreign);
+                Ok::<_, anyhow::Error>(())
+            },
+        );
+        assert!(!failed?);
+        assert_eq!(active(&a).0, a_old);
+        assert_eq!(active(&b).0, b_old);
+        assert!(!a_cancel.is_cancelled() && !b_cancel.is_cancelled());
+
+        let send = async {
+            for marker in 1..=20 {
+                let packet = crate::tests::packet(a_profile.local_ip()?, b_profile.local_ip()?, marker);
+                a.memory.as_ref().unwrap().inject(packet.clone())?;
+                let delivered = time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let packets = b.memory.as_ref().unwrap().drain();
+                        if !packets.is_empty() { return packets; }
+                        time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await?;
+                assert_eq!(delivered, [packet]);
+                time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let new_path = async {
+            assert!(host.engine.dial_replacement(&a, "tcp", b_listen, began, &request).await?);
+            time::timeout(TEST_WAIT, async {
+                loop {
+                    if active(&a).0 != a_old && active(&b).0 != b_old { break; }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            assert!(!a_cancel.is_cancelled() && !b_cancel.is_cancelled());
+            time::timeout(Duration::from_millis(1100), async {
+                tokio::join!(a_cancel.cancelled(), b_cancel.cancelled());
+            }).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(send, new_path)?;
+        host.engine.shutdown().await?;
+        guest.engine.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn first_managed_watch_waits_for_the_directory_and_local_publication() -> Result<()> {
     use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::{get, post, put}};
     use conwu_core::{identity::Directory, metadata::{Envelope, Snapshot}};
@@ -914,7 +1007,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
-        mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false,
+        mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None,
         path: a_path,
         observation: &sender_observation,
         target: b_mapped,
@@ -931,7 +1024,7 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
         },
         round,
         plan_hash: None,
-        mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false,
+        mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None,
         path: b_path,
         observation: &receiver_observation,
         target: a_mapped,
@@ -1076,6 +1169,29 @@ async fn egress_changes_isolate_and_reuse_the_cached_nat_profile() -> Result<()>
     assert!(original.retired.is_cancelled());
     assert!(Arc::ptr_eq(&original.data, &returned.data));
     assert_eq!(returned.profile.lock().await.as_ref().unwrap().samples, 6);
+    Ok(())
+}
+
+#[tokio::test]
+async fn link_change_retires_both_leases_using_the_same_observer() -> Result<()> {
+    let cache = Cache::default();
+    let first = ObservedPath {
+        local: SocketAddrV4::new(LOCAL, 45000),
+        mapped: "198.51.100.10:43000".parse()?,
+        observer: SocketAddrV4::new(LOCAL, 3478),
+    };
+    let second = ObservedPath {
+        local: SocketAddrV4::new(LOCAL, 45001),
+        mapped: "198.51.100.10:43001".parse()?,
+        ..first
+    };
+    let current = Egress::read(first).await?;
+    let retired = cache.entry(Egress { interface: 3, ..current });
+    assert!(cache.link_changed(first.addresses(), false).await);
+    assert!(retired.retired.is_cancelled());
+    assert!(cache.link_changed(second.addresses(), false).await);
+    cache.entry(current);
+    assert!(!cache.link_changed(second.addresses(), false).await);
     Ok(())
 }
 

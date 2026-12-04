@@ -30,6 +30,8 @@ mod candidates;
 mod tcp_prediction;
 mod reconnect;
 mod direct_paths;
+mod link_monitor;
+mod mobility;
 pub(crate) mod pair_delivery;
 
 use pair_delivery::{CollisionListener, CollisionPath, PairRoom, PendingDelivery, RpcLog, reply_status};
@@ -335,6 +337,10 @@ struct Route {
     verified: bool,
     seen: Instant,
     challenged: Instant,
+    opened: Instant,
+    missed_pongs: u8,
+    slow_pongs: u8,
+    baseline_rtt_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +414,7 @@ struct Peer {
     link: Link,
     routes: BTreeMap<String, Route>,
     chosen: Option<String>,
+    drain: Option<mobility::RouteDrain>,
     assembly: Option<conwu_core::metadata::Assembly>,
     projection: Option<crate::projection::Advertisement>,
     sunshine: Option<crate::projection::Advertisement>,
@@ -438,9 +445,11 @@ pub struct Running {
     discovery_finished: CancellationToken,
     managed_finished: CancellationToken,
     refresh: tokio::sync::Notify,
+    mobility: Mutex<mobility::Mobility>,
     pub(crate) boot: uuid::Uuid,
     peer_state: Mutex<Option<conwu_core::rendezvous::State>>,
     observed_tcp: RwLock<Option<discovery::TcpAddresses>>,
+    invalidate_stun: std::sync::atomic::AtomicBool,
     tcp_observation: tokio::sync::Mutex<Option<discovery::TcpObservation>>,
     reconnect: Mutex<reconnect::Reconnect>,
     raw_reconnect_workers: TaskTracker,
@@ -505,6 +514,7 @@ pub struct Engine {
     listeners: Mutex<HashMap<(String, u16), Listener>>,
     listener_retries: Mutex<HashMap<(String, u16), reconnect::ListenerRetry>>,
     listener_transaction: tokio::sync::Mutex<()>,
+    link_monitor: std::sync::OnceLock<()>,
     pub guest_states: RwLock<HashMap<String, Value>>,
     guests: Mutex<HashMap<String, GuestAttempt>>,
     pub identity: TlsIdentity,
@@ -539,6 +549,7 @@ impl Engine {
             listeners: Mutex::new(HashMap::new()),
             listener_retries: Mutex::new(HashMap::new()),
             listener_transaction: tokio::sync::Mutex::new(()),
+            link_monitor: std::sync::OnceLock::new(),
             guest_states: RwLock::new(HashMap::new()),
             guests: Mutex::new(HashMap::new()),
             identity,
@@ -659,6 +670,7 @@ impl Engine {
                             link: Link::new(profile.member.slot, m.slot, *profile.shared_key(&m)?)?,
                             routes: BTreeMap::new(),
                             chosen: None,
+                            drain: None,
                             assembly: None,
                             projection: None,
                             sunshine: None,
@@ -749,6 +761,7 @@ impl Engine {
                     link: Link::new(profile.member.slot, m.slot, *profile.shared_key(m)?)?,
                     routes: BTreeMap::new(),
                     chosen: None,
+                    drain: None,
                     assembly: None,
                     projection: None,
                     sunshine: None,
@@ -786,9 +799,11 @@ impl Engine {
             discovery_finished: CancellationToken::new(),
             managed_finished: CancellationToken::new(),
             refresh: tokio::sync::Notify::new(),
+            mobility: Mutex::default(),
             boot: uuid::Uuid::new_v4(),
             peer_state: Mutex::new(None),
             observed_tcp: RwLock::new(None),
+            invalidate_stun: std::sync::atomic::AtomicBool::new(false),
             tcp_observation: tokio::sync::Mutex::new(None),
             reconnect: Mutex::default(),
             raw_reconnect_workers: TaskTracker::new(),
@@ -805,6 +820,11 @@ impl Engine {
             cancel: self.cancel.child_token(),
         });
         self.networks.write().unwrap().insert(id, running.clone());
+        if !self.memory {
+            self.link_monitor.get_or_init(|| {
+                self.tracker.spawn(link_monitor::monitor(self.clone()));
+            });
+        }
         let engine = self.clone();
         let run = running.clone();
         self.tracker.spawn(async move {
@@ -949,6 +969,37 @@ impl Engine {
             }
         }
     }
+    pub(crate) fn gateway_lease_warning(&self, port: u16) {
+        let networks: Vec<_> = self.networks.read().unwrap().values().cloned().collect();
+        for running in networks {
+            if running.config.read().unwrap().settings.listen_port == port {
+                running.request_prewarm("gateway_lease_renew_failed", &self.events);
+            }
+        }
+    }
+
+    async fn physical_link_changed(&self, resumed: bool) {
+        let networks: Vec<_> = self.networks.read().unwrap().values().cloned().collect();
+        let reason = if resumed { "system_resumed" } else { "physical_route_changed" };
+        for running in networks {
+            if running.cancel.is_cancelled() || running.pair_delivery_pending() { continue; }
+            let observed = *running.observed_tcp.read().unwrap();
+            if let Some(observed) = observed
+                && !self.tcp_prediction.link_changed(observed, resumed).await
+            {
+                continue;
+            }
+            running.reconnect.lock().unwrap().reset();
+            *running.observed_tcp.write().unwrap() = None;
+            running.invalidate_stun.store(true, std::sync::atomic::Ordering::Release);
+            if let Ok(mut lease) = running.tcp_observation.try_lock() { lease.take(); }
+            self.wake_listener_retry(&running);
+            running.request_prewarm(reason, &self.events);
+            running.refresh.notify_one();
+            let _ = self.events.try_send(Event::PathDiagnostic(json!({"event":"link_changed",
+                "network_id":running.config.read().unwrap().id,"reason":reason})));
+        }
+    }
     pub fn cancel_guest(&self, id: &str) {
         let mut guests = self.guests.lock().unwrap();
         if let Some(attempt) = guests.remove(id) {
@@ -966,6 +1017,7 @@ impl Engine {
 
     pub(crate) fn note_peer_snapshot(&self, running: &Running, profile: &Profile, snapshot: &conwu_core::metadata::Snapshot) {
         let Some(presence) = reconnect::PeerPresence::read(profile, snapshot) else { return };
+        let prewarm = presence.prewarm;
         let (changed, retire_routes) = {
             let mut reconnect = running.reconnect.lock().unwrap();
             let (changed, restarted) = reconnect.update_peer(presence);
@@ -990,6 +1042,7 @@ impl Engine {
             self.wake_listener_retry(running);
             running.refresh.notify_one();
         }
+        if changed && let Some(prewarm) = prewarm { running.accept_peer_prewarm(prewarm, &self.events); }
     }
     fn wake_listener_retry(&self, running: &Running) {
         let network = running.config.read().unwrap();
@@ -1404,7 +1457,12 @@ impl Engine {
                     running.pair_delivery.lock().unwrap().as_ref()
                         .is_some_and(|pending| pending.carrier == route && pending.active())
                 });
-                let idle_limit = if pending_delivery { PAIR_DELIVERY_IDLE } else { Duration::from_secs(18) };
+                let verified = accepted.iter().any(|id| self.current(id).is_some_and(|running| {
+                    running.peer.lock().unwrap().as_ref().and_then(|peer| peer.routes.get(&route))
+                        .is_some_and(|route| route.verified && !route.cancel.is_cancelled())
+                }));
+                let idle_limit = if pending_delivery { PAIR_DELIVERY_IDLE }
+                    else if verified { Duration::from_secs(68) } else { Duration::from_secs(18) };
                 if last_valid.elapsed() >= idle_limit {
                     break;
                 }
@@ -1521,7 +1579,8 @@ impl Engine {
                 if let Some(peer) = running.peer.lock().unwrap().as_mut() {
                     if let Some(route) = peer.routes.remove(&route) { route.cancel.cancel(); }
                     if peer.chosen.as_ref() == Some(&route) {
-                        peer.chosen = None;
+                        peer.chosen = peer.routes.iter().find(|(_, route)| route.verified && !route.cancel.is_cancelled())
+                            .map(|(id, _)| id.clone());
                     }
                 }
             }
@@ -1575,6 +1634,10 @@ impl Engine {
             verified: false,
             seen: Instant::now(),
             challenged: Instant::now() - Duration::from_secs(6),
+            opened: Instant::now(),
+            missed_pongs: 0,
+            slow_pongs: 0,
+            baseline_rtt_ms: None,
         };
         if let Ok(hello) = peer.link.hello() {
             let _ = route
@@ -1930,6 +1993,7 @@ impl Engine {
         -> Result<discovery::TcpAddresses>
     {
         let mut current = running.tcp_observation.lock().await;
+        if running.invalidate_stun.swap(false, std::sync::atomic::Ordering::AcqRel) { current.take(); }
         ensure!(Arc::ptr_eq(network, &running.config.read().unwrap()), "网络设置已改变，请重新生成直连码");
         let port = network.settings.listen_port;
         if let Some(path) = current.as_ref().filter(|path| path.local.port() == port && discovery::public(path.mapped.ip())) {
@@ -2459,9 +2523,10 @@ impl Engine {
         let mut last_control = Instant::now() - Duration::from_secs(10);
         let mut last_metadata = Instant::now() - Duration::from_secs(10);
         let mut metadata_revision = 0;
-        let mut sent_projection = false;
-        let mut sent_sunshine = false;
-        let mut sent_companion = false;
+        let mut projection_ports = [None; 3];
+        let mut projection_sent_at = Instant::now();
+        let mut projection_route = None;
+        let mut announced_directory = None;
         loop {
             tokio::select! {
                 biased;
@@ -2478,6 +2543,7 @@ impl Engine {
             let Some(peer) = peer_guard.as_mut() else {
                 continue;
             };
+            mobility::finish_drain(peer);
             if peer.link.connected() {
                 for route in peer.routes.values_mut() {
                     if let Some(nomination) = route.nomination.as_mut() {
@@ -2496,8 +2562,23 @@ impl Engine {
             }
             if last_control.elapsed() >= Duration::from_secs(1) {
                 last_control = Instant::now();
+                let mode = n.settings.mode().unwrap_or_default();
+                let path = peer.chosen.as_ref().and_then(|id| peer.routes.get(id))
+                    .and_then(|route| route.outer_path).map(|path| path.kind);
+                let interval = {
+                    let mut mobility = running.mobility.lock().unwrap();
+                    if let Some(path) = *running.observed_tcp.read().unwrap()
+                        && let Some((fingerprint, edm)) = self.tcp_prediction.keepalive_profile(path)
+                    {
+                        mobility.observed(fingerprint, edm);
+                    }
+                    mobility.interval(mode, path)
+                };
+                let idle_timeout = interval * 3 + Duration::from_secs(3);
+                peer.link.set_idle_timeout(idle_timeout);
                 peer.routes.retain(|_, r| {
-                    let active = !r.cancel.is_cancelled() && r.seen.elapsed() < Duration::from_secs(15);
+                    let budget = if r.verified { idle_timeout } else { Duration::from_secs(15) };
+                    let active = !r.cancel.is_cancelled() && r.seen.elapsed() < budget;
                     if !active { r.cancel.cancel(); }
                     active
                 });
@@ -2505,7 +2586,12 @@ impl Engine {
                     let message = if !peer.link.connected() {
                         peer.link.hello().ok()
                     } else {
-                        if route.challenged.elapsed() > Duration::from_secs(5) {
+                        let retry = if route.verified { interval } else { Duration::from_secs(5) };
+                        if route.verified && route.challenged.elapsed() < retry { continue; }
+                        if route.challenged.elapsed() >= retry {
+                            if route.verified && !route.rtt_recorded {
+                                route.missed_pongs = route.missed_pongs.saturating_add(1);
+                            }
                             route.challenge = i64::from_be_bytes(c::random());
                             route.challenged = Instant::now();
                             route.rtt_recorded = false;
@@ -2530,6 +2616,17 @@ impl Engine {
                         .map(|(id, _)| id.clone());
                 }
                 let connected = peer.chosen.is_some() && peer.link.connected();
+                if connected && !n.paused && !running.pair_delivery_pending() {
+                    let degraded = peer.chosen.as_ref().and_then(|id| peer.routes.get(id)).and_then(|route| {
+                        if route.missed_pongs >= 2 { Some("keepalive_loss") }
+                        else if route.slow_pongs >= 3 { Some("latency_regression") }
+                        else { None }
+                    });
+                    if let Some(reason) = degraded {
+                        running.request_prewarm_on(peer, profile, &n.id, reason, &self.events);
+                    }
+                }
+                if !n.paused { running.service_prewarm(peer, profile, &n.id, &self.events); }
                 if connected {
                     use crate::projection::Endpoint;
                     let allowed = n.enabled && !n.paused && n.projection.allowed;
@@ -2543,17 +2640,23 @@ impl Engine {
                         (0, 0, 0)
                     };
                     if let Some(route) = peer.chosen.as_ref().and_then(|id| peer.routes.get(id)) {
-                        for (port, endpoint, sent) in [
-                            (legacy, Endpoint::Legacy(legacy), &mut sent_projection),
-                            (sunshine, Endpoint::Sunshine(sunshine), &mut sent_sunshine),
-                            (companion, Endpoint::Companion(companion), &mut sent_companion),
-                        ] {
-                            if port != 0 || *sent {
+                        let refresh = projection_route != peer.chosen || projection_sent_at.elapsed() >= Duration::from_secs(1);
+                        for (index, (port, endpoint)) in [
+                            (legacy, Endpoint::Legacy(legacy)),
+                            (sunshine, Endpoint::Sunshine(sunshine)),
+                            (companion, Endpoint::Companion(companion)),
+                        ].into_iter().enumerate() {
+                            let last = &mut projection_ports[index];
+                            if (port != 0 || last.is_some_and(|port| port != 0)) && (refresh || *last != Some(port)) {
                                 if let Ok(Some(frame)) = peer.link.synchronize(&crate::projection::announce(endpoint)) {
                                     let _ = route.tx.try_send(link::wrap(&profile.pair.network, &frame).unwrap());
-                                    *sent = true;
+                                    *last = Some(port);
                                 }
                             }
+                        }
+                        if refresh {
+                            projection_route.clone_from(&peer.chosen);
+                            projection_sent_at = Instant::now();
                         }
                     }
                 }
@@ -2571,6 +2674,14 @@ impl Engine {
                     }
                     if !connected {
                         running.reconnect.lock().unwrap().disconnected();
+                        if !n.paused && remote_member(profile).is_some() {
+                            let mut mobility = running.mobility.lock().unwrap();
+                            if mobility.idle_disconnected(interval) {
+                                let _ = self.events.try_send(Event::PathDiagnostic(json!({"event":"keepalive_tightened",
+                                    "network_id":n.id,"previous_ms":interval.as_millis(),
+                                    "interval_ms":mobility.interval(mode, path).as_millis()})));
+                            }
+                        }
                         // A healthy channel may use a 60-second discovery
                         // interval. Loss must wake that sleeper immediately
                         // so both NATs can take part in the next round.
@@ -2609,8 +2720,10 @@ impl Engine {
                     };
                     metrics.stream_flows=peer.routes[id].flow.as_ref().map(|f|f.status()).unwrap_or_else(||json!({"negotiated":false,"connections":1,"splitActive":false,"rejectedPackets":0}));
                 }
-                if connected && last_metadata.elapsed() > Duration::from_secs(3) {
+                let directory_signature = profile.directory.as_ref().map(|directory| &directory.signature);
+                if connected && (last_metadata.elapsed() >= interval || announced_directory.as_ref() != directory_signature) {
                     last_metadata = Instant::now();
+                    announced_directory = directory_signature.cloned();
                     metadata_revision = (unix_seconds() * 1000).max(metadata_revision + 1);
                     let own = metrics.local_endpoints.clone();
                     let name = self.device_name.read().unwrap().clone();
@@ -2630,7 +2743,7 @@ impl Engine {
                             .unwrap_or_default(),
                         name,
                         boot_id: Some(running.boot),
-                        traversal: None,
+                        traversal: running.mobility.lock().unwrap().goal().map(|(id, _)| json!({"Prewarm":id})),
                         direct_paths: None,
                         pkarr_source: source,
                         existing_endpoints: Some(own),
@@ -2722,6 +2835,7 @@ impl Engine {
                 }
             }
             if sent != 0 || dropped != 0 || adapter_error.is_some() {
+                if sent != 0 { running.mobility.lock().unwrap().data(); }
                 let mut metrics = running.metrics.write().unwrap();
                 metrics.sent += sent;
                 metrics.dropped += dropped;
@@ -2740,9 +2854,13 @@ impl Engine {
         client_cache: &mut Option<(String, String, crate::assistance::Client)>,
         raw_reconnect: &mut tcp_prediction::RawMemberReconnect,
     ) -> bool {
-        if network.paused || running.metrics.read().unwrap().connected || remote_member(profile).is_none() {
+        let prewarm_after = running.mobility.lock().unwrap().goal().map(|(_, began)| began);
+        if network.paused || running.metrics.read().unwrap().connected && prewarm_after.is_none() || remote_member(profile).is_none() {
             raw_reconnect.take();
             return false;
+        }
+        if prewarm_after.is_some() && tcp_prediction::member_link_verified_since(running, None, prewarm_after) {
+            return true;
         }
         if !running.reconnect.lock().unwrap().delay().is_zero() { return true; }
         let public_v4 = |endpoint: &SocketAddr| endpoint.is_ipv4() && discovery::public(endpoint.ip());
@@ -2760,14 +2878,15 @@ impl Engine {
             let (request, finished) = state.report();
             (request, finished, state.private_raw(), state.retiring_raw_listener())
         };
-        let isolated_raw = mode == "mimic" || retry_raw && mode == "phantun";
+        let isolated_raw = mode == "mimic" || (retry_raw || prewarm_after.is_some()) && mode == "phantun";
+        let temporary = isolated_raw || prewarm_after.is_some();
         let prediction = mapping.filter(|observed| {
             isolated_raw || stream_mode(mode) || self.raw_controls.lock().unwrap()
                 .get(&(mode.to_owned(), network.settings.listen_port))
                 .is_some_and(|control| control.source == observed.local && control.confirms_syn)
         }).and_then(|observed| tcp_prediction::ObservedPath::for_report(observed, endpoint));
-        if isolated_raw && let Some(base) = prediction {
-            if retire_raw {
+        if temporary && let Some(base) = prediction {
+            if retire_raw && prewarm_after.is_none() {
                 if !self.retire_failed_raw_listener(running, mode, network.settings.listen_port) {
                     return true;
                 }
@@ -2789,7 +2908,7 @@ impl Engine {
                 }
             }
         }
-        if !isolated_raw || prediction.is_none() {
+        if !temporary || prediction.is_none() {
             raw_reconnect.take();
         }
         let settings = &network.settings;
@@ -2844,16 +2963,20 @@ impl Engine {
         }
         let predicts = state["TcpPrediction"] == true;
         let path = prediction.filter(|_| predicts);
-        let private = (isolated_raw && prediction.is_some()).then(|| raw_reconnect.take()).flatten();
+        let private = (temporary && prediction.is_some()).then(|| raw_reconnect.take()).flatten();
+        let (raw_private, tcp_private) = if isolated_raw { (private, None) } else { (None, private) };
         let engine = self.clone();
         let running = running.clone();
         let id = network.id.clone();
         let mode = mode.to_owned();
-        let lifetime = private.is_some()
+        let lifetime = raw_private.is_some()
             .then(|| running.raw_reconnect_workers.token());
         self.tracker.spawn(async move {
             let _lifetime = lifetime;
             let dial = async {
+                if let Some(after) = prewarm_after {
+                    return engine.dial_replacement(&running, &mode, peer, after, &request).await.ok();
+                }
                 let result = tokio::select! {
                     _ = running.cancel.cancelled() => return None,
                     _ = request.cancelled() => return None,
@@ -2869,10 +2992,12 @@ impl Engine {
                 }
             };
             let attempt = async {
-                if running.metrics.read().unwrap().connected { return RoundOutcome::Connected; }
+                if tcp_prediction::member_link_verified_since(&running, None, prewarm_after) { return RoundOutcome::Connected; }
+                let path = path.map(|path| tcp_private.as_ref().map_or(path, |prepared| prepared.path));
                 if let Some(path) = path {
                     let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
-                    match engine.predict_member_path(&running, &client, path, peer, &trace, &state, collision_deadline, &request).await {
+                    match engine.predict_member_path(&running, &client, path, peer, &trace, &state, collision_deadline, &request,
+                        tcp_private.as_ref(), prewarm_after).await {
                         Ok(true) => return RoundOutcome::Connected,
                         Ok(false) => {},
                         Err(error) => tracing::debug!(%round, reason = %crate::logging::redact(&error.to_string()), "成员预测未完成"),
@@ -2907,10 +3032,10 @@ impl Engine {
             };
             let result = if !started {
                 None
-            } else if let Some(private) = private {
+            } else if let Some(private) = raw_private {
                 let trace = tcp_prediction::diagnostics::Trace::new(round, "reconnect", "member", &mode).for_network(&id);
                 Some(match engine.predict_private_raw_member(&running, &client, private, &mode, peer, &trace, predicts,
-                    &state, collision_deadline, &request).await {
+                    &state, collision_deadline, &request, prewarm_after).await {
                     Ok(true) => RoundOutcome::Connected,
                     result => {
                         if let Err(error) = result {
@@ -2928,13 +3053,38 @@ impl Engine {
                 Some(attempt.await)
             };
             if let Some(outcome) = result {
-                let outcome = if tcp_prediction::member_link_verified(&running, None) { RoundOutcome::Connected } else { outcome };
+                let outcome = if tcp_prediction::member_link_verified_since(&running, None, prewarm_after) { RoundOutcome::Connected } else { outcome };
                 running.reconnect.lock().unwrap().complete(round, &request, outcome);
             }
             drop(reservation);
             running.refresh.notify_one();
         });
         true
+    }
+
+    async fn dial_replacement(
+        self: &Arc<Self>, running: &Arc<Running>, mode: &str, peer: SocketAddr,
+        after: Instant, request: &CancellationToken,
+    ) -> Result<bool> {
+        let stop = running.cancel.child_token();
+        let cleanup = stop.clone().drop_guard();
+        let connect = async {
+            if stream_mode(mode) { transport::connect(peer, &stop).await }
+            else { crate::raw::connect_ref(self, mode, peer, 0, &stop, "备用路径预热").await }
+        };
+        let pipe = tokio::select! {
+            _ = request.cancelled() => return Ok(false),
+            result = connect => result?,
+        };
+        let id = running.config.read().unwrap().id.clone();
+        self.tracker.spawn(self.clone().serve(pipe, mode.into(), peer, Some(id)));
+        let verified = tokio::select! {
+            _ = request.cancelled() => false,
+            result = tcp_prediction::wait_for_member_link_since(running, tokio::time::Instant::now() + Duration::from_secs(5),
+                Some(peer), Some(after)) => result,
+        };
+        if verified { cleanup.disarm(); }
+        Ok(verified)
     }
 
     async fn announce_member(
@@ -2957,7 +3107,7 @@ impl Engine {
                 .map(|endpoint| endpoint.to_string()).unwrap_or_default(),
             name: name.clone(),
             boot_id: Some(running.boot),
-            traversal: None,
+            traversal: running.mobility.lock().unwrap().goal().map(|(id, _)| json!({"Prewarm":id})),
             direct_paths: paths.and_then(|paths| serde_json::to_value(paths).ok()),
             pkarr_source: None,
             existing_endpoints: Some(own.iter().take(8).map(ToString::to_string).collect()),
@@ -3169,12 +3319,17 @@ impl Engine {
                     if !Arc::ptr_eq(&n, &running.config.read().unwrap()) {
                         continue;
                     }
+                    if running.invalidate_stun.swap(false, std::sync::atomic::Ordering::AcqRel) { observation.take(); }
                     *observation = tokio::select! {
                         _ = running.cancel.cancelled() => break,
                         result = discovery::refresh_or_observe_tcp(
                             observation.take(), n.settings.listen_port, &n.settings.tcp_stun, &self, mode, None,
                         ) => result.ok(),
                     };
+                    if running.invalidate_stun.load(std::sync::atomic::Ordering::Acquire) {
+                        observation.take();
+                        continue;
+                    }
                     mapping = observation.as_ref().map(discovery::TcpObservation::addresses);
                     drop(observation);
                     if let Some(observed) = mapping {
@@ -3235,6 +3390,29 @@ impl Engine {
                 }
                 coordinator_available = preferred_connected || self.coordinate_member(&running, &n, profile, &own, mapping,
                     &mut member_client, &mut raw_reconnect).await;
+            }
+            if connected {
+                let ipv6_possible = coordinated && mapping.is_none()
+                    && running.reconnect.lock().unwrap().direct_paths().is_some_and(|paths| paths.ipv6.is_some());
+                let entry = (!coordinated).then(|| n.bootstrap.iter().find_map(|entry| entry.parse::<SocketAddr>().ok())).flatten();
+                if (ipv6_possible || entry.is_some())
+                    && let Some(after) = running.mobility.lock().unwrap().try_direct_prewarm()
+                {
+                    let (engine, running, network, mode) = (self.clone(), running.clone(), n.clone(), mode.to_owned());
+                    self.tracker.spawn(async move {
+                        let request = running.reconnect.lock().unwrap().report().0;
+                        let attempt = async {
+                            if let Some(peer) = entry {
+                                engine.dial_replacement(&running, &mode, peer, after, &request).await.map(|_| ())
+                            } else { engine.open_member_ipv6(&running, &network, Some(after)).await }
+                        };
+                        tokio::select! {
+                            _ = running.cancel.cancelled() => {}
+                            _ = request.cancelled() => {}
+                            _ = attempt => {}
+                        }
+                    });
+                }
             }
             if n.settings.discovery_mode == "pkarr"
                 && !n.settings.existing_only()
@@ -3400,7 +3578,8 @@ impl Engine {
                 }
             }
             let presence_delay = running.reconnect.lock().unwrap().presence_delay();
-            let poll = if connected { Duration::from_secs(n.settings.entry_refresh_seconds.clamp(5, 60)) }
+            let poll = if running.mobility.lock().unwrap().goal().is_some() { Duration::from_secs(1) }
+                else if connected { Duration::from_secs(n.settings.entry_refresh_seconds.clamp(5, 60)) }
                 else if let Some(delay) = presence_delay { delay }
                 else if coordinator_available {
                     let retry = running.reconnect.lock().unwrap().delay();
@@ -4696,10 +4875,17 @@ impl Running {
             // The same nonce is retried for five seconds. Only its first pong
             // measures a round trip; retries must not include idle heartbeat time.
             if !route.rtt_recorded {
-                self.metrics.write().unwrap().rtt =
-                    Some(route.challenged.elapsed().as_secs_f64() * 1000.0);
+                let rtt = route.challenged.elapsed().as_secs_f64() * 1000.0;
+                self.metrics.write().unwrap().rtt = Some(rtt);
+                if route.baseline_rtt_ms.is_some_and(|base| rtt > (base * 3.0).max(base + 160.0)) {
+                    route.slow_pongs = route.slow_pongs.saturating_add(1);
+                } else {
+                    route.baseline_rtt_ms = Some(route.baseline_rtt_ms.map_or(rtt, |base| base * 0.85 + rtt * 0.15));
+                    route.slow_pongs = 0;
+                }
                 route.rtt_recorded = true;
             }
+            route.missed_pongs = 0;
             if peer.chosen.is_none() && route.verified {
                 peer.chosen = Some(route_id.into());
             }
@@ -4711,6 +4897,8 @@ impl Running {
             }
         }
         if let Some(control) = received.control {
+            if self.warmup_control(peer, profile, &n.id, route_id, &control, events) { return true; }
+            let route = peer.routes.get_mut(route_id).unwrap();
             if let Some(nomination) = route.nomination.as_mut() {
                 let responses = nomination.receive(route.path, &control);
                 if nomination.switch_requested() {
@@ -4735,6 +4923,7 @@ impl Running {
                 }
             }
         }
+        let route = peer.routes.get_mut(route_id).unwrap();
         if let Some(packet) = received.packet {
             let Some(remote) = remote_member(profile) else {
                 return true;
@@ -4747,6 +4936,7 @@ impl Running {
                 && packet[16..20] == profile.local_ip().unwrap().octets()
             {
                 if self.adapter.read().unwrap().as_ref().is_some_and(|adapter| adapter.write(&packet).unwrap_or(false)) {
+                    self.mobility.lock().unwrap().data();
                     crate::uu::observe(&n.id, &packet, false);
                     self.metrics.write().unwrap().received += packet.len() as u64;
                 } else {

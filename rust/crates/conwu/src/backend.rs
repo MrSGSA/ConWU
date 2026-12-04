@@ -609,6 +609,11 @@ impl App {
                     }
                 }
                 Event::GatewayMapping(fields) => {
+                    if fields["status"] == "renew_failed"
+                        && let Some(port) = fields["port"].as_u64().and_then(|port| u16::try_from(port).ok())
+                    {
+                        self.engine.gateway_lease_warning(port);
+                    }
                     if matches!(fields["status"].as_str(), Some("mapped" | "renewed"))
                         && let Some(port) = fields["port"].as_u64().and_then(|port| u16::try_from(port).ok())
                     {

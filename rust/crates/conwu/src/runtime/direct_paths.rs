@@ -288,7 +288,7 @@ impl Engine {
                 let running = running.clone();
                 let network = network.clone();
                 self.tracker.spawn(async move {
-                    let work = engine.open_member_ipv6(&running, &network);
+                    let work = engine.open_member_ipv6(&running, &network, None);
                     tokio::select! {
                         _ = request.cancelled() => {}
                         _ = running.cancel.cancelled() => {}
@@ -301,19 +301,23 @@ impl Engine {
         connected
     }
 
-    async fn open_member_ipv6(self: &Arc<Self>, running: &Arc<Running>, network: &Network) -> Result<()> {
+    pub(super) async fn open_member_ipv6(self: &Arc<Self>, running: &Arc<Running>, network: &Network,
+        prewarm_after: Option<Instant>,
+    ) -> Result<()> {
         let profile = network.profile.as_ref().context("IPv6 双向探测缺少成员身份")?;
         let client = crate::assistance::Client::open(&network.settings.service, &network.settings.certificate_pin, false).await?;
         let source = client.ipv6_local_ip().context("本机无可用公网 IPv6")?;
         let reserved = std::net::TcpListener::bind((source, 0))?;
         let (offer, at) = client.member_ipv6_open(profile, running.boot, reserved.local_addr()?).await?;
-        if tcp_prediction::member_link_verified(running, None) { return Ok(()); }
+        if tcp_prediction::member_link_verified_since(running, None, prewarm_after) { return Ok(()); }
         let scope = running.cancel.child_token();
         let cleanup = scope.clone().drop_guard();
         let mode = network.settings.mode()?;
         let pipe = self.ipv6_open_pipe(mode, reserved, offer, at, &scope).await?;
         self.tracker.spawn(self.clone().serve(pipe, mode.into(), offer.peer, Some(network.id.clone())));
-        if tcp_prediction::wait_for_member_link(running, tokio::time::Instant::now() + MEMBER_PATH_WINDOW, Some(offer.peer)).await {
+        if tcp_prediction::wait_for_member_link_since(running, tokio::time::Instant::now() + MEMBER_PATH_WINDOW,
+            Some(offer.peer), prewarm_after).await
+        {
             cleanup.disarm();
             let _ = self.events.try_send(Event::PathDiagnostic(json!({"event":"ipv6_simultaneous_authenticated",
                 "network_id":network.id,"endpoint":offer.peer})));

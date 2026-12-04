@@ -9,8 +9,8 @@ const REPORT_MAX_AGE: Duration = Duration::from_secs(40);
 const RECENT_PORTS: usize = 32;
 
 pub(in crate::runtime) struct RawMemberObservation {
-    path: ObservedPath,
-    observation: ClientObservation,
+    pub(in crate::runtime) path: ObservedPath,
+    pub(in crate::runtime) observation: ClientObservation,
     measured: time::Instant,
 }
 
@@ -194,7 +194,7 @@ impl Session<'_> {
         let mut index = 0;
         while let Some(roles) = plan.round(index, false) {
             if self.stop.is_cancelled() { return Ok(false); }
-            if member_link_verified(running, None) { return Ok(true); }
+            if self.verified(running, None) { return Ok(true); }
             let sprayer = roles.sprayer == channel.profile.member.slot;
             let mut opener = None;
             let control = if sprayer {
@@ -228,7 +228,7 @@ impl Session<'_> {
                 let window = if hairpin_tail { Duration::from_secs(5) } else { raw_collision::ACTIVE_WINDOW };
                 self.await_member_collision_bridge(running, channel.profile, &control,
                     (start.at + window + raw_collision::AUTH_GRACE).min(deadline)).await?;
-                if hairpin_tail && !member_link_verified(running, None) { self.trace.stage("hairpin_unsupported_suspected"); }
+                if hairpin_tail && !self.verified(running, None) { self.trace.stage("hairpin_unsupported_suspected"); }
                 Ok(id)
             };
             let execute = async {
@@ -271,7 +271,7 @@ impl Session<'_> {
     ) -> Result<()> {
         let peer_ip = *self.target.ip();
         while time::Instant::now() < deadline {
-            if verified_bridge(running, control, Some(peer_ip)).is_some() || member_link_verified(running, None) {
+            if verified_bridge(running, control, Some(peer_ip)).is_some() || self.verified(running, None) {
                 break;
             }
             control.greet_bridges(peer_ip.into(), &running.member_greeting(profile)?)?;
@@ -305,7 +305,7 @@ impl Session<'_> {
             return true;
         }
         if let Some(receiver) = receiver { receiver.finish().await; }
-        member_link_verified(running, None)
+        self.verified(running, None)
     }
 }
 
@@ -314,6 +314,7 @@ impl Engine {
         self: &Arc<Self>, running: &Arc<Running>, client: &Client, prepared: RawMemberObservation,
         mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, state: &Value,
         collision_deadline: Option<time::Instant>, request: &CancellationToken,
+        prewarm_after: Option<std::time::Instant>,
     ) -> Result<bool> {
         let mut log = RoundLog::new(trace.clone(), &self.events);
         let network = running.config.read().unwrap().clone();
@@ -327,7 +328,7 @@ impl Engine {
             trace.close("connection_or_settings_changed");
             return Ok(false);
         }
-        if member_link_verified(running, None) {
+        if member_link_verified_since(running, None, prewarm_after) {
             trace.close("already_connected");
             return Ok(true);
         }
@@ -381,7 +382,7 @@ impl Engine {
                     async { Ok(()) }, |_| async {
                         let greeting = running.member_greeting(profile)?;
                         receiver.control.punch(target.into(), &greeting).await?;
-                        Ok(wait_for_member_link(running, next, Some(target.into())).await)
+                        Ok(wait_for_member_link_since(running, next, Some(target.into()), prewarm_after).await)
                     },
                 )).await.unwrap_or(Ok(false));
             }
@@ -397,6 +398,7 @@ impl Engine {
                     .then(|| ProbePlan::new(mode, path.observer.into()).hash()).transpose()?,
                 mapping_kind: None, local_port_hint: None, local_port_range: network.settings.local_port_range,
                 collision_opening: state[raw_collision::OPENING_CAPABILITY] == 1,
+                prewarm_after,
                 path,
                 observation,
                 target,
@@ -518,14 +520,14 @@ mod tests {
             trace: Trace::new(round, "reconnect", "member", mode),
             components: &a_app.engine.components, client: &client,
             signal: Signal::Member { profile: &owner, peer: &guest.member, boot: a.boot, supports_dual: false },
-            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, path: a_path, observation: &no_lease,
+            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None, path: a_path, observation: &no_lease,
             target: b_path.mapped, stop: &a_round,
         };
         let b_session = Session {
             trace: Trace::new(round, "reconnect", "member", mode),
             components: &b_app.engine.components, client: &client,
             signal: Signal::Member { profile: &guest, peer: &owner.member, boot: b.boot, supports_dual: false },
-            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, path: b_path, observation: &no_lease,
+            round, plan_hash: None, mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None, path: b_path, observation: &no_lease,
             target: a_path.mapped, stop: &b_round,
         };
         let samples = PortHint { public_ip: *b_path.mapped.ip(), kind: NatMappingKind::EdmIncremental,

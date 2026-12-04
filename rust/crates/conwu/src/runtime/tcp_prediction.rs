@@ -365,6 +365,45 @@ struct CachedPortHint {
 }
 
 impl Cache {
+    pub(super) fn keepalive_profile(&self, observation: TcpAddresses) -> Option<(super::mobility::Fingerprint, bool)> {
+        let path = ObservedPath::for_report(observation, observation.mapped)?;
+        let entry = self.0.lock().unwrap().active.get(&path.observer).cloned()?;
+        let key = entry.key;
+        if key.local != *path.local.ip() || key.public != *path.mapped.ip() { return None; }
+        let mapping = entry.dual_ip.try_lock().ok().and_then(|saved| {
+            saved.as_ref().and_then(|saved| saved.result.as_ref()).map(|check| check.mapping)
+        });
+        let edm = match mapping {
+            Some(DualIpMapping::Same) => false,
+            Some(DualIpMapping::DifferentPort | DualIpMapping::DifferentPublicIp) => true,
+            _ => key.local != key.public,
+        };
+        Some((super::mobility::Fingerprint { interface: key.interface, gateway: key.gateway, local: key.local, public: key.public }, edm))
+    }
+
+    pub(super) async fn link_changed(&self, observation: TcpAddresses, resumed: bool) -> bool {
+        let Some(path) = ObservedPath::for_report(observation, observation.mapped) else { return true; };
+        let active = self.0.lock().unwrap().active.get(&path.observer)
+            .filter(|entry| entry.key.local == *path.local.ip() && entry.key.public == *path.mapped.ip())
+            .cloned();
+        let changed = resumed || match Egress::read(path).await {
+            // Another network may have already removed the shared profile.
+            // Its removal must not prevent this network from dropping its own lease.
+            Ok(current) => active.as_ref().is_none_or(|entry| current != entry.key),
+            Err(_) => true,
+        };
+        if changed && let Some(entry) = active {
+            let mut cache = self.0.lock().unwrap();
+            if cache.active.get(&path.observer).is_some_and(|current| Arc::ptr_eq(current, &entry)) {
+                cache.active.remove(&path.observer);
+                entry.retired.cancel();
+                if resumed { cache.recent.remove(&entry.key); }
+                else { cache.recent.insert(entry.key, (time::Instant::now(), entry.data.clone())); }
+            }
+        }
+        changed
+    }
+
     pub(super) async fn refresh(&self, observation: TcpAddresses) {
         let Some(path) =
             ObservedPath::for_report(observation, observation.mapped)
@@ -1038,9 +1077,16 @@ enum DualAttempt {
 }
 
 pub(super) fn member_link_verified(running: &Running, endpoint: Option<SocketAddr>) -> bool {
+    member_link_verified_since(running, endpoint, None)
+}
+
+pub(super) fn member_link_verified_since(
+    running: &Running, endpoint: Option<SocketAddr>, after: Option<std::time::Instant>,
+) -> bool {
     running.peer.lock().unwrap().as_ref().is_some_and(|peer| {
         peer.link.connected() && peer.routes.values().any(|route| {
             route.verified && !route.cancel.is_cancelled() && endpoint.is_none_or(|value| route.endpoint == value)
+                && after.is_none_or(|start| route.opened >= start)
         })
     })
 }
@@ -1054,8 +1100,14 @@ fn authenticated_outer_path(running: &Running) -> Option<OuterPath> {
 }
 
 pub(super) async fn wait_for_member_link(running: &Running, deadline: time::Instant, endpoint: Option<SocketAddr>) -> bool {
+    wait_for_member_link_since(running, deadline, endpoint, None).await
+}
+
+pub(super) async fn wait_for_member_link_since(
+    running: &Running, deadline: time::Instant, endpoint: Option<SocketAddr>, after: Option<std::time::Instant>,
+) -> bool {
     loop {
-        if member_link_verified(running, endpoint) { return true; }
+        if member_link_verified_since(running, endpoint, after) { return true; }
         let now = time::Instant::now();
         if now >= deadline { return false; }
         tokio::select! {
@@ -1077,6 +1129,7 @@ struct Session<'a> {
     local_port_hint: Option<PortHint>,
     local_port_range: Option<crate::model::LocalPortRange>,
     collision_opening: bool,
+    prewarm_after: Option<std::time::Instant>,
     path: ObservedPath,
     observation: &'a tokio::sync::Mutex<Option<TcpObservation>>,
     target: SocketAddrV4,
@@ -1084,6 +1137,13 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    fn verified(&self, running: &Running, endpoint: Option<SocketAddr>) -> bool {
+        member_link_verified_since(running, endpoint, self.prewarm_after)
+    }
+
+    async fn wait_verified(&self, running: &Running, deadline: time::Instant, endpoint: Option<SocketAddr>) -> bool {
+        wait_for_member_link_since(running, deadline, endpoint, self.prewarm_after).await
+    }
     fn enable_dual(mut self, estimate: Option<&Estimate>) -> Self {
         let eligible = self.plan_hash.is_some() && estimate.is_some_and(Estimate::supports_dual);
         match &mut self.signal {
@@ -1510,7 +1570,7 @@ impl Session<'_> {
                                     let pipe = receiver.select(bridge, engine, &running.cancel).await?;
                                     let lifetime = pipe.cancel.clone().drop_guard();
                                     engine.tracker.spawn(engine.clone().serve(pipe, mode.to_owned(), peer, None));
-                                    if wait_for_member_link(running, next, Some(peer)).await {
+                                    if self.wait_verified(running, next, Some(peer)).await {
                                         lifetime.disarm();
                                         running.raw_sender_recovery.authenticated(self.target.into());
                                         return Ok(true);
@@ -1524,7 +1584,7 @@ impl Session<'_> {
                             receiver.control.punch(target.into(), &running.member_greeting(n.profile.as_ref().unwrap())?).await?;
                             if mode == "mimic" && attempt + 1 == attempts {
                                 return Ok(tokio::select! {
-                                    result = wait_for_member_link(running, next, None) => result,
+                                    result = self.wait_verified(running, next, None) => result,
                                     _ = self.wait_for_mimic_retirement(can_burst, role_hint) => {
                                         self.trace.stage("peer_round_retired");
                                         false
@@ -1534,9 +1594,9 @@ impl Session<'_> {
                         } else if let Ok(Some(dial)) = engine.dial_reserved(&n.id, target.into(), running).await
                         {
                             let authenticated = dial.authenticate_until(running, self.stop, next).await;
-                            return Ok(authenticated || member_link_verified(running, None));
+                            return Ok(authenticated || self.verified(running, None));
                         }
-                        Ok(wait_for_member_link(running, next, None).await)
+                        Ok(self.wait_verified(running, next, None).await)
                     }).await
             } else {
                 if isolated.is_some() {
@@ -1580,7 +1640,7 @@ impl Session<'_> {
             if attempt + 1 < attempts && !self.trace.dual_attempt_deferred(attempt) {
                 tokio::select! {
                     _ = self.stop.cancelled() => return Ok(false),
-                    linked = wait_for_member_link(running, next, None) => if linked { return Ok(true); },
+                    linked = self.wait_verified(running, next, None) => if linked { return Ok(true); },
                 }
             }
         }
@@ -1605,7 +1665,7 @@ impl Session<'_> {
             |status| self.trace.stun_lease(status), async { Ok(()) }, |_| async {
                 self.trace.stage("dial_registered_endpoint");
                 self.trace.socket(0, self.path.local.into(), peer, "registered_endpoint", None);
-                if member_link_verified(running, Some(peer)) { return Ok(true); }
+                if self.verified(running, Some(peer)) { return Ok(true); }
                 let profile = network.profile.as_ref().context("原始承载成员身份缺失")?;
                 if let Some(receiver) = isolated {
                     let greeting = running.member_greeting(profile)?;
@@ -1613,7 +1673,7 @@ impl Session<'_> {
                 } else if let Some(dial) = engine.dial_reserved(&network.id, peer, running).await? {
                     return Ok(dial.authenticate_until(running, self.stop, deadline).await);
                 }
-                Ok(wait_for_member_link(running, deadline, Some(peer)).await)
+                Ok(self.wait_verified(running, deadline, Some(peer)).await)
             });
         tokio::select! {
             _ = self.stop.cancelled() => Ok(false),
@@ -1647,7 +1707,7 @@ impl Session<'_> {
         let last_mimic_start = &last_mimic_candidate;
         let candidates = ports.into_iter().map(|port| SocketAddrV4::new(*self.target.ip(), port).into());
         let sweep = super::raw_candidate_attempts(futures_util::stream::iter(candidates), |_, target| async move {
-            if member_link_verified(running, Some(target)) { return true; }
+            if self.verified(running, Some(target)) { return true; }
             self.trace.socket(attempt, self.path.local.into(), target, "candidate_started", None);
             if mode == "mimic" && isolated.is_some() && final_attempt {
                 *last_mimic_start.lock().unwrap() = Some(time::Instant::now());
@@ -1683,7 +1743,7 @@ impl Session<'_> {
                     let ready = if let Some(dial) = dial {
                         dial.authenticate_until(running, self.stop, deadline).await
                     } else {
-                        wait_for_member_link(running, deadline, Some(target)).await
+                        self.wait_verified(running, deadline, Some(target)).await
                     };
                     if started {
                         let stage = if ready { "mesh_verified" } else { "mesh_deadline" };
@@ -1710,7 +1770,7 @@ impl Session<'_> {
             let started = *last_mimic_candidate.lock().unwrap();
             if let (Some(receiver), Some(last)) = (isolated, started) {
                 let check = (last + MIMIC_NO_PROGRESS).min(round_deadline);
-                if wait_for_member_link(running, check, None).await {
+                if self.wait_verified(running, check, None).await {
                     return Ok(true);
                 }
                 if !raw_member::mimic_handshake_progress(&receiver.control, IpAddr::V4(*self.target.ip()), self.trace.started_unix_ms()) {
@@ -1719,7 +1779,7 @@ impl Session<'_> {
                 }
             }
             // A launched pipe can still authenticate after its candidate wait.
-            return Ok(wait_for_member_link(running, round_deadline, None).await);
+            return Ok(self.wait_verified(running, round_deadline, None).await);
         }
         Ok(false)
     }
@@ -2191,6 +2251,7 @@ impl Engine {
             mapping_kind: None, local_port_hint: None,
             local_port_range: self.local_port_range(id),
             collision_opening: state[crate::assistance::raw_collision::OPENING_CAPABILITY] == 1,
+            prewarm_after: None,
             path,
             observation,
             target,
@@ -2246,6 +2307,8 @@ impl Engine {
         state: &Value,
         collision_deadline: Option<time::Instant>,
         request: &CancellationToken,
+        warmup: Option<&raw_member::RawMemberObservation>,
+        prewarm_after: Option<std::time::Instant>,
     ) -> Result<bool> {
         let network = running.config.read().unwrap().clone();
         let round = trace.round();
@@ -2257,7 +2320,7 @@ impl Engine {
         let profile = network.profile.as_ref().context("TCP 预测成员身份缺失")?;
         let supports_dual = state["TcpDual"].as_u64() == Some(1);
         let peer = remote_member(profile).context("TCP 预测对端成员已移除")?;
-        if running.metrics.read().unwrap().connected
+        if running.metrics.read().unwrap().connected && prewarm_after.is_none()
             || network.paused || !network.enabled || network.settings.existing_only()
             || network.settings.discovery_mode != "coordinator"
         {
@@ -2280,8 +2343,9 @@ impl Engine {
             mapping_kind: None, local_port_hint: None,
             local_port_range: network.settings.local_port_range,
             collision_opening: state[crate::assistance::raw_collision::OPENING_CAPABILITY] == 1,
+            prewarm_after,
             path,
-            observation: &running.tcp_observation,
+            observation: warmup.map_or(&running.tcp_observation, |prepared| prepared.observation.tcp_observation()),
             target,
             stop: &stop,
         };
@@ -2318,7 +2382,7 @@ impl Engine {
                 let endpoint = stream.peer_addr()?;
                 self.serve_predicted_socket(running, &network, &peer, stream, Some(log)).await?;
                 let wait = if trace.tried_collision() { crate::assistance::raw_collision::AUTH_GRACE } else { Duration::from_secs(2) };
-                return Ok(wait_for_member_link(running, time::Instant::now() + wait, Some(endpoint)).await);
+                return Ok(session.wait_verified(running, time::Instant::now() + wait, Some(endpoint)).await);
             }
             if trace.tried_collision() { trace.close("collision_exhausted"); return Ok(false); }
             if trace.neither_can_burst() {

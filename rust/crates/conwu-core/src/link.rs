@@ -40,6 +40,7 @@ pub struct Link {
     seen: Box<[u64; 4096]>,
     lanes: [Option<Lane>; 3],
     last_receive: Option<Instant>,
+    idle_timeout: Duration,
     pending_ping: Option<(i64, Instant)>,
     pub rtt: Option<Duration>,
 }
@@ -73,6 +74,7 @@ impl Link {
             seen: Box::new([0; 4096]),
             lanes: [None, None, None],
             last_receive: None,
+            idle_timeout: Duration::from_secs(12),
             pending_ping: None,
             rtt: None,
         })
@@ -81,7 +83,10 @@ impl Link {
         self.remote_epoch.is_some()
             && self
                 .last_receive
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(12))
+                .is_some_and(|t| t.elapsed() < self.idle_timeout)
+    }
+    pub fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.idle_timeout = timeout;
     }
     pub fn epoch(&self) -> [u8; 16] {
         self.epoch

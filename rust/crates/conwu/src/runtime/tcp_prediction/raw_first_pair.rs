@@ -111,7 +111,7 @@ impl Engine {
             trace: trace.clone(), components: &self.components, client,
             signal: Signal::Room { state, slot: u8::from(guest), supports_dual: false }, round,
             plan_hash: Some(plan.hash()?), mapping_kind: None, local_port_hint: None,
-            local_port_range: self.local_port_range(id), collision_opening: state[raw_collision::OPENING_CAPABILITY] == 1,
+            local_port_range: self.local_port_range(id), collision_opening: state[raw_collision::OPENING_CAPABILITY] == 1, prewarm_after: None,
             path, observation, target, stop,
         };
         let window = state["PredictionWindowMilliseconds"].as_u64().map(Duration::from_millis)
@@ -855,7 +855,7 @@ async fn first_pair_keeps_waiting_after_a_transient_and_slow_coordinator_reply()
         let session = Session {
             trace: Trace::new(round, "first_pair", "guest", "phantun"), components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state: &state, slot: 1, supports_dual: false },
-            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
+            round, plan_hash: Some(hash), mapping_kind: None, local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None, path: ObservedPath::new(guest, guest, endpoint).unwrap(),
             observation: &observation, target: "127.0.0.1:43000".parse()?, stop: &stop,
         };
         let plan = SenderPlan { senders: vec![0], local_slot: 1, can_burst: false, role_hint: None, dual: false };
@@ -932,7 +932,7 @@ async fn late_forecast_decline_keeps_the_mapping_declaration_through_candidate_p
             trace: Trace::new(round, "first_pair", "test", "phantun"),
             components: std::path::Path::new(""),
             client: &client, signal: Signal::Room { state, slot, supports_dual: true },
-            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None, local_port_range: None, collision_opening: false,
+            round, plan_hash: Some(hash.clone()), mapping_kind: Some(NatMappingKind::Unknown), local_port_hint: None, local_port_range: None, collision_opening: false, prewarm_after: None,
             path: ObservedPath::new(local, local, observation_endpoint).unwrap(),
             observation: &observation, target: peer, stop: &stop,
         };
