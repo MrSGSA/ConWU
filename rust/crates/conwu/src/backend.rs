@@ -1430,7 +1430,7 @@ impl App {
                     let n = next.networks.iter_mut().find(|n| n.id == id).unwrap();
                     let profile = n.profile.as_mut().context("网络身份缺失")?;
                     let mut rooms = self.engine.rooms.lock().unwrap();
-                    let (host, _) = rooms.get_mut(id).context("配对会话已结束")?;
+                    let host = &mut rooms.get_mut(id).context("配对会话已结束")?.host;
                     ensure!(
                         action["candidate"].as_str() == Some(&host.state.candidate),
                         "申请已变化"
@@ -1475,7 +1475,7 @@ impl App {
             }
             "reject" => {
                 let mut rooms = self.engine.rooms.lock().unwrap();
-                let host = &mut rooms.get_mut(id).context("没有待处理申请")?.0;
+                let host = &mut rooms.get_mut(id).context("没有待处理申请")?.host;
                 ensure!(
                     action["candidate"].as_str() == Some(&host.state.candidate)
                         && !host.state.candidate.is_empty()

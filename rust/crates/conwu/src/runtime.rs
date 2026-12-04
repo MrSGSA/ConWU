@@ -32,7 +32,7 @@ mod reconnect;
 mod direct_paths;
 pub(crate) mod pair_delivery;
 
-use pair_delivery::{CollisionListener, CollisionPath, PendingDelivery, RpcLog, reply_status};
+use pair_delivery::{CollisionListener, CollisionPath, PairRoom, PendingDelivery, RpcLog, reply_status};
 use candidates::CandidateAttempts;
 use reconnect::RoundOutcome;
 
@@ -539,7 +539,7 @@ pub struct Engine {
     pub raw_tables: Mutex<HashMap<(String, u16), String>>,
     pub raw_observers: Mutex<std::collections::HashSet<String>>,
     pub networks: RwLock<HashMap<String, Arc<Running>>>,
-    pub rooms: Mutex<HashMap<String, (Host, String)>>,
+    pub(crate) rooms: Mutex<HashMap<String, PairRoom>>,
     listeners: Mutex<HashMap<(String, u16), Listener>>,
     listener_retries: Mutex<HashMap<(String, u16), reconnect::ListenerRetry>>,
     listener_transaction: tokio::sync::Mutex<()>,
@@ -1801,13 +1801,13 @@ impl Engine {
                         if p.directory.as_ref().unwrap().members.len() >= 2 && !known && !former {
                             return None;
                         }
-                        if rooms.get(id).is_some_and(|(h, _)| {
-                            h.ticket.expires > unix_seconds()
-                                && h.state.outcome.is_empty()
-                                && (!h.state.approved || !h.delivered)
-                                && !h.state.candidate.is_empty()
-                                && (!h.entry_admission
-                                    || h.state.guest_commitment != request.commitment)
+                        if rooms.get(id).is_some_and(|PairRoom { host, .. }| {
+                            host.ticket.expires > unix_seconds()
+                                && host.state.outcome.is_empty()
+                                && (!host.state.approved || !host.delivered)
+                                && !host.state.candidate.is_empty()
+                                && (!host.entry_admission
+                                    || host.state.guest_commitment != request.commitment)
                         }) {
                             return None;
                         }
@@ -1826,18 +1826,18 @@ impl Engine {
             eligible.sort();
             if let Some((_, id)) = eligible.first() {
                 admission_target = Some(id.clone());
-                if !rooms.get(id).is_some_and(|(h, _)| {
-                    h.entry_admission
-                        && h.ticket.expires > unix_seconds()
-                        && h.state.outcome.is_empty()
-                        && !h.state.approved
+                if !rooms.get(id).is_some_and(|PairRoom { host, .. }| {
+                    host.entry_admission
+                        && host.ticket.expires > unix_seconds()
+                        && host.state.outcome.is_empty()
+                        && !host.state.approved
                 }) {
                     if let Ok(mut host) = Host::new(
                         &self.device_name.read().unwrap(),
                         Some(&self.node_private.read().unwrap()),
                     ) {
                         host.entry_admission = true;
-                        rooms.insert(id.clone(), (host, String::new()));
+                        rooms.insert(id.clone(), PairRoom::new(host, String::new()));
                     }
                 }
             } else {
@@ -1845,13 +1845,14 @@ impl Engine {
             }
         }
         let mut ignored = "room_not_found";
-        for (network, (host, _)) in rooms.iter_mut() {
+        for (network, room) in rooms.iter_mut() {
             if collision.is_some_and(|listener| listener.network != *network) {
                 continue;
             }
             if admission_target.as_ref().is_some_and(|id| id != network) {
                 continue;
             }
+            let host = &room.host;
             let matches = if request.method == "join" {
                 request.entry_admission == host.entry_admission
                     && request.code
@@ -1883,39 +1884,20 @@ impl Engine {
             let replay = if raw_pair && request.method == "reveal" && host.state.approved
                 && !request.public_key.is_empty() && request.public_key == host.state.guest_public
             {
-                pairing::encode(&Request { method: "poll".into(), public_key: String::new(), ..request.clone() }).ok()
+                Some(Request { method: "poll".into(), public_key: String::new(), ..request.clone() })
             } else { None };
-            // The room's shared request limit also counts approval polls. On the
-            // carrier that owns this delivery, bound the transfer separately and
-            // let Host::request authenticate the ticket and validate the offset.
-            let transfer = if raw_pair && host.state.approved
-                && matches!(request.method.as_str(), "chunk" | "received")
-                && request.entry_admission == host.entry_admission
-                && (request.target_network.is_empty() || request.target_network == wire)
-            {
-                running.as_ref().and_then(|running| {
-                    running.pair_delivery.lock().unwrap().as_mut()
-                        .filter(|pending| pending.matches(log.carrier, &host.ticket))
-                        .map(PendingDelivery::allow_transfer_reply)
-                })
-            } else { None };
-            let reply = match transfer {
-                Some(true) => pairing::encode(&host.request(&request).unwrap_or_else(|_| Reply {
-                    id: request.id.clone(),
-                    error: "配对请求无效、已过期或状态已改变".into(),
-                    ..Default::default()
-                })).ok(),
-                Some(false) => {
-                    log.record(&request, started, None, "ignored", Some("delivery_rate_limited"));
-                    return false;
+            let decoded = match room.reply(replay.as_ref().unwrap_or(&request), &wire) {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    ignored = reason;
+                    continue;
                 }
-                None => host.handle(replay.as_deref().unwrap_or(frame), &wire),
             };
-            let Some(reply) = reply else {
-                ignored = if host.ticket.expires <= unix_seconds() { "room_expired" } else { "host_reply_unavailable" };
+            let Ok(reply) = pairing::encode(&decoded) else {
+                ignored = "reply_encode_failed";
                 continue;
             };
-            let decoded = pairing::decode::<Reply>(&reply).expect("host returned an encoded pairing reply");
+            let host = &room.host;
             let first_ticket = collision.is_some() && decoded.ticket.is_some();
             if first_ticket && collision.is_some_and(|listener| !listener.claim(log.carrier, &pipe.cancel)) {
                 log.record(&request, started, None, "ignored", Some("collision_carrier_unavailable"));
@@ -1967,7 +1949,8 @@ impl Engine {
         if let Some(v) = self.guest_states.read().unwrap().get(id) {
             return v.clone();
         }
-        if let Some((host, code)) = self.rooms.lock().unwrap().get(id) {
+        if let Some(room) = self.rooms.lock().unwrap().get(id) {
+            let PairRoom { host, code, .. } = room;
             let s = &host.state;
             let expired = host.ticket.expires <= unix_seconds();
             let active = !expired && !host.delivered && s.outcome.is_empty();
@@ -2011,7 +1994,7 @@ impl Engine {
             "请在主机连接网络后生成直连码"
         );
         let mut rooms = self.rooms.lock().unwrap();
-        if let Some((prior, _)) = rooms.get(id) {
+        if let Some(PairRoom { host: prior, .. }) = rooms.get(id) {
             ensure!(
                 !prior.state.approved || prior.delivered || prior.ticket.expires <= unix_seconds(),
                 "上一台设备仍在接收批准信息"
@@ -2028,7 +2011,7 @@ impl Engine {
             coordinator: false,
         }
         .issue()?;
-        rooms.insert(id.into(), (host, code.clone()));
+        rooms.insert(id.into(), PairRoom::new(host, code.clone()));
         drop(rooms);
         drop(n);
         if let Some(previous) = self.assists.lock().unwrap().remove(id) {
@@ -2212,13 +2195,13 @@ impl Engine {
         {
             let mut rooms = self.rooms.lock().unwrap();
             ensure!(Arc::ptr_eq(&n, &running.config.read().unwrap()), "网络设置已改变，请重新生成直连码");
-            if let Some((prior, _)) = rooms.get(id) {
+            if let Some(PairRoom { host: prior, .. }) = rooms.get(id) {
                 ensure!(
                     !prior.state.approved || prior.delivered || prior.ticket.expires <= unix_seconds(),
                     "上一台设备仍在接收批准信息"
                 );
             }
-            rooms.insert(id.into(), (host, code));
+            rooms.insert(id.into(), PairRoom::new(host, code));
         }
         let stop = running.cancel.child_token();
         if let Some(prior) = self.assists.lock().unwrap().insert(id.into(), stop.clone()) {
@@ -2243,7 +2226,7 @@ impl Engine {
             let mut signaling_expires = invitation_expires;
             let set_ticket_expiry = |expires| {
                 let mut rooms = engine.rooms.lock().unwrap();
-                if let Some((host, _)) = rooms.get_mut(&id)
+                if let Some(PairRoom { host, .. }) = rooms.get_mut(&id)
                     && state["Commitment"] == host.key.commitment.as_str()
                     && host.state.guest_public.is_empty()
                 {
@@ -2274,7 +2257,7 @@ impl Engine {
                 // Retire only the coordinator probe. The selected collision listener
                 // owns its bridge through the approval and credential exchange.
                 if engine.rooms.lock().unwrap().get(&id)
-                    .is_none_or(|(host, _)| !host.state.guest_public.is_empty())
+                    .is_none_or(|room| !room.host.state.guest_public.is_empty())
                 {
                     engine.pair_log("INFO", "首配主机结束 reason=room_removed_or_commitment_revealed".into());
                     break;

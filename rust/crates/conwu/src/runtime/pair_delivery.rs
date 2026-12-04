@@ -1,5 +1,9 @@
 use super::{Event, Reply, Request};
-use conwu_core::pairing::Ticket;
+use conwu_core::{
+    crypto,
+    pairing::{Host, Ticket},
+    unix_seconds,
+};
 use serde_json::json;
 use std::time::Duration;
 use tokio::{
@@ -8,6 +12,90 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod tests;
+
+struct RequestWindow {
+    started: Instant,
+    requests: u8,
+}
+
+impl RequestWindow {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            requests: 0,
+        }
+    }
+
+    fn allow(&mut self, limit: u8) -> bool {
+        if self.started.elapsed() >= Duration::from_secs(1) {
+            *self = Self::new();
+        }
+        if self.requests >= limit {
+            return false;
+        }
+        self.requests += 1;
+        true
+    }
+}
+
+pub(crate) struct PairRoom {
+    pub(crate) host: Host,
+    pub(super) code: String,
+    guest_token: Option<Zeroizing<String>>,
+    unauthenticated: RequestWindow,
+    authenticated: RequestWindow,
+}
+
+impl PairRoom {
+    pub(super) fn new(host: Host, code: String) -> Self {
+        Self {
+            host,
+            code,
+            guest_token: None,
+            unauthenticated: RequestWindow::new(),
+            authenticated: RequestWindow::new(),
+        }
+    }
+
+    pub(super) fn reply(&mut self, request: &Request, network: &str) -> Result<Reply, &'static str> {
+        if self.host.ticket.expires <= unix_seconds() {
+            return Err("room_expired");
+        }
+        if request.entry_admission != self.host.entry_admission
+            || !request.target_network.is_empty() && request.target_network != network
+        {
+            return Err("room_scope_mismatch");
+        }
+        let authenticated = request.method != "join"
+            && request.room == self.host.ticket.room
+            && self.guest_token.as_ref().is_some_and(|token| {
+                crypto::eq(request.token.as_bytes(), token.as_bytes())
+            });
+        // A maximum-size bundle uses 55 chunks. Allow the handshake, receipt and retries.
+        let (window, limit, reason) = if authenticated {
+            (&mut self.authenticated, 64, "delivery_rate_limited")
+        } else {
+            (&mut self.unauthenticated, 5, "unauthenticated_rate_limited")
+        };
+        if !window.allow(limit) {
+            return Err(reason);
+        }
+        // Host::request still validates the ticket and pairing state for every operation.
+        let reply = self.host.request(request).unwrap_or_else(|_| Reply {
+            id: request.id.clone(),
+            error: "配对请求无效、已过期或状态已改变".into(),
+            ..Default::default()
+        });
+        if let Some(ticket) = &reply.ticket {
+            self.guest_token = Some(Zeroizing::new(ticket.token.clone()));
+        }
+        Ok(reply)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct CollisionPath {
@@ -83,8 +171,6 @@ pub(super) struct PendingDelivery {
     expires: i64,
     closed: CancellationToken,
     complete: bool,
-    reply_window: Instant,
-    replies: u8,
 }
 
 impl PendingDelivery {
@@ -95,8 +181,6 @@ impl PendingDelivery {
             expires: ticket.expires,
             closed: closed.clone(),
             complete: false,
-            reply_window: Instant::now(),
-            replies: 0,
         }
     }
 
@@ -114,20 +198,6 @@ impl PendingDelivery {
 
     pub fn finish(&mut self) {
         self.complete = true;
-    }
-
-    pub fn allow_transfer_reply(&mut self) -> bool {
-        // A maximum-size bundle has 55 chunks. Leave room for a receipt and retries.
-        const REPLIES_PER_SECOND: u8 = 64;
-        if self.reply_window.elapsed() >= Duration::from_secs(1) {
-            self.reply_window = Instant::now();
-            self.replies = 0;
-        }
-        if self.replies >= REPLIES_PER_SECOND {
-            return false;
-        }
-        self.replies += 1;
-        true
     }
 }
 

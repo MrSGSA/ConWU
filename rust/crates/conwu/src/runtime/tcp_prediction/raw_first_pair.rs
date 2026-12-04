@@ -562,7 +562,7 @@ fn role_wait_accepts_late_participants_and_preserves_the_attempt_window() {
 #[cfg(test)]
 #[tokio::test]
 async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_poll_replies() -> Result<()> {
-    use crate::{backend::App, runtime::{Event, GuestAttempt, GuestPair}, store::Store};
+    use crate::{backend::App, runtime::{Event, GuestAttempt, GuestPair, pair_delivery::PairRoom}, store::Store};
     use conwu_core::{code::DirectCode, pairing::{self, Host, KeyExchange, Reply}};
     use std::sync::atomic::AtomicUsize;
 
@@ -586,7 +586,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
     let guest_endpoint: SocketAddr = "192.0.2.1:45001".parse()?;
     let target = DirectCode { endpoint: host_endpoint, mode: mode.into(), room: room.ticket.code.clone(), punch: true, coordinator: true };
     let state = serde_json::json!({"Commitment":room.key.commitment});
-    host.engine.rooms.lock().unwrap().insert(id.clone(), (room, String::new()));
+    host.engine.rooms.lock().unwrap().insert(id.clone(), PairRoom::new(room, String::new()));
     let request = Request {
         method: "join".into(), code: target.room.clone(), commitment: key.commitment.clone(), name: "加入端".into(),
         identity: key.identity.clone(), network_settings_version: 1, ..Default::default()
@@ -655,7 +655,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
 
         let approve = async {
             let verification = loop {
-                if let Ok(sas) = host.engine.rooms.lock().unwrap()[&id].0.sas() { break sas; }
+                if let Ok(sas) = host.engine.rooms.lock().unwrap()[&id].host.sas() { break sas; }
                 time::sleep(Duration::from_millis(20)).await;
             };
             time::sleep(Duration::from_secs(10)).await;
@@ -667,7 +667,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
             settings.path_selection = format!("{mode}-only");
             let mut approved = settings.approved(profile, &config.name, &[]);
             approved["TestPayload"] = serde_json::json!("x".repeat(6500));
-            host.engine.rooms.lock().unwrap().get_mut(&id).unwrap().0.approve(profile, &verification, &[], Some(approved))?;
+            host.engine.rooms.lock().unwrap().get_mut(&id).unwrap().host.approve(profile, &verification, &[], Some(approved))?;
             host.engine.install(config).await?;
             Arc::make_mut(&mut running.config.write().unwrap()).settings.path_selection = format!("{mode}-only");
             Ok::<_, anyhow::Error>(())
@@ -707,7 +707,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
         assert!(!peer.pair_delivery_pending());
         {
             let rooms = host.engine.rooms.lock().unwrap();
-            let room = &rooms[&id].0;
+            let room = &rooms[&id].host;
             assert!(room.delivered && !running.pair_delivery_pending());
             let expected = room.state.ciphertext.len().div_ceil(800);
             assert!(expected >= 14);
