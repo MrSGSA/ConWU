@@ -12,22 +12,35 @@ pub(in crate::runtime) struct RawMemberObservation {
     pub(in crate::runtime) path: ObservedPath,
     pub(in crate::runtime) observation: ClientObservation,
     measured: time::Instant,
+    prewarm: Option<(Uuid, discovery::TcpIpv4Route)>,
+}
+
+impl RawMemberObservation {
+    pub(super) async fn egress(&self) -> Result<Egress> {
+        let current = Egress::read(self.path).await.map_err(|error| {
+            if self.prewarm.is_some() { error.context(ExitChanged) } else { error }
+        })?;
+        if let Some((_, route)) = self.prewarm
+            && (current.interface != route.interface || current.gateway != route.gateway)
+        {
+            return Err(ExitChanged.into());
+        }
+        Ok(current)
+    }
 }
 
 #[derive(Default)]
 pub(in crate::runtime) struct RawMemberReconnect {
     pending: Option<RawMemberObservation>,
     used_ports: VecDeque<u16>,
-    prewarm: Option<(Uuid, discovery::TcpIpv4Route)>,
 }
 
 impl RawMemberReconnect {
     pub(in crate::runtime) async fn prepare(&mut self, base: ObservedPath,
         range: Option<crate::model::LocalPortRange>,
     ) -> Result<SocketAddr> {
-        if self.prewarm.take().is_some() { self.pending = None; }
         if let Some(pending) = &self.pending
-            && pending.measured.elapsed() < REPORT_MAX_AGE
+            && pending.prewarm.is_none() && pending.measured.elapsed() < REPORT_MAX_AGE
             && pending.path.local.ip() == base.local.ip()
             && pending.path.mapped.ip() == base.mapped.ip()
             && pending.path.observer == base.observer
@@ -45,7 +58,7 @@ impl RawMemberReconnect {
             return Err(ExitChanged.into());
         }
         let mapped = observation.mapped;
-        self.remember(path, observation);
+        self.remember(path, observation, None);
         Ok(mapped)
     }
 
@@ -53,33 +66,31 @@ impl RawMemberReconnect {
         &mut self, id: Uuid, engine: &Engine, mode: &str, settings: &crate::model::Settings,
     ) -> Result<(TcpAddresses, discovery::TcpIpv4Route, bool)> {
         if let Some(pending) = &self.pending
-            && let Some((attempt, route)) = self.prewarm
+            && let Some((attempt, route)) = pending.prewarm
             && attempt == id && pending.measured.elapsed() < REPORT_MAX_AGE
             && discovery::tcp_ipv4_route(pending.path.observer).await.is_ok_and(|current| current == route)
         {
             return Ok((pending.path.addresses(), route, true));
         }
         self.pending = None;
-        self.prewarm = None;
         let mut excluded = self.used_ports.iter().copied().collect::<Vec<_>>();
         excluded.push(settings.listen_port);
         let port = crate::raw::free_tcp_in(settings.local_port_range, &excluded)?;
         let observation = discovery::observe_tcp_replacement(settings.listen_port, port, &settings.tcp_stun, engine, mode).await?;
         let path = ObservedPath::new(observation.local, observation.mapped, observation.observer)
             .context("预热需要新源端口的 IPv4 STUN 映射")?;
-        let route = discovery::tcp_ipv4_route(path.observer).await?;
-        ensure!(route.source == *path.local.ip(), "预热采样期间物理出口已改变");
-        self.prewarm = Some((id, route));
-        self.remember(path, ClientObservation::tcp(observation));
+        let route = observation.bound_route.context("预热 TCP STUN 未保留绑定出口")?;
+        ensure!(discovery::tcp_ipv4_route(path.observer).await? == route, "预热采样期间物理出口已改变");
+        self.remember(path, ClientObservation::tcp(observation), Some((id, route)));
         Ok((path.addresses(), route, false))
     }
 
-    fn remember(&mut self, path: ObservedPath, observation: ClientObservation) {
+    fn remember(&mut self, path: ObservedPath, observation: ClientObservation, prewarm: Option<(Uuid, discovery::TcpIpv4Route)>) {
         if self.used_ports.len() == RECENT_PORTS {
             self.used_ports.pop_front();
         }
         self.used_ports.push_back(path.local.port());
-        self.pending = Some(RawMemberObservation { path, observation, measured: time::Instant::now() });
+        self.pending = Some(RawMemberObservation { path, observation, measured: time::Instant::now(), prewarm });
     }
 
     pub(in crate::runtime) fn take(&mut self) -> Option<RawMemberObservation> {
@@ -156,6 +167,7 @@ impl Session<'_> {
         let prediction_deadline = deadline - raw_collision::RESERVE;
         let declaration_deadline = deadline - raw_collision::RECOVERY_BUDGET - raw_collision::AUTH_GRACE;
         let plan = async {
+            self.trace.stage("collision_triage");
             let (local, hint) = entry.triage_profile(self.path, &network.settings.tcp_stun, self.stop,
                 &self.trace, supports_port_hints, self.local_port_range).await;
             self.trace.stage("collision_declare_mapping");
@@ -236,7 +248,13 @@ impl Session<'_> {
                     "成员重连接收器不支持同源一维碰撞");
                 control
             } else {
-                let prepare = crate::raw::open_collision_opener(engine, mode, self.path.local.into(), self.target, self.path.observer.into());
+                let prepare = async {
+                    #[cfg(test)]
+                    if let Some(receiver) = engine.test_member_receivers.lock().unwrap().remove(&(self.path.local.into(), true)) {
+                        return Ok(receiver);
+                    }
+                    crate::raw::open_collision_opener(engine, mode, self.path.local.into(), self.target, self.path.observer.into()).await
+                };
                 let receiver = tokio::select! {
                     _ = self.stop.cancelled() => return Ok(false),
                     result = time::timeout_at(deadline, prepare) => result.map_err(|_| Reason::RoundDeadline.expired())??,
@@ -375,6 +393,10 @@ impl Engine {
             ensure!(discovery::raw_route(target.into())? == IpAddr::V4(*path.local.ip()),
                 "重连对端与新 TCP STUN 观察使用不同的本机出口");
             let create_receiver = async {
+                #[cfg(test)]
+                if let Some(receiver) = self.test_member_receivers.lock().unwrap().remove(&(path.local.into(), false)) {
+                    return Ok(receiver);
+                }
                 if collision_deadline.is_some() {
                     prepared.observation.member_collision_receiver(self, mode, target).await
                 } else {
@@ -418,7 +440,7 @@ impl Engine {
                 )).await.unwrap_or(Ok(false));
             }
             trace.stage("check_egress");
-            let entry = self.tcp_prediction.entry(Egress::read(path).await?);
+            let entry = self.tcp_prediction.member_entry(prepared.egress().await?, prepared.prewarm.is_some());
             let session = Session {
                 trace: trace.clone(),
                 components: &self.components,
@@ -436,16 +458,17 @@ impl Engine {
                 stop: &stop,
             };
             let result = tokio::select! {
-                _ = entry.retired.cancelled() => { trace.close("egress_changed"); return Ok(false); },
+                _ = entry.retired.cancelled() => return Err(ExitChanged.into()),
                 result = session.reconnect_raw(self, running, &network, &entry, Some(receiver), collision_deadline,
                     state[raw_collision::PORT_HINT_CAPABILITY] == 1) => result,
             };
-            if result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
+            if prepared.prewarm.is_none() && result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
                 self.tcp_prediction.retire(&entry);
             }
             result
         };
         let result = tokio::select! {
+            biased;
             _ = running.cancel.cancelled() => Ok(false),
             _ = request.cancelled(), if collision_deadline.is_none() => Ok(false),
             result = operation => result,
@@ -463,6 +486,10 @@ impl Engine {
             }
         }
         drop(prepared);
+        if running.cancel.is_cancelled() {
+            trace.close("network_stopped");
+            return Ok(false);
+        }
         if authenticated {
             trace.outer_path(authenticated_outer_path(running));
             trace.stage("mesh_authenticated");
@@ -487,6 +514,8 @@ impl Engine {
 pub(super) fn reconnect_failure(error: &anyhow::Error) -> &'static str {
     if error.is::<StunLeaseLost>() {
         "stun_lease_lost"
+    } else if error.is::<ExitChanged>() {
+        "egress_changed"
     } else if error.downcast_ref::<Reason>() == Some(&Reason::RoundDeadline) {
         "round_deadline"
     } else if error.is::<Reason>() {
@@ -506,6 +535,197 @@ mod tests {
     async fn fresh_base(observer: SocketAddr) -> Result<ObservedPath> {
         let source = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?;
         Ok(ObservedPath::new(source, source, observer).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scheduled_phantun_prewarm_survives_listener_refresh_and_drains_old_carrier() -> Result<()> {
+        use crate::model::LocalPortRange;
+        use super::super::tests::install_peer_with_listener;
+
+        let host = crate::tests::app().await?;
+        let guest = crate::tests::app().await?;
+        let mut owner = Profile::create("phantun")?;
+        let member = Profile::import(&owner.issue(None)?.export()?)?;
+        let a = install_peer_with_listener(&host, owner.clone(), true, "tcp").await?;
+        let b = install_peer_with_listener(&guest, member.clone(), false, "tcp").await?;
+        let address = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let (a_listen, b_listen) = (a.config.read().unwrap().settings.listen_port, b.config.read().unwrap().settings.listen_port);
+        for running in [&a, &b] {
+            Arc::make_mut(&mut running.config.write().unwrap()).settings.path_selection = "phantun-only".into();
+        }
+        let (a_old, a_old_io) = CandidateReceiver::test_member_bridge(address(a_listen), address(b_listen)).await?;
+        let (b_old, b_old_io) = CandidateReceiver::test_member_bridge(address(b_listen), address(a_listen)).await?;
+        let (a_udp, b_udp) = (a_old.socket.local_addr()?, b_old.socket.local_addr()?);
+        let (a_id, b_id) = (a.config.read().unwrap().id.clone(), b.config.read().unwrap().id.clone());
+        let a_old = a_old.serve_scoped_member(&host.engine, "phantun", &a.cancel, &a.raw_reconnect_workers, &a_id);
+        let b_old = b_old.serve_scoped_member(&guest.engine, "phantun", &b.cancel, &b.raw_reconnect_workers, &b_id);
+        a_old_io.send_to(&b.member_greeting(&member)?, a_udp).await?;
+        let old_relay = relay_bridges(a_old_io, b_old_io, a_udp, b_udp);
+        let deadline = time::Instant::now() + Duration::from_secs(5);
+        assert!(wait_for_member_link(&a, deadline, None).await && wait_for_member_link(&b, deadline, None).await);
+        let a_old_route = verified_route(&a, &a_old).context("主机旧承载未认证")?;
+        let b_old_route = verified_route(&b, &b_old).context("加入端旧承载未认证")?;
+        a_old.retain(&host.engine.tracker, a_old_route.clone());
+        b_old.retain(&guest.engine.tracker, b_old_route.clone());
+
+        let a_port = crate::raw::free_tcp_in(None, &[a_listen, b_listen])?;
+        let b_port = crate::raw::free_tcp_in(None, &[a_listen, b_listen, a_port])?;
+        let (coordinator, observer, stop, server, _) = crate::coordinator::prediction_fixture(
+            host.clone(), &owner, |source| async move { Some(source) },
+        ).await?;
+        let _stop = stop.clone().drop_guard();
+        let make_path = |port| ObservedPath::new(address(port), address(port), observer).unwrap();
+        let (a_path, b_path) = (make_path(a_port), make_path(b_port));
+        let (a_listener, b_listener) = (
+            host.engine.tcp_prediction.entry(Egress::read(a_path).await?),
+            guest.engine.tcp_prediction.entry(Egress::read(b_path).await?),
+        );
+
+        // Model a worker hit only after the real member round and collision
+        // barrier have allowed both sides to submit their batches.
+        let (mut spray, a_io) = CandidateReceiver::test_member_bridge(address(a_port), address(b_port)).await?;
+        let (mut idle, _idle_io) = CandidateReceiver::test_member_bridge(address(b_port), address(a_port)).await?;
+        let (mut open, b_io) = CandidateReceiver::test_member_bridge(address(b_port), address(a_port)).await?;
+        let (a_udp, b_udp) = (spray.socket.local_addr()?, open.socket.local_addr()?);
+        let (mut spray_commands, mut idle_commands, mut open_commands) = (
+            spray.test_collision_commands(), idle.test_collision_commands(), open.test_collision_commands(),
+        );
+        host.engine.test_member_receivers.lock().unwrap().insert((address(a_port), false), spray);
+        guest.engine.test_member_receivers.lock().unwrap().extend([
+            ((address(b_port), false), idle), ((address(b_port), true), open),
+        ]);
+        for (running, port) in [(&a, a_port), (&b, b_port)] {
+            let mut config = running.config.write().unwrap();
+            let network = Arc::make_mut(&mut config);
+            network.settings.discovery_mode = "coordinator".into();
+            network.settings.service = format!("http://{coordinator}/");
+            network.settings.tcp_stun = vec![observer.to_string()];
+            network.settings.local_port_range = Some(LocalPortRange { min: port, max: port });
+        }
+        let stale_ip = Ipv4Addr::new(10, 8, 0, 2);
+        let stale = TcpAddresses { local: SocketAddr::from((stale_ip, a_listen)), mapped: address(a_listen), observer };
+        *a.observed_tcp.write().unwrap() = Some(stale);
+        host.engine.physical_link_changed(false).await;
+        let goal = a.mobility.lock().unwrap().goal().context("出口切换未启动预热")?;
+
+        let collision = async {
+            // Both contenders are executing the scheduled round. Simulate a
+            // late failed refresh and a different listener cache generation.
+            tokio::try_join!(worker_command(&mut spray_commands, "punch"), worker_command(&mut idle_commands, "punch"))?;
+            for (app, listener) in [(&host, &a_listener), (&guest, &b_listener)] {
+                app.engine.tcp_prediction.refresh(stale).await;
+                assert!(!listener.retired.is_cancelled());
+                app.engine.tcp_prediction.entry(Egress { local: stale_ip, ..listener.key });
+                assert!(listener.retired.is_cancelled());
+            }
+            let (spray, open) = tokio::try_join!(worker_command(&mut spray_commands, "round-punch"), worker_command(&mut open_commands, "round-punch"))?;
+            assert_eq!(spray["round"], open["round"]);
+            let subround = Uuid::parse_str(spray["round"].as_str().context("缺少子轮编号")?)?;
+            assert!(!a_old_route.is_cancelled() && !b_old_route.is_cancelled());
+            Ok::<_, anyhow::Error>((subround, relay_bridges(a_io, b_io, a_udp, b_udp)))
+        };
+        let receive = async |running: &Running, packet: Vec<u8>| -> Result<()> {
+            time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let delivered = running.memory.as_ref().unwrap().drain();
+                    if !delivered.is_empty() { assert_eq!(delivered, [packet]); break; }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            Ok(())
+        };
+        let (a_ip, b_ip) = (owner.local_ip()?, member.local_ip()?);
+        let payload = async {
+            for marker in 0u32.. {
+                let left = crate::tests::packet(a_ip, b_ip, marker as u8);
+                let right = crate::tests::packet(b_ip, a_ip, marker as u8);
+                a.memory.as_ref().unwrap().inject(left.clone())?;
+                b.memory.as_ref().unwrap().inject(right.clone())?;
+                tokio::try_join!(receive(&b, left), receive(&a, right))?;
+                if a_old_route.is_cancelled() && b_old_route.is_cancelled() { return Ok::<_, anyhow::Error>(()); }
+                time::sleep(Duration::from_millis(60)).await;
+            }
+            unreachable!()
+        };
+        let ((subround, new_relay), ()) = time::timeout(Duration::from_secs(40), async {
+            tokio::try_join!(collision, payload)
+        }).await.context("已排程的 Phantun 预热未完成碰撞、认证和排空")??;
+        for app in [&host, &guest] {
+            time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let journal = std::fs::read_to_string(app.store.root.join("conwu.log.jsonl"))?;
+                    let records: Vec<Value> = journal.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+                    let paths: Vec<_> = records.iter().map(|entry| &entry["path"])
+                        .filter(|path| path["attempt"] == goal.id.to_string()).collect();
+                    let scheduled = paths.iter().find(|path| path["status"] == "member_scheduled" && path["collision"] == true);
+                    if let Some(scheduled) = scheduled && let Some(punch) = records.iter().map(|entry| &entry["punch"])
+                        .find(|punch| punch["round"] == scheduled["round"])
+                    {
+                        assert_eq!(punch["close_reason"], "success");
+                        assert!(punch["stages_ms"]["collision_member_handoff"].is_number());
+                        assert_eq!(punch["collision_workers"][0]["collision"], subround.to_string());
+                        if paths.iter().any(|path| path["status"] == "drain_finished" && path["reason"].is_null()
+                            && path["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 750))
+                        {
+                            assert!(paths.iter().any(|path| path["status"] == "replacement_authenticated"));
+                            assert!(paths.iter().any(|path| path["status"] == "switched"));
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await??;
+        }
+        old_relay.abort();
+        new_relay.abort();
+        stop.cancel();
+        server.await?;
+        tokio::try_join!(host.engine.shutdown(), guest.engine.shutdown())?;
+        Ok(())
+    }
+
+    async fn worker_command(commands: &mut tokio::sync::mpsc::Receiver<Value>, kind: &str) -> Result<Value> {
+        while let Some(command) = commands.recv().await {
+            if command["command"] == kind { return Ok(command); }
+        }
+        anyhow::bail!("工作器在 {kind} 提交前已关闭")
+    }
+
+    #[tokio::test]
+    async fn stopped_prewarm_records_network_shutdown_with_a_live_request_token() -> Result<()> {
+        let app = crate::tests::app().await?;
+        let mut owner = Profile::create("phantun")?;
+        owner.issue(None)?;
+        let running = super::super::tests::install_peer_with_listener(&app, owner.clone(), true, "tcp").await?;
+        let (coordinator, observer, stop, server, _) = crate::coordinator::prediction_fixture(
+            app.clone(), &owner, |source| async move { Some(source) },
+        ).await?;
+        let _stop = stop.clone().drop_guard();
+        let service = format!("http://{coordinator}/");
+        let settings = {
+            let mut config = running.config.write().unwrap();
+            let network = Arc::make_mut(&mut config);
+            network.settings.path_selection = "phantun-only".into();
+            network.settings.discovery_mode = "coordinator".into();
+            network.settings.service = service.clone();
+            network.settings.tcp_stun = vec![observer.to_string()];
+            network.settings.clone()
+        };
+        let mut reconnect = RawMemberReconnect::default();
+        reconnect.prepare_prewarm(Uuid::new_v4(), &app.engine, "phantun", &settings).await?;
+        let client = Client::open(&service, "", false).await?;
+        let trace = Trace::new(Uuid::new_v4(), "reconnect", "member", "phantun");
+        let request = CancellationToken::new();
+        running.cancel.cancel();
+        assert!(!app.engine.predict_private_raw_member(&running, &client, reconnect.take().unwrap(),
+            "phantun", observer, &trace, true, &Value::Null, Some(time::Instant::now() + Duration::from_secs(60)),
+            &request, Some(std::time::Instant::now())).await?);
+        assert!(!request.is_cancelled());
+        assert_eq!(trace.snapshot()["close_reason"], "network_stopped");
+        stop.cancel();
+        server.await?;
+        app.engine.shutdown().await?;
+        Ok(())
     }
 
     #[tokio::test]

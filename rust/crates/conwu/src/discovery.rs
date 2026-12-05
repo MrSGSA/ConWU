@@ -513,6 +513,7 @@ pub struct TcpObservation {
     pub local: SocketAddr,
     pub mapped: SocketAddr,
     pub observer: SocketAddr,
+    pub(crate) bound_route: Option<TcpIpv4Route>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -641,12 +642,12 @@ async fn observe_tcp_before(
 
 async fn observe_tcp_bound(
     local: SocketAddr, remote: SocketAddr, deadline: Option<tokio::time::Instant>,
-    interface: Option<u32>,
+    route: Option<TcpIpv4Route>,
 ) -> Result<TcpObservation> {
     let socket = reusable_tcp_v4()?;
     socket.set_linger(Some(Duration::ZERO))?;
-    if let Some(interface) = interface {
-        conwu_core::nat_tcp_punch::bind_interface(&socket, false, (interface != 0).then_some(interface))?;
+    if let Some(route) = route {
+        conwu_core::nat_tcp_punch::bind_interface(&socket, false, Some(route.interface))?;
     } else {
         bind_source(&socket, local.ip())?;
     }
@@ -663,6 +664,7 @@ async fn observe_tcp_bound(
         local,
         mapped,
         observer: remote,
+        bound_route: route,
     })
 }
 
@@ -1014,10 +1016,11 @@ async fn observe_tcp_impl(
         }
         let budget = std::cmp::min(deadline, tokio::time::Instant::now() + TCP_OBSERVER_ATTEMPT);
         let started = tokio::time::Instant::now();
-        let observed = if let (Some(port), SocketAddr::V4(remote)) = (replacement_port, remote) {
+        let observed = if let Some(port) = replacement_port {
+            let SocketAddr::V4(remote) = remote else { continue; };
             tokio::time::timeout_at(budget, async {
                 let route = tcp_ipv4_route(remote).await.context("解析预热物理出口")?;
-                observe_tcp_bound((route.source, port).into(), remote.into(), Some(budget), Some(route.interface))
+                observe_tcp_bound((route.source, port).into(), remote.into(), Some(budget), Some(route))
                     .await.with_context(|| format!("预热出口 interface={} source={} gateway={:?}", route.interface, route.source, route.gateway))
             }).await.unwrap_or_else(|error| Err(error.into()))
         } else {

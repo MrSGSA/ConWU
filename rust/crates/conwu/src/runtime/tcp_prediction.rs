@@ -164,6 +164,10 @@ impl Egress {
             public: *path.mapped.ip(),
         })
     }
+
+    fn matches(&self, path: ObservedPath) -> bool {
+        self.observer == path.observer && self.local == *path.local.ip() && self.public == *path.mapped.ip()
+    }
 }
 
 #[derive(Clone)]
@@ -369,7 +373,7 @@ impl Cache {
         let path = ObservedPath::for_report(observation, observation.mapped)?;
         let entry = self.0.lock().unwrap().active.get(&path.observer).cloned()?;
         let key = entry.key;
-        if key.local != *path.local.ip() || key.public != *path.mapped.ip() { return None; }
+        if !key.matches(path) { return None; }
         let mapping = entry.dual_ip.try_lock().ok().and_then(|saved| {
             saved.as_ref().and_then(|saved| saved.result.as_ref()).map(|check| check.mapping)
         });
@@ -384,7 +388,7 @@ impl Cache {
     pub(super) async fn link_changed(&self, observation: TcpAddresses, resumed: bool) -> bool {
         let Some(path) = ObservedPath::for_report(observation, observation.mapped) else { return true; };
         let active = self.0.lock().unwrap().active.get(&path.observer)
-            .filter(|entry| entry.key.local == *path.local.ip() && entry.key.public == *path.mapped.ip())
+            .filter(|entry| entry.key.matches(path))
             .cloned();
         let changed = resumed || match Egress::read(path).await {
             // Another network may have already removed the shared profile.
@@ -410,16 +414,34 @@ impl Cache {
         else {
             return;
         };
+        let observed = self.0.lock().unwrap().active.get(&path.observer)
+            .filter(|entry| entry.key.matches(path)).cloned();
         match Egress::read(path).await {
             Ok(key) => { self.entry(key); }
             Err(_) => {
+                let Some(observed) = observed else { return; };
                 let mut entries = self.0.lock().unwrap();
-                if let Some(entry) = entries.active.remove(&path.observer) {
+                if entries.active.get(&path.observer).is_some_and(|entry| Arc::ptr_eq(entry, &observed)) {
+                    let entry = entries.active.remove(&path.observer).unwrap();
                     entry.retired.cancel();
                     entries.recent.insert(entry.key, (time::Instant::now(), entry.data.clone()));
                 }
             }
         }
+    }
+
+    fn member_entry(&self, key: Egress, prewarm: bool) -> Arc<CachedEgress> {
+        if !prewarm { return self.entry(key); }
+        let entries = self.0.lock().unwrap();
+        let data = entries.active.get(&key.observer).filter(|entry| entry.key == key)
+            .map(|entry| entry.data.clone())
+            .or_else(|| entries.recent.get(&key).filter(|(at, _)| at.elapsed() < TARGET_POOL_RECHECK)
+                .map(|(_, data)| data.clone()))
+            .unwrap_or_default();
+        // The replacement has its own verified source and a network-scoped
+        // cancellation token. Listener refreshes may replace their generation
+        // while the replacement is still using this same fingerprint.
+        Arc::new(CachedEgress { key, data, retired: CancellationToken::new() })
     }
 
     fn entry(&self, key: Egress) -> Arc<CachedEgress> {
@@ -2336,8 +2358,14 @@ impl Engine {
         }
         let mode = network.settings.mode()?;
         trace.stage("check_egress");
-        let egress = Egress::read(path).await.inspect_err(|e| { trace.error(e); trace.close("egress_failed"); })?;
-        let entry = self.tcp_prediction.entry(egress);
+        let egress = match warmup {
+            Some(prepared) => prepared.egress().await,
+            None => Egress::read(path).await,
+        }.inspect_err(|error| {
+            trace.error(error);
+            trace.close(if error.is::<ExitChanged>() { "egress_changed" } else { "egress_failed" });
+        })?;
+        let entry = self.tcp_prediction.member_entry(egress, prewarm_after.is_some());
         let stop = request.child_token();
         let _guard = stop.clone().drop_guard();
         let session = Session {
@@ -2420,7 +2448,7 @@ impl Engine {
             }
             result = &mut operation => result,
         };
-        if result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
+        if prewarm_after.is_none() && result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
             self.tcp_prediction.retire(&entry);
         }
         result.inspect_err(|error| {

@@ -514,6 +514,8 @@ struct MemberCoordinator {
 pub struct Engine {
     pub(crate) stun_cursor: Mutex<HashMap<(String, u16), usize>>,
     tcp_prediction: tcp_prediction::Cache,
+    #[cfg(test)]
+    test_member_receivers: Mutex<HashMap<(SocketAddr, bool), crate::raw::CandidateReceiver>>,
     assists: Mutex<HashMap<String, CancellationToken>>,
     pub flow_groups: Mutex<HashMap<String, Arc<crate::flow::Group>>>,
     pub device_name: RwLock<String>,
@@ -549,6 +551,8 @@ impl Engine {
         Arc::new(Self {
             stun_cursor: Mutex::new(HashMap::new()),
             tcp_prediction: tcp_prediction::Cache::default(),
+            #[cfg(test)]
+            test_member_receivers: Mutex::new(HashMap::new()),
             assists: Mutex::new(HashMap::new()),
             flow_groups: Mutex::new(HashMap::new()),
             device_name: RwLock::new("ConWU".into()),
@@ -3163,13 +3167,24 @@ impl Engine {
             } else {
                 Some(attempt.await)
             };
-            if let Some(outcome) = result {
-                let outcome = if tcp_prediction::member_link_verified_since(&running, None, prewarm_after) { RoundOutcome::Connected } else { outcome };
-                if let Some(goal) = prewarm {
-                    running.prewarm_progress(goal, &engine.events, "member_round_finished", json!({
-                        "round":round,"outcome":format!("{outcome:?}"),"cancelled":request.is_cancelled(),
-                    }));
-                }
+            let outcome = result.map(|outcome| {
+                if tcp_prediction::member_link_verified_since(&running, None, prewarm_after) { RoundOutcome::Connected } else { outcome }
+            });
+            let cancelled = if running.cancel.is_cancelled() {
+                Some("network_stopped")
+            } else if request.is_cancelled() && !matches!(outcome, Some(RoundOutcome::Connected)) {
+                Some("round_cancelled")
+            } else {
+                None
+            };
+            if let Some(goal) = prewarm {
+                running.prewarm_progress(goal, &engine.events, "member_round_finished", json!({
+                    "round":round,
+                    "outcome":outcome.filter(|_| cancelled.is_none()).map_or_else(|| "Cancelled".into(), |outcome| format!("{outcome:?}")),
+                    "cancelled":cancelled.is_some(),"reason":cancelled,
+                }));
+            }
+            if let Some(outcome) = outcome.filter(|_| cancelled.is_none()) {
                 running.reconnect.lock().unwrap().complete(round, &request, outcome);
             }
             drop(reservation);

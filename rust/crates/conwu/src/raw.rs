@@ -953,6 +953,7 @@ impl CandidateReceiver {
         self.control.commands = commands;
         self.control.round_summary = true;
         self.control.phantun_punch_options = true;
+        self.control.multi_source_port = true;
         queue
     }
 
