@@ -322,6 +322,11 @@ pub struct Metrics {
 
     pub gateway_endpoint: Option<SocketAddr>,
 }
+struct OutboundPath {
+    network: String,
+    offer_flow_lanes: bool,
+}
+
 struct Route {
     carrier: String,
     nomination: Option<conwu_core::path::Nomination>,
@@ -1388,6 +1393,7 @@ impl Engine {
         endpoint: SocketAddr,
         outbound: Option<String>,
     ) {
+        let outbound = outbound.map(|network| OutboundPath { network, offer_flow_lanes: true });
         self.serve_inner(pipe, mode, endpoint, outbound, None, None, None, None).await;
     }
     pub(crate) async fn serve_collision(
@@ -1405,7 +1411,7 @@ impl Engine {
         mut pipe: Pipe,
         mode: String,
         endpoint: SocketAddr,
-        outbound: Option<String>,
+        outbound: Option<OutboundPath>,
         nomination: Option<(conwu_core::path::Context, i64, Duration)>,
         mut punch_log: Option<tcp_prediction::diagnostics::RoundLog>,
         collision: Option<Arc<CollisionListener>>,
@@ -1420,10 +1426,10 @@ impl Engine {
         let mut last_route_check = Instant::now();
         let mut flow: Option<Arc<crate::flow::Group>> = None;
         let member_scope = raw_bridge.as_ref().and_then(|(_, member)| member.as_deref());
-        if let Some(id) = outbound {
+        if let Some(OutboundPath { network: id, offer_flow_lanes }) = outbound {
             if let Some(running) = self.current(&id) {
                 let n = running.config.read().unwrap().clone();
-                if n.settings.stream_flow_lanes && stream_mode(&mode) {
+                if offer_flow_lanes && n.settings.stream_flow_lanes && stream_mode(&mode) {
                     if let Some(profile) = n.profile.as_ref() {
                         let mut groups = self.flow_groups.lock().unwrap();
                         if groups.len() < 16 {
@@ -1511,6 +1517,16 @@ impl Engine {
                                     &frame,
                                 ) {
                                     groups.insert(group.key.clone(), group.clone());
+                                    drop(groups);
+                                    // Simultaneous open may already have attached the primary
+                                    // route before this authenticated stream offer arrives.
+                                    if accepted.contains(&n.id)
+                                        && let Some(peer) = running.peer.lock().unwrap().as_mut()
+                                        && let Some(attached) = peer.routes.get_mut(&route)
+                                    {
+                                        attached.tx = group.tx.clone();
+                                        attached.flow = Some(group.clone());
+                                    }
                                     flow = Some(group);
                                 }
                             }

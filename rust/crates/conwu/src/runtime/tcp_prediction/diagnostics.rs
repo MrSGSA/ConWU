@@ -283,15 +283,8 @@ impl Trace {
         }));
     }
 
-    pub(super) fn socket_collision_worker(
-        &self, path: crate::runtime::pair_delivery::CollisionPath, sprayer: bool,
-        commands: usize, response: usize, cancelled: usize, timeout: usize,
-    ) {
-        self.inner.lock().unwrap().collision_workers.push(serde_json::json!({
-            "index":path.index + 1,"collision":path.subround,"role":if sprayer { "sprayer" } else { "opener" },
-            "basis":"kernel_connect_submission","commands":commands,"response":response,
-            "cancelled":cancelled,"timeout":timeout,
-        }));
+    pub(super) fn socket_collision_worker(&self, worker: serde_json::Value) {
+        self.inner.lock().unwrap().collision_workers.push(worker);
     }
     pub(in crate::runtime) fn tried_collision(&self) -> bool {
         let data = self.inner.lock().unwrap();

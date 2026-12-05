@@ -2449,9 +2449,14 @@ impl Engine {
             result = async { transport::socket_pipe(stream, &running.cancel) } => result.inspect_err(|e| if let Some(l) = &log { l.trace.error(e); l.trace.close("transport_failed"); })?,
         };
         let engine = self.clone();
-        let id = current.id.clone();
+        // Both sides attach a simultaneously opened stream, but only one
+        // may offer CWF1 lanes on it. Member slots give both peers the same choice.
+        let outbound = super::OutboundPath {
+            network: current.id.clone(),
+            offer_flow_lanes: current.profile.as_ref().is_some_and(|profile| profile.member.slot < peer.slot),
+        };
         if let Some(l) = &log { l.trace.stage("mesh_handoff"); l.trace.close("closed_before_mesh_auth"); }
-        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(id), None, log, None, None).await });
+        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(outbound), None, log, None, None).await });
         Ok(())
     }
 }

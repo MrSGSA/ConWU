@@ -1,27 +1,128 @@
 use super::*;
 use crate::{
-    assistance::raw_collision::{self, Channel, Completion, MemberChannel, Plan, Reason, Settlement},
-    collision_feedback::{Backoff, Round, budget},
+    assistance::raw_collision::{self, Channel, Completion, MemberChannel, OpeningRole, Plan, Reason, Settlement},
+    collision_feedback::{Backoff, Level, Round, budget},
     runtime::pair_delivery::CollisionPath,
 };
-use conwu_core::{crypto, nat_tcp_punch::handover::{connect_bound_on, opening_probe}};
+use conwu_core::{crypto, nat_tcp_punch::handover::bound_socket_on};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::io;
+use serde_json::json;
+use std::{collections::BTreeMap, io};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+use tokio::net::TcpListener;
 
 pub(super) type StreamMatch = (TcpStream, Option<CollisionPath>);
 
-// Kernel connects may retransmit. Bound both the total and the number of
-// pending sockets independently of the userspace carriers' SYN budgets.
-const PENDING_LIMIT: usize = 32;
-const CONNECT_WAIT: Duration = Duration::from_millis(1450);
+// The opener keeps one live socket per port. Sprayer sockets may share their
+// source tuple's address and port across destinations, with a separate ceiling.
+const SPRAY_PENDING_LIMIT: usize = 96;
+const GENTLE_SPRAY_PENDING_LIMIT: usize = 72;
+const CONNECT_WAIT: Duration = Duration::from_millis(1900);
 const SELECTED: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct BatchSize {
+    open: usize,
+    spray: usize,
+    pacing: Duration,
+    spray_pending: usize,
+}
+
+impl BatchSize {
+    fn new(level: Level) -> Self {
+        let (open, spray, pacing) = budget(level, true, false);
+        let spray_pending = if level == Level::Gentle { GENTLE_SPRAY_PENDING_LIMIT } else { SPRAY_PENDING_LIMIT };
+        Self { open, spray, pacing, spray_pending }
+    }
+}
 
 #[derive(Default)]
 struct KernelCounts {
     commands: usize,
     response: usize,
     timeout: usize,
+    cancelled: usize,
+    pending_peak: usize,
+    reused_opener_ports: usize,
+    errors: BTreeMap<(&'static str, Option<i32>, String), usize>,
+    deadlines: BTreeMap<&'static str, usize>,
+    addr_in_use: usize,
+    no_buffers: usize,
+    resets: usize,
+}
+
+impl KernelCounts {
+    fn deadline(&mut self, stage: &'static str) {
+        self.timeout += 1;
+        *self.deadlines.entry(stage).or_default() += 1;
+    }
+
+    fn error(&mut self, stage: &'static str, error: &io::Error) {
+        let kind = error.kind();
+        let code = error.raw_os_error();
+        self.addr_in_use += usize::from(matches!(stage, "bind" | "connect") && kind == io::ErrorKind::AddrInUse);
+        self.resets += usize::from(kind == io::ErrorKind::ConnectionReset);
+        self.no_buffers += usize::from(socket_pressure(code));
+        *self.errors.entry((stage, code, format!("{kind:?}"))).or_default() += 1;
+    }
+
+    fn pressure(&self) -> Option<&'static str> {
+        if self.no_buffers > 0 {
+            Some("socket_resource_pressure")
+        } else if self.addr_in_use >= 4 {
+            Some("address_in_use")
+        } else if self.resets >= 8 && self.resets * 4 >= self.commands {
+            Some("dense_connection_resets")
+        } else {
+            None
+        }
+    }
+
+    fn summary(&self, path: CollisionPath, sprayer: bool, level: Level, elapsed: Duration, end: &'static str) -> Value {
+        let errors: Vec<_> = self.errors.iter().map(|((stage, code, kind), count)| {
+            json!({"stage":stage, "errno":code, "error_kind":kind, "count":count})
+        }).collect();
+        json!({
+            "basis":"kernel_connect_submission","index":path.index + 1,"collision":path.subround,
+            "role":if sprayer { "sprayer" } else { "opener" },
+            "commands":self.commands,"response":self.response,"cancelled":self.cancelled,
+            "timeout":self.timeout,"elapsed_ms":elapsed.as_millis(),"end_reason":end,"pending_peak":self.pending_peak,
+            "opener_ports_reused":self.reused_opener_ports,"os_errors":errors,"local_deadlines":self.deadlines,
+            "socket_backoff":level,"pressure_signal":self.pressure(),
+        })
+    }
+}
+
+fn socket_pressure(code: Option<i32>) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+        matches!(code, Some(WSAENOBUFS | WSAEMFILE))
+    }
+    #[cfg(unix)]
+    {
+        matches!(code, Some(libc::ENOBUFS | libc::ENOMEM | libc::EMFILE | libc::ENFILE))
+    }
+}
+
+enum Failure {
+    Socket(&'static str, io::Error),
+    Deadline(&'static str),
+}
+
+async fn open_candidate(
+    local: SocketAddrV4, peer: SocketAddrV4, sprayer: bool, interface: Option<u32>,
+    path: CollisionPath, connect_end: time::Instant, end: time::Instant,
+) -> std::result::Result<TcpStream, Failure> {
+    let socket = bound_socket_on(local.into(), sprayer, interface)
+        .map_err(|error| Failure::Socket("bind", error))?;
+    let stream = time::timeout_at(connect_end, socket.connect(peer.into())).await
+        .map_err(|_| Failure::Deadline("connect"))?
+        .map_err(|error| Failure::Socket("connect", error))?;
+    time::timeout_at(end.min(time::Instant::now() + CONNECT_WAIT), prove_stream(stream, path, sprayer)).await
+        .map_err(|_| Failure::Deadline("proof"))?
+        .map_err(|error| Failure::Socket("proof", error))
 }
 
 fn proof(path: CollisionPath, sprayer: bool) -> [u8; 32] {
@@ -48,13 +149,18 @@ async fn prove_stream(mut stream: TcpStream, path: CollisionPath, sprayer: bool)
     Ok(stream)
 }
 
-async fn nominate(mut stream: TcpStream, deadline: time::Instant) -> Option<TcpStream> {
+async fn nominate(mut stream: TcpStream, deadline: time::Instant) -> std::result::Result<TcpStream, Failure> {
     let accepted = async {
         stream.write_u8(SELECTED).await?;
-        Ok::<_, io::Error>(stream.read_u8().await? == SELECTED)
+        if stream.read_u8().await? != SELECTED {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "collision selection not acknowledged"));
+        }
+        Ok(())
     };
-    matches!(time::timeout_at(deadline.min(time::Instant::now() + CONNECT_WAIT), accepted).await, Ok(Ok(true)))
-        .then_some(stream)
+    time::timeout_at(deadline.min(time::Instant::now() + CONNECT_WAIT), accepted).await
+        .map_err(|_| Failure::Deadline("nominate"))?
+        .map_err(|error| Failure::Socket("nominate", error))?;
+    Ok(stream)
 }
 
 impl Session<'_> {
@@ -136,33 +242,33 @@ impl Session<'_> {
         backoff: &Arc<Backoff>, deadline: time::Instant,
     ) -> Result<Option<(TcpStream, CollisionPath)>> {
         let feedback = backoff.begin();
-        self.trace.collision_backoff(feedback.level);
         let mut index = 0;
         let mut host_opens = false;
+        let mut previous_no_reply = false;
+        let mut opener_ports = Vec::new();
         let exercise = async {
             while let Some(roles) = plan.round(index, host_opens) {
                 let sprayer = roles.sprayer == slot;
                 let subround = async {
                     self.trace.stage("collision_wait_peer");
-                    let role = self.collision_opening.then(|| {
-                        let probe_available = !sprayer && socket2::Socket::new(socket2::Domain::IPV4,
-                            socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-                            .and_then(|socket| socket.set_ttl_v4(u32::from(raw_collision::OPENING_TTL))).is_ok();
-                        raw_collision::OpeningRole::new(sprayer, probe_available)
-                    });
+                    // The scheduled instant starts both native batches. Each
+                    // connect uses the same default-TTL socket until it finishes.
+                    let role = Some(OpeningRole::new(sprayer, false));
                     let start = self.client.wait_collision_with_opening(channel, self.round, index, role,
                         |timing| self.trace.collision_timing(timing)).await?;
                     let path = CollisionPath { round: self.round, subround: start.id, index };
                     self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
-                    if sprayer { time::sleep_until(start.spray_at()).await; }
-                    let hairpin_tail = index > 0 && self.path.mapped.ip() == self.target.ip() && feedback.zero_response();
-                    let window = if hairpin_tail { Duration::from_secs(5) } else { raw_collision::ACTIVE_WINDOW };
+                    let hairpin_tail = index > 0 && self.path.mapped.ip() == self.target.ip() && previous_no_reply;
+                    let window = if hairpin_tail { Duration::from_secs(5) } else { raw_collision::WINDOW };
+                    let level = feedback.native_level();
+                    self.trace.collision_backoff(level);
                     let end = (start.at + window).min(deadline);
-                    let (stream, counts, cancelled) = self.stream_batch(path, sprayer, hint, &feedback, &start, plan.pressure, end).await;
-                    feedback.registered();
-                    feedback.reported(counts.commands as u64, counts.response as u64);
-                    self.trace.socket_collision_worker(path, sprayer, counts.commands, counts.response, cancelled, counts.timeout);
-                    if hairpin_tail && counts.response == 0 { self.trace.stage("hairpin_unsupported_suspected"); }
+                    let (stream, counts) = self.stream_batch(path, sprayer, hint, &feedback, level, end, &mut opener_ports).await;
+                    let pressured = counts.pressure().is_some();
+                    if pressured { opener_ports.clear(); }
+                    previous_no_reply = counts.commands > 0 && counts.response == 0 && !pressured;
+                    feedback.native_result(counts.response, pressured);
+                    if hairpin_tail && previous_no_reply { self.trace.stage("hairpin_unsupported_suspected"); }
                     Ok::<_, anyhow::Error>((stream, path))
                 };
                 let attempted = if sprayer {
@@ -196,7 +302,6 @@ impl Session<'_> {
                 index += 1;
             }
             self.trace.stage("collision_exhausted");
-            feedback.exhausted();
             if plan.dual_edm { self.trace.ipv4_guidance(); }
             Ok(None)
         };
@@ -217,66 +322,87 @@ impl Session<'_> {
 
     async fn stream_batch(
         &self, path: CollisionPath, sprayer: bool, hint: Option<&PortHint>, feedback: &Round,
-        start: &raw_collision::StartTime, pressure: bool, deadline: time::Instant,
-    ) -> (Option<TcpStream>, KernelCounts, usize) {
-        let (open, spray, pacing) = budget(feedback.level, true, pressure);
-        self.trace.collision_budget(path.index, (open, spray, pacing));
-        let count = if sprayer { spray } else { open };
-        let Ok(interface) = discovery::source_interface((*self.path.local.ip()).into()) else {
-            return (None, KernelCounts::default(), 0);
+        level: Level, deadline: time::Instant, openers: &mut Vec<u16>,
+    ) -> (Option<TcpStream>, KernelCounts) {
+        let began = time::Instant::now();
+        let size = BatchSize::new(level);
+        self.trace.collision_budget(path.index, (size.open, size.spray, size.pacing));
+        let mut counts = KernelCounts::default();
+        let interface = match discovery::source_interface((*self.path.local.ip()).into()) {
+            Ok(interface) => interface,
+            Err(error) => {
+                self.trace.error(&error);
+                self.trace.socket_collision_worker(counts.summary(
+                    path, sprayer, level, began.elapsed(), "source_interface_unavailable",
+                ));
+                return (None, counts);
+            }
         };
-        let seed = u64::from_le_bytes(crypto::random::<8>());
-        let mut ports = if sprayer { feedback.spray_ports(path.round, path.index, count, hint) }
-            else { crate::collision_feedback::opener_ports(seed, self.path.local, count, self.local_port_range) }.into_iter().peekable();
+        let reused = openers.len().min(size.open);
+        let mut ports = if sprayer {
+            openers.clear();
+            feedback.spray_ports(path.round, path.index, size.spray, hint)
+        } else {
+            if openers.len() < size.open {
+                let seed = u64::from_le_bytes(crypto::random::<8>());
+                for port in crate::collision_feedback::opener_ports(seed, self.path.local, size.open, self.local_port_range) {
+                    if !openers.contains(&port) { openers.push(port); }
+                    if openers.len() == size.open { break; }
+                }
+            }
+            // Rebinding the same source tuple can renew any NAT mapping
+            // surviving the previous subround with the same role.
+            openers.iter().copied().take(size.open).collect()
+        }.into_iter().peekable();
+        let limit = if sprayer { size.spray_pending } else { size.open };
         let mut pending = FuturesUnordered::new();
         let mut next = time::Instant::now();
-        let mut counts = KernelCounts::default();
-        let winner = loop {
-            if pending.is_empty() && ports.peek().is_none() { break None; }
+        let (winner, end) = loop {
+            let launch = ports.peek().is_some() && counts.pressure().is_none();
+            if pending.is_empty() && !launch {
+                break (None, if counts.pressure().is_some() { "socket_pressure" } else { "out_of_candidates" });
+            }
             tokio::select! {
                 biased;
-                _ = self.stop.cancelled() => break None,
-                _ = time::sleep_until(deadline) => break None,
+                _ = self.stop.cancelled() => break (None, "cancelled"),
+                _ = time::sleep_until(deadline) => break (None, "subround_deadline"),
                 result = pending.next(), if !pending.is_empty() => {
-                    match result {
-                        Some(Ok(Ok(stream))) => {
+                    let failure = match result.expect("pending is not empty") {
+                        Ok(stream) => {
                             counts.response += 1;
-                            if !sprayer { break Some(stream); }
-                            if let Some(stream) = nominate(stream, deadline).await { break Some(stream); }
+                            if !sprayer { break (Some(stream), "winner"); }
+                            match nominate(stream, deadline).await {
+                                Ok(stream) => break (Some(stream), "winner"),
+                                Err(error) => error,
+                            }
                         }
-                        Some(Err(_)) => counts.timeout += 1,
-                        _ => {}
+                        Err(error) => error,
+                    };
+                    match failure {
+                        Failure::Socket(stage, error) => counts.error(stage, &error),
+                        Failure::Deadline(stage) => counts.deadline(stage),
                     }
                 }
-                _ = time::sleep_until(next), if pending.len() < PENDING_LIMIT && ports.peek().is_some() => {
+                _ = time::sleep_until(next), if launch && pending.len() < limit => {
                     let port = ports.next().unwrap();
                     let (local, peer) = if sprayer {
                         (self.path.local, SocketAddrV4::new(*self.target.ip(), port))
-                    } else { (SocketAddrV4::new(*self.path.local.ip(), port), self.target) };
-                    next = time::Instant::now() + pacing;
+                    } else {
+                        (SocketAddrV4::new(*self.path.local.ip(), port), self.target)
+                    };
+                    let launched = time::Instant::now();
+                    next = launched + size.pacing;
+                    counts.reused_opener_ports += usize::from(!sprayer && counts.commands < reused);
                     counts.commands += 1;
-                    let setup_end = (time::Instant::now() + CONNECT_WAIT).min(deadline);
-                    pending.push(time::timeout_at(setup_end, async move {
-                        if !sprayer && let Some(ttl) = start.opening_ttl() {
-                            match opening_probe(local.into(), peer.into(), interface, ttl) {
-                                Ok(probe) => {
-                                    time::sleep(Duration::from_millis(35)).await;
-                                    drop(probe);
-                                    time::sleep_until(start.spray_at()).await;
-                                }
-                                Err(error) => {
-                                    self.trace.stage("collision_opening_probe_fallback");
-                                    tracing::debug!(parent = %path.round, %error, "低 TTL TCP 探针未送出，使用默认 TTL");
-                                }
-                            }
-                        }
-                        let stream = connect_bound_on(local.into(), peer.into(), sprayer, interface).await?;
-                        prove_stream(stream, path, sprayer).await
-                    }));
+                    let connect_end = if sprayer { (launched + CONNECT_WAIT).min(deadline) } else { deadline };
+                    pending.push(open_candidate(local, peer, sprayer, interface, path, connect_end, deadline));
+                    counts.pending_peak = counts.pending_peak.max(pending.len());
                 }
             }
         };
-        (winner, counts, pending.len())
+        counts.cancelled = pending.len();
+        self.trace.socket_collision_worker(counts.summary(path, sprayer, level, began.elapsed(), end));
+        (winner, counts)
     }
 }
 
@@ -295,9 +421,14 @@ async fn selected_socket_carries_data_after_collision_proof() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     let client = async {
-        let stream = connect_bound_on("127.0.0.1:0".parse()?, address, false, None).await?;
-        let stream = prove_stream(stream, path, true).await?;
-        let mut stream = nominate(stream, time::Instant::now() + Duration::from_secs(1)).await.context("socket not selected")?;
+        let SocketAddr::V4(address) = address else { unreachable!() };
+        let end = time::Instant::now() + Duration::from_secs(1);
+        let stream = open_candidate("127.0.0.1:0".parse()?, address, true, None, path, end, end).await
+            .map_err(|_| anyhow::anyhow!("candidate did not authenticate"))?;
+        let default = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        assert_eq!(stream.ttl()?, default.ttl_v4()?);
+        let mut stream = nominate(stream, time::Instant::now() + Duration::from_secs(1)).await
+            .map_err(|_| anyhow::anyhow!("socket not selected"))?;
         stream.write_all(b"mesh").await?;
         let mut reply = [0; 3];
         stream.read_exact(&mut reply).await?;
@@ -320,4 +451,238 @@ async fn another_collision_cannot_nominate_the_socket() -> Result<()> {
     assert_eq!(left.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(right.unwrap_err().kind(), io::ErrorKind::InvalidData);
     Ok(())
+}
+
+#[test]
+fn native_collision_budget_and_feedback_distinguish_misses_from_pressure() {
+    let backoff = Arc::new(Backoff::default());
+    let normal = BatchSize::new(Level::Normal);
+    assert_eq!((normal.open, normal.spray, normal.pacing.as_millis()), (128, 192, 12));
+    let gentle = BatchSize::new(Level::Gentle);
+    assert_eq!((gentle.open, gentle.spray, gentle.pacing.as_millis()), (96, 192, 18));
+    assert!(gentle.open * gentle.spray >= normal.open * normal.spray / 2);
+    assert!(gentle.spray_pending < normal.spray_pending);
+
+    for _ in 0..3 {
+        let round = backoff.begin();
+        let mut misses = KernelCounts { commands: 192, ..Default::default() };
+        for _ in 0..80 {
+            misses.deadline("connect");
+            misses.error("connect", &io::Error::from(io::ErrorKind::ConnectionRefused));
+        }
+        assert_eq!(misses.pressure(), None);
+        round.native_result(misses.response, misses.pressure().is_some());
+        assert_eq!(backoff.begin().native_level(), Level::Normal);
+    }
+
+    let round = backoff.begin();
+    let mut busy = KernelCounts::default();
+    for _ in 0..3 {
+        busy.error("bind", &io::Error::from(io::ErrorKind::AddrInUse));
+    }
+    assert_eq!(busy.pressure(), None);
+    busy.error("bind", &io::Error::from(io::ErrorKind::AddrInUse));
+    assert_eq!(busy.pressure(), Some("address_in_use"));
+    round.native_result(busy.response, busy.pressure().is_some());
+    assert_eq!(backoff.begin().native_level(), Level::Gentle);
+    backoff.begin().native_result(1, false);
+    round.native_result(0, true);
+    assert_eq!(backoff.begin().native_level(), Level::Normal);
+}
+
+#[test]
+fn native_collision_reports_socket_errors_and_local_deadlines_independently() {
+    let mut counts = KernelCounts { commands: 32, ..Default::default() };
+    for _ in 0..8 {
+        counts.error("connect", &io::Error::from(io::ErrorKind::ConnectionReset));
+    }
+    assert_eq!(counts.pressure(), Some("dense_connection_resets"));
+    counts.commands = 100;
+    assert_eq!(counts.pressure(), None);
+    counts.deadline("proof");
+    #[cfg(windows)]
+    let no_buffers = windows_sys::Win32::Networking::WinSock::WSAENOBUFS;
+    #[cfg(unix)]
+    let no_buffers = libc::ENOBUFS;
+    counts.error("bind", &io::Error::from_raw_os_error(no_buffers));
+    let path = CollisionPath { round: Uuid::new_v4(), subround: Uuid::new_v4(), index: 1 };
+    let observed = counts.summary(path, true, Level::Normal, Duration::from_millis(13), "exhausted");
+    assert_eq!(observed["os_errors"][0]["errno"], no_buffers);
+    assert_eq!(observed["os_errors"][1]["error_kind"], "ConnectionReset");
+    assert_eq!(observed["os_errors"][1]["count"], 8);
+    assert_eq!(observed["local_deadlines"]["proof"], 1);
+    assert_eq!(observed["elapsed_ms"], 13);
+    assert_eq!(observed["pressure_signal"], "socket_resource_pressure");
+}
+
+#[tokio::test]
+async fn native_sprayer_reuses_the_source_port_across_two_live_destinations() -> Result<()> {
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let first = bound_socket_on("127.0.0.1:0".parse()?, true, None)?;
+    let local = first.local_addr()?;
+    let second = bound_socket_on(local, true, None)?;
+    let (left, right, (_, from_a), (_, from_b)) = tokio::try_join!(
+        first.connect(a.local_addr()?), second.connect(b.local_addr()?), a.accept(), b.accept(),
+    )?;
+    assert_eq!(left.local_addr()?, local);
+    assert_eq!(right.local_addr()?, local);
+    assert_eq!(from_a, from_b);
+    Ok(())
+}
+
+#[cfg(test)]
+async fn nominated_pair(path: CollisionPath) -> Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let SocketAddr::V4(address) = listener.local_addr()? else { unreachable!() };
+    let end = time::Instant::now() + Duration::from_secs(3);
+    let server = async {
+        let (stream, _) = listener.accept().await?;
+        Ok::<_, anyhow::Error>(prove_stream(stream, path, false).await?)
+    };
+    let client = async {
+        let stream = open_candidate("127.0.0.1:0".parse()?, address, true, None, path, end, end).await
+            .map_err(|_| anyhow::anyhow!("candidate did not authenticate"))?;
+        nominate(stream, end).await.map_err(|_| anyhow::anyhow!("candidate was not selected"))
+    };
+    time::timeout_at(end, async { tokio::try_join!(server, client) }).await?
+}
+
+#[cfg(test)]
+async fn expect_split_link_and_payload(a: &Running, b: &Running) -> Result<()> {
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            if [a, b].iter().all(|running| {
+                let metrics = running.metrics.read().unwrap();
+                metrics.connected && metrics.stream_flows["negotiated"] == true
+            }) {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.context("TCP 流分离未完成协商")?;
+    let ip = |running: &Running| running.config.read().unwrap().profile.as_ref().unwrap().local_ip();
+    let (a_ip, b_ip) = (ip(a)?, ip(b)?);
+    let inbound = crate::tests::packet(b_ip, a_ip, 93);
+    let outbound = crate::tests::packet(a_ip, b_ip, 92);
+    let (a_memory, b_memory) = (a.memory.as_ref().unwrap(), b.memory.as_ref().unwrap());
+    a_memory.inject(outbound.clone())?;
+    b_memory.inject(inbound.clone())?;
+    time::timeout(Duration::from_secs(3), async {
+        while [a, b].iter().any(|running| running.metrics.read().unwrap().received == 0) {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await?;
+    assert_eq!(a_memory.drain(), [inbound]);
+    assert_eq!(b_memory.drain(), [outbound]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn split_tcp_collision_carries_approval_and_authenticates_after_cold_stop() -> Result<()> {
+    use crate::{backend::App, runtime::{CollisionListener, Event, GuestAttempt, GuestPair, pair_delivery::PairRoom}, store::Store};
+    use conwu_core::{code::DirectCode, pairing::{Host, KeyExchange, Request}};
+
+    let host = crate::tests::app().await?;
+    let guest_root = host.store.root.join("collision-guest");
+    let (guest, mut events) = App::open(Arc::new(Store::open(&guest_root)?), guest_root.join("components"), true)?;
+    let owner = Profile::create("tcp")?;
+    let running = super::tests::install_peer_with_listener(&host, owner, true, "tcp").await?;
+    let host_id = running.config.read().unwrap().id.clone();
+    Arc::make_mut(&mut running.config.write().unwrap()).settings.stream_flow_lanes = true;
+
+    let result = time::timeout(Duration::from_secs(17), async {
+        let path = CollisionPath { round: Uuid::new_v4(), subround: Uuid::new_v4(), index: 1 };
+        let (left, right) = nominated_pair(path).await?;
+        let endpoint = left.local_addr()?;
+        let room = Host::new("主机", None)?;
+        let target = DirectCode { endpoint, mode:"tcp".into(), room:room.ticket.code.clone(), punch:true, coordinator:true };
+        host.engine.rooms.lock().unwrap().insert(host_id.clone(), PairRoom::new(room, String::new()));
+        let receiver = Arc::new(CollisionListener::new(&host_id, path));
+        let remote = left.peer_addr()?;
+        let pipe = transport::socket_pipe(left, &running.cancel)?;
+        host.engine.tracker.spawn(host.engine.clone().serve_collision(pipe, "tcp".into(), remote, receiver));
+
+        let guest_id = conwu_core::id();
+        let guest_private = guest.db.read().unwrap().node_private.clone();
+        let key = KeyExchange::new(Some(&guest_private))?;
+        let stop = CancellationToken::new();
+        let finished = CancellationToken::new();
+        guest.engine.guests.lock().unwrap().insert(guest_id.clone(), GuestAttempt {
+            stop:stop.clone(), finished:finished.clone(), disable_collision:false,
+            local_port_range:None, collision_backoff:Arc::default(),
+        });
+        let mut pipe = transport::socket_pipe(right, &guest.engine.cancel)?;
+        let mut request = Request { method:"join".into(), code:target.room.clone(), commitment:key.commitment.clone(),
+            name:"加入端".into(), identity:key.identity.clone(), network_settings_version:1, ..Default::default() };
+        let ticket = crate::runtime::rpc(&mut pipe, &mut request, &stop).await?.ticket.context("缺少碰撞首配票据")?;
+
+        let approve = async {
+            let verification = loop {
+                if let Ok(value) = host.engine.rooms.lock().unwrap()[&host_id].host.sas() { break value; }
+                time::sleep(Duration::from_millis(20)).await;
+            };
+            let mut config = running.config.read().unwrap().as_ref().clone();
+            let owner = config.profile.as_mut().unwrap();
+            let approved = config.settings.approved(owner, &config.name, &[]);
+            host.engine.rooms.lock().unwrap().get_mut(&host_id).unwrap().host.approve(owner, &verification, &[], Some(approved))?;
+            host.engine.install(config).await
+        };
+        let install = async {
+            while let Some(event) = events.recv().await {
+                let Event::Joined { id, profile, mut settings, installed, reply, .. } = event else { continue };
+                assert_eq!(id, guest_id);
+                assert!(settings.stream_flow_lanes);
+                settings.listen_port = crate::raw::free_tcp()?;
+                settings.source_port = crate::raw::free_tcp_excluding(&[settings.listen_port])?;
+                let mut config = running.config.read().unwrap().as_ref().clone();
+                config.id = id.clone();
+                config.created_here = false;
+                config.profile = Some(profile);
+                config.settings = settings;
+                guest.engine.install(config).await?;
+                installed.context("加入端必须复用碰撞连接")?.send(()).ok().context("加入端已放弃交接")?;
+                reply.send(Ok(())).ok().context("加入端已结束批准流程")?;
+                return guest.engine.current(&id).context("加入端运行实例缺失");
+            }
+            anyhow::bail!("加入端未收到批准配置")
+        };
+        let finish = async {
+            let _finished = finished.drop_guard();
+            guest.engine.finish_guest_pair(GuestPair {
+                id:&guest_id, target:&target, key:&key, node_private:&guest_private, rejoin_digest:None,
+                coordinated:true, collision:Some(path), stream_peer:Some(endpoint), observation:None, stop:&stop,
+            }, pipe, ticket).await
+        };
+        let (_, joined, ()) = tokio::try_join!(approve, install, finish)?;
+        expect_split_link_and_payload(&running, &joined).await?;
+        assert!(host.engine.rooms.lock().unwrap()[&host_id].host.delivered);
+        guest.engine.cancel_guest(&guest_id);
+
+        let a_config = running.config.read().unwrap().as_ref().clone();
+        let b_config = joined.config.read().unwrap().as_ref().clone();
+        tokio::try_join!(host.engine.remove(&host_id), guest.engine.remove(&guest_id))?;
+        assert!(running.cancel.is_cancelled() && joined.cancel.is_cancelled());
+        tokio::try_join!(host.engine.install(a_config), guest.engine.install(b_config))?;
+        let a = host.engine.current(&host_id).context("主机冷启动失败")?;
+        let b = guest.engine.current(&guest_id).context("加入端冷启动失败")?;
+        assert_ne!(a.boot, running.boot);
+        assert_ne!(b.boot, joined.boot);
+        let configure = |running: &Running| {
+            let mut config = running.config.write().unwrap();
+            Arc::make_mut(&mut config).settings.discovery_mode = "coordinator".into();
+            config.clone()
+        };
+        let (a_config, b_config) = (configure(&a), configure(&b));
+        let a_peer = remote_member(a_config.profile.as_ref().unwrap()).unwrap();
+        let b_peer = remote_member(b_config.profile.as_ref().unwrap()).unwrap();
+        let (left, right) = nominated_pair(CollisionPath { round:Uuid::new_v4(), subround:Uuid::new_v4(), index:0 }).await?;
+        tokio::try_join!(
+            host.engine.serve_predicted_socket(&a, &a_config, &a_peer, left, None),
+            guest.engine.serve_predicted_socket(&b, &b_config, &b_peer, right, None),
+        )?;
+        expect_split_link_and_payload(&a, &b).await
+    }).await;
+    tokio::try_join!(host.engine.shutdown(), guest.engine.shutdown())?;
+    result?
 }

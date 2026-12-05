@@ -2,12 +2,13 @@ use crate::raw::{Control, PhantunPunchOptions};
 use anyhow::Result;
 use conwu_core::nat_tcp_punch::collision::{self, PortHint, SprayPermutation};
 use serde::Serialize;
-use std::{collections::HashSet, net::SocketAddrV4, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::HashSet, net::SocketAddrV4, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const ZERO_RESPONSE_LIMIT: usize = 2;
+const NATIVE_PRESSURE_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,9 +22,8 @@ pub(crate) fn budget(level: Level, kernel: bool, pressure: bool) -> (usize, usiz
         (false, Level::Gentle, _) => (96, 384, 8),
         (false, Level::Normal, true) => (128, 512, 3),
         (false, Level::Normal, false) => (collision::EDM_OPEN_PORTS, collision::STRATA_COUNT, 3),
-        (true, Level::Gentle, _) => (24, 72, 36),
-        (true, Level::Normal, true) => (40, 112, 20),
-        (true, Level::Normal, false) => (64, 96, 20),
+        (true, Level::Gentle, _) => (96, 192, 18),
+        (true, Level::Normal, _) => (128, 192, 12),
     };
     (open, spray, Duration::from_millis(pace))
 }
@@ -36,6 +36,7 @@ struct History {
     latest: u64,
     responded: u64,
     zero: Vec<u64>,
+    native_pressure: Option<(u64, Instant)>,
 }
 
 impl Backoff {
@@ -50,6 +51,7 @@ impl Backoff {
         let mut history = self.0.lock().unwrap();
         history.responded = history.latest;
         history.zero.clear();
+        history.native_pressure = None;
     }
 
     fn response(&self, number: u64) {
@@ -57,6 +59,9 @@ impl Backoff {
         history.responded = history.responded.max(number);
         let responded = history.responded;
         history.zero.retain(|&failed| failed > responded);
+        if history.native_pressure.is_some_and(|(round, _)| round <= responded) {
+            history.native_pressure = None;
+        }
     }
 
     fn zero(&self, number: u64) {
@@ -103,6 +108,28 @@ pub(crate) struct Batch<'a> {
 }
 
 impl Round {
+    pub(crate) fn native_level(&self) -> Level {
+        let history = self.backoff.0.lock().unwrap();
+        if history.native_pressure.is_some_and(|(_, until)| Instant::now() < until) {
+            Level::Gentle
+        } else {
+            Level::Normal
+        }
+    }
+
+    pub(crate) fn native_result(&self, response: usize, pressure: bool) {
+        if response > 0 {
+            self.backoff.response(self.number);
+        } else if pressure {
+            let mut history = self.backoff.0.lock().unwrap();
+            if self.number > history.responded
+                && history.native_pressure.is_none_or(|(round, _)| round <= self.number)
+            {
+                history.native_pressure = Some((self.number, Instant::now() + NATIVE_PRESSURE_COOLDOWN));
+            }
+        }
+    }
+
     pub(crate) fn spray_ports(&self, parent: Uuid, index: usize, count: usize, hint: Option<&PortHint>) -> Vec<u16> {
         let mut state = self.spray.lock().unwrap();
         let (left, right) = parent.as_u64_pair();

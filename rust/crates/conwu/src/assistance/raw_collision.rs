@@ -885,6 +885,27 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn default_ttl_opener_and_sprayer_share_the_armed_start() -> Result<()> {
+        let now = Instant::now();
+        let end = now + ROUND_LIFETIME;
+        let round = Uuid::new_v4();
+        let update = |slot, ack| Update { round, index: 0, ack, timing: None,
+            opening_role: Some(OpeningRole::new(slot == 1, false)) };
+        let mut schedule = Schedule::default();
+        assert!(schedule.update_with_timing(0, update(0, None), now, end, true, true)?.0.is_none());
+        let start = schedule.update_with_timing(1, update(1, None), now, end, true, true)?.0.unwrap();
+        for slot in 0..2 {
+            let reply = schedule.update_with_timing(slot, update(slot, Some(start.id)), now, end, true, true)?.0.unwrap();
+            assert_eq!(reply.armed, slot == 1);
+            let at = time::Instant::from_std(now + START_LEAD);
+            let go = StartTime { id: reply.id, at, opening: reply.opening };
+            assert_eq!(go.opening_ttl(), None);
+            assert_eq!(go.spray_at(), at);
+        }
+        Ok(())
+    }
+
     fn check_both_subrounds(later_fallback: Duration) -> Result<()> {
         let mut schedule = Schedule::default();
         let round = Uuid::new_v4();

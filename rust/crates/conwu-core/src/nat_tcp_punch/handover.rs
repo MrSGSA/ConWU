@@ -55,19 +55,13 @@ pub async fn connect_bound(local: SocketAddr, peer: SocketAddr, reuse_address: b
 }
 
 pub async fn connect_bound_on(local: SocketAddr, peer: SocketAddr, reuse_address: bool, interface: Option<u32>) -> io::Result<TcpStream> {
-    let socket = bind_tcp(local, reuse_address)?;
-    super::bind_interface(&socket, local.is_ipv6(), interface)?;
-    tokio::net::TcpSocket::from_std_stream(socket.into()).connect(peer).await
+    bound_socket_on(local, reuse_address, interface)?.connect(peer).await
 }
 
-/// Submit a disposable low-TTL opener. The formal TCP socket is separate,
-/// including on Winsock where changing a pending socket's TTL can fail.
-pub fn opening_probe(local: SocketAddr, peer: SocketAddr, interface: Option<u32>, ttl: u8) -> io::Result<Socket> {
-    let socket = bind_tcp(local, false)?;
-    super::bind_interface(&socket, false, interface)?;
-    socket.set_ttl_v4(u32::from(ttl))?;
-    start_connect(&socket, &peer.into())?;
-    Ok(socket)
+pub fn bound_socket_on(local: SocketAddr, reuse_address: bool, interface: Option<u32>) -> io::Result<tokio::net::TcpSocket> {
+    let socket = bind_tcp(local, reuse_address)?;
+    super::bind_interface(&socket, local.is_ipv6(), interface)?;
+    Ok(tokio::net::TcpSocket::from_std_stream(socket.into()))
 }
 
 #[derive(Clone, Copy, Debug)]
