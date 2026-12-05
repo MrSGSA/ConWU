@@ -7,8 +7,9 @@ use crate::{
 use conwu_core::{crypto, nat_tcp_punch::handover::bound_socket_on};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::json;
-use std::{collections::BTreeMap, io};
+use std::{collections::{BTreeMap, HashSet}, io};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpSocket;
 #[cfg(test)]
 use tokio::net::TcpListener;
 
@@ -19,6 +20,7 @@ pub(super) type StreamMatch = (TcpStream, Option<CollisionPath>);
 const SPRAY_PENDING_LIMIT: usize = 96;
 const GENTLE_SPRAY_PENDING_LIMIT: usize = 72;
 const CONNECT_WAIT: Duration = Duration::from_millis(1900);
+const BIND_ATTEMPTS: usize = 4;
 const SELECTED: u8 = 1;
 
 #[derive(Clone, Copy)]
@@ -45,6 +47,8 @@ struct KernelCounts {
     cancelled: usize,
     pending_peak: usize,
     reused_opener_ports: usize,
+    bind_conflicts_recovered: usize,
+    bind_exhausted: usize,
     errors: BTreeMap<(&'static str, Option<i32>, String), usize>,
     deadlines: BTreeMap<&'static str, usize>,
     addr_in_use: usize,
@@ -64,7 +68,11 @@ impl KernelCounts {
         self.addr_in_use += usize::from(matches!(stage, "bind" | "connect") && kind == io::ErrorKind::AddrInUse);
         self.resets += usize::from(kind == io::ErrorKind::ConnectionReset);
         self.no_buffers += usize::from(socket_pressure(code));
-        *self.errors.entry((stage, code, format!("{kind:?}"))).or_default() += 1;
+        self.os_error(stage, error);
+    }
+
+    fn os_error(&mut self, stage: &'static str, error: &io::Error) {
+        *self.errors.entry((stage, error.raw_os_error(), format!("{:?}", error.kind()))).or_default() += 1;
     }
 
     fn pressure(&self) -> Option<&'static str> {
@@ -89,6 +97,7 @@ impl KernelCounts {
             "commands":self.commands,"response":self.response,"cancelled":self.cancelled,
             "timeout":self.timeout,"elapsed_ms":elapsed.as_millis(),"end_reason":end,"pending_peak":self.pending_peak,
             "opener_ports_reused":self.reused_opener_ports,"os_errors":errors,"local_deadlines":self.deadlines,
+            "bind_conflicts_recovered":self.bind_conflicts_recovered,"bind_exhausted":self.bind_exhausted,
             "socket_backoff":level,"pressure_signal":self.pressure(),
         })
     }
@@ -111,12 +120,50 @@ enum Failure {
     Deadline(&'static str),
 }
 
+fn bind_collision_socket(
+    source: SocketAddrV4,
+    preferred: &mut impl Iterator<Item = (u16, bool)>,
+    mut used_opener_ports: Option<&mut HashSet<u16>>,
+    counts: &mut KernelCounts,
+    mut bind: impl FnMut(SocketAddrV4) -> io::Result<TcpSocket>,
+) -> Option<(TcpSocket, u16)> {
+    let mut conflicts = 0;
+    for attempt in 1..=BIND_ATTEMPTS {
+        // Spraying uses the source tuple advertised through STUN. The peer
+        // targets the opener's public IP across many ports.
+        let (port, reused) = match used_opener_ports.as_deref_mut() {
+            Some(used) => preferred.find(|(port, _)| used.insert(*port)).unwrap_or((0, false)),
+            None => (source.port(), false),
+        };
+        let address = SocketAddrV4::new(*source.ip(), port);
+        match bind(address).and_then(|socket| socket.local_addr().map(|local| (socket, local.port()))) {
+            Ok((socket, bound_port)) => {
+                if port == 0 && let Some(used) = used_opener_ports.as_deref_mut() && !used.insert(bound_port) {
+                    continue;
+                }
+                counts.bind_conflicts_recovered += conflicts;
+                counts.reused_opener_ports += usize::from(reused);
+                return Some((socket, bound_port));
+            }
+            Err(error) if attempt < BIND_ATTEMPTS
+                && matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::AddrInUse) => {
+                counts.os_error("bind", &error);
+                conflicts += 1;
+            }
+            Err(error) => {
+                counts.error("bind", &error);
+                break;
+            }
+        }
+    }
+    counts.bind_exhausted += 1;
+    None
+}
+
 async fn open_candidate(
-    local: SocketAddrV4, peer: SocketAddrV4, sprayer: bool, interface: Option<u32>,
+    socket: TcpSocket, peer: SocketAddrV4, sprayer: bool,
     path: CollisionPath, connect_end: time::Instant, end: time::Instant,
 ) -> std::result::Result<TcpStream, Failure> {
-    let socket = bound_socket_on(local.into(), sprayer, interface)
-        .map_err(|error| Failure::Socket("bind", error))?;
     let stream = time::timeout_at(connect_end, socket.connect(peer.into())).await
         .map_err(|_| Failure::Deadline("connect"))?
         .map_err(|error| Failure::Socket("connect", error))?;
@@ -338,27 +385,19 @@ impl Session<'_> {
                 return (None, counts);
             }
         };
-        let reused = openers.len().min(size.open);
-        let mut ports = if sprayer {
-            openers.clear();
-            feedback.spray_ports(path.round, path.index, size.spray, hint)
-        } else {
-            if openers.len() < size.open {
-                let seed = u64::from_le_bytes(crypto::random::<8>());
-                for port in crate::collision_feedback::opener_ports(seed, self.path.local, size.open, self.local_port_range) {
-                    if !openers.contains(&port) { openers.push(port); }
-                    if openers.len() == size.open { break; }
-                }
-            }
-            // Rebinding the same source tuple can renew any NAT mapping
-            // surviving the previous subround with the same role.
-            openers.iter().copied().take(size.open).collect()
-        }.into_iter().peekable();
-        let limit = if sprayer { size.spray_pending } else { size.open };
+        // Rebind only ports that were successfully opened. Keep each new socket
+        // bound through connect so another socket cannot take its dynamic port.
+        let mut preferred = std::mem::take(openers).into_iter().map(|port| (port, true))
+            .chain(self.local_port_range.into_iter().flat_map(|range| range.ports(0)).map(|port| (port, false)));
+        let mut used = HashSet::from([self.path.local.port()]);
+        let mut destinations = sprayer.then(|| feedback.spray_ports(path.round, path.index, size.spray, hint))
+            .unwrap_or_default().into_iter();
+        let (quota, limit) = if sprayer { (destinations.len(), size.spray_pending) } else { (size.open, size.open) };
         let mut pending = FuturesUnordered::new();
         let mut next = time::Instant::now();
+        let mut warned_range_exhausted = false;
         let (winner, end) = loop {
-            let launch = ports.peek().is_some() && counts.pressure().is_none();
+            let launch = counts.commands < quota && counts.pressure().is_none();
             if pending.is_empty() && !launch {
                 break (None, if counts.pressure().is_some() { "socket_pressure" } else { "out_of_candidates" });
             }
@@ -384,18 +423,25 @@ impl Session<'_> {
                     }
                 }
                 _ = time::sleep_until(next), if launch && pending.len() < limit => {
-                    let port = ports.next().unwrap();
-                    let (local, peer) = if sprayer {
-                        (self.path.local, SocketAddrV4::new(*self.target.ip(), port))
-                    } else {
-                        (SocketAddrV4::new(*self.path.local.ip(), port), self.target)
-                    };
+                    let allocation = (!sprayer).then_some(&mut used);
+                    let bound = bind_collision_socket(self.path.local, &mut preferred, allocation, &mut counts,
+                        |address| bound_socket_on(address.into(), sprayer, interface));
                     let launched = time::Instant::now();
                     next = launched + size.pacing;
-                    counts.reused_opener_ports += usize::from(!sprayer && counts.commands < reused);
+                    let Some((socket, port)) = bound else { continue; };
+                    let peer = if sprayer {
+                        SocketAddrV4::new(*self.target.ip(), destinations.next().expect("spray destination quota"))
+                    } else {
+                        if !warned_range_exhausted && self.local_port_range.is_some_and(|range| !range.contains(port)) {
+                            warned_range_exhausted = true;
+                            tracing::warn!(purpose = "tcp_collision", "本地端口区间用尽，使用系统动态端口");
+                        }
+                        openers.push(port);
+                        self.target
+                    };
                     counts.commands += 1;
                     let connect_end = if sprayer { (launched + CONNECT_WAIT).min(deadline) } else { deadline };
-                    pending.push(open_candidate(local, peer, sprayer, interface, path, connect_end, deadline));
+                    pending.push(open_candidate(socket, peer, sprayer, path, connect_end, deadline));
                     counts.pending_peak = counts.pending_peak.max(pending.len());
                 }
             }
@@ -404,6 +450,78 @@ impl Session<'_> {
         self.trace.socket_collision_worker(counts.summary(path, sprayer, level, began.elapsed(), end));
         (winner, counts)
     }
+}
+
+#[tokio::test]
+async fn denied_and_busy_opener_ports_are_replaced_without_losing_slots() -> Result<()> {
+    let source = "127.0.0.1:25000".parse::<SocketAddrV4>()?;
+    let denied = 25001;
+    let busy = 25002;
+    let mut preferred = [(denied, true), (busy, true)].into_iter();
+    let mut used = HashSet::from([source.port()]);
+    let mut counts = KernelCounts::default();
+    let quota = BatchSize::new(Level::Normal).open;
+    let mut sockets = Vec::new();
+
+    for _ in 0..quota {
+        let bound = bind_collision_socket(source, &mut preferred, Some(&mut used), &mut counts, |address| {
+            let kind = match address.port() {
+                port if port == denied => io::ErrorKind::PermissionDenied,
+                port if port == busy => io::ErrorKind::AddrInUse,
+                _ => return bound_socket_on(address.into(), false, None),
+            };
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEADDRINUSE};
+                return Err(io::Error::from_raw_os_error(if kind == io::ErrorKind::PermissionDenied { WSAEACCES }
+                    else { WSAEADDRINUSE }));
+            }
+            #[cfg(not(windows))]
+            Err(kind.into())
+        });
+        let (socket, port) = bound.context("every opener slot must get a bound socket")?;
+        assert!(![source.port(), denied, busy].contains(&port));
+        sockets.push(socket);
+    }
+
+    assert_eq!(sockets.len(), 128);
+    assert_eq!(used.len(), quota + 3);
+    assert_eq!(counts.bind_conflicts_recovered, 2);
+    assert_eq!(counts.bind_exhausted, 0);
+    assert_eq!(counts.reused_opener_ports, 0);
+    assert_eq!(counts.pressure(), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sprayer_retries_its_advertised_port_before_exhausting_the_bind() -> Result<()> {
+    let socket = bound_socket_on("127.0.0.1:0".parse()?, true, None)?;
+    let SocketAddr::V4(source) = socket.local_addr()? else { unreachable!() };
+    let mut preferred = std::iter::empty();
+    let mut counts = KernelCounts::default();
+    let mut attempts = 0;
+    let mut bind = |address: SocketAddrV4| {
+        assert_eq!(address, source);
+        attempts += 1;
+        if attempts < 3 { return Err(io::ErrorKind::AddrInUse.into()); }
+        bound_socket_on(address.into(), true, None)
+    };
+    for _ in 0..BatchSize::new(Level::Normal).spray {
+        let (_, port) = bind_collision_socket(source, &mut preferred, None, &mut counts, &mut bind)
+            .context("each spray destination must get a socket on the STUN port")?;
+        assert_eq!(port, source.port());
+    }
+    let exhausted = bind_collision_socket(
+        source, &mut preferred, None, &mut counts,
+        |address| {
+            assert_eq!(address, source);
+            Err(io::ErrorKind::PermissionDenied.into())
+        },
+    );
+    assert!(exhausted.is_none());
+    assert_eq!(counts.bind_conflicts_recovered, 2);
+    assert_eq!(counts.bind_exhausted, 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -423,7 +541,8 @@ async fn selected_socket_carries_data_after_collision_proof() -> Result<()> {
     let client = async {
         let SocketAddr::V4(address) = address else { unreachable!() };
         let end = time::Instant::now() + Duration::from_secs(1);
-        let stream = open_candidate("127.0.0.1:0".parse()?, address, true, None, path, end, end).await
+        let socket = bound_socket_on("127.0.0.1:0".parse()?, true, None)?;
+        let stream = open_candidate(socket, address, true, path, end, end).await
             .map_err(|_| anyhow::anyhow!("candidate did not authenticate"))?;
         let default = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
         assert_eq!(stream.ttl()?, default.ttl_v4()?);
@@ -541,7 +660,8 @@ async fn nominated_pair(path: CollisionPath) -> Result<(TcpStream, TcpStream)> {
         Ok::<_, anyhow::Error>(prove_stream(stream, path, false).await?)
     };
     let client = async {
-        let stream = open_candidate("127.0.0.1:0".parse()?, address, true, None, path, end, end).await
+        let socket = bound_socket_on("127.0.0.1:0".parse()?, true, None)?;
+        let stream = open_candidate(socket, address, true, path, end, end).await
             .map_err(|_| anyhow::anyhow!("candidate did not authenticate"))?;
         nominate(stream, end).await.map_err(|_| anyhow::anyhow!("candidate was not selected"))
     };

@@ -296,7 +296,7 @@ impl Running {
         let Some(peer) = guard.as_mut() else {
             return;
         };
-        let Some(old) = peer.chosen.clone().filter(|route| available(peer, route)) else {
+        let Some(old) = peer.chosen.clone().filter(|route| peer.link.connected() && available(peer, route)) else {
             return;
         };
         let mut mobility = self.mobility.lock().unwrap();
@@ -335,7 +335,7 @@ impl Running {
         reason: &'static str,
         events: &mpsc::Sender<Event>,
     ) {
-        let Some(prior) = peer.chosen.clone().filter(|route| available(peer, route)) else {
+        let Some(prior) = peer.chosen.clone().filter(|route| peer.link.connected() && available(peer, route)) else {
             return;
         };
         let mut mobility = self.mobility.lock().unwrap();
@@ -447,6 +447,18 @@ impl Running {
             .candidate
             .as_deref()
             .filter(|route| available(peer, route));
+        if warm.confirmed.is_none() && selected.is_none()
+            && (!peer.link.connected() || !available(peer, &warm.previous))
+        {
+            // With the active path gone, let the next discovery pass run
+            // ordinary recovery. An admitted round can still authenticate.
+            record_status(events, network, warm, "recovering", Some("active_path_lost"));
+            mobility.warmup = None;
+            mobility.cooldown = Instant::now() + WARMUP_RETRY;
+            self.reconnect.lock().unwrap().resume_after_prewarm();
+            self.refresh.notify_one();
+            return;
+        }
         if warm.committed.is_some() && selected.is_none()
             || warm.confirmed.is_none()
                 && (warm.began.elapsed() >= WARMUP_WINDOW
@@ -530,4 +542,45 @@ fn idle_failures_tighten_only_the_current_fingerprint() {
     assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(20));
     state.observed(hotspot, true);
     assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(8));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn phantun_path_loss_restarts_waiting_reports_and_keeps_an_admitted_round() -> anyhow::Result<()> {
+    use super::{reconnect::RoundOutcome, tcp_prediction::tests::install_peer_with_listener};
+
+    let app = crate::tests::app().await?;
+    let mut profile = Profile::create("phantun")?;
+    profile.issue(None)?;
+    let running = install_peer_with_listener(&app, profile.clone(), true, "tcp").await?;
+    let network = running.config.read().unwrap().id.clone();
+    let (events, mut received) = mpsc::channel(4);
+
+    for admitted in [false, true] {
+        let attempt = Uuid::new_v4();
+        let round = Uuid::new_v4();
+        assert!(running.mobility.lock().unwrap().start(attempt, "closed-carrier".into(), "keepalive_loss", true));
+        let (request, _) = running.reconnect.lock().unwrap().report();
+        if admitted {
+            let mut reconnect = running.reconnect.lock().unwrap();
+            let peer_boot = Some(Uuid::new_v4());
+            assert!(reconnect.begin(round, peer_boot, &request).is_ok());
+            reconnect.preserve_collision_round(peer_boot);
+        }
+        {
+            let mut peer = running.peer.lock().unwrap();
+            running.service_prewarm(peer.as_mut().unwrap(), &profile, &network, &events);
+        }
+        assert!(running.mobility.lock().unwrap().goal().is_none());
+        assert_eq!(request.is_cancelled(), !admitted);
+        let Event::PathDiagnostic(fields) = received.try_recv()? else { unreachable!() };
+        assert_eq!(fields["status"], "recovering");
+        assert_eq!(fields["failure"], "active_path_lost");
+        if admitted {
+            let mut reconnect = running.reconnect.lock().unwrap();
+            reconnect.complete(round, &request, RoundOutcome::Connected);
+            assert_eq!(reconnect.report().1, Some(round));
+        }
+    }
+    app.engine.shutdown().await
 }

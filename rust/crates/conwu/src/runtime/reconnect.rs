@@ -178,6 +178,14 @@ impl Reconnect {
         self.retire_raw_listener = false;
     }
 
+    pub(super) fn resume_after_prewarm(&mut self) {
+        // A ready member round already has signed endpoints and its own deadline.
+        if self.round.is_some() && self.round != self.finished { return; }
+        let finished = self.finished;
+        self.reset();
+        self.finished = finished;
+    }
+
     /// Return whether to wake discovery and whether the prior link is stale.
     pub(super) fn update_peer(&mut self, next: PeerPresence, prewarming: bool) -> (bool, bool) {
         if self.peer.as_ref().is_some_and(|peer| peer.device == next.device && next.revision <= peer.revision) {

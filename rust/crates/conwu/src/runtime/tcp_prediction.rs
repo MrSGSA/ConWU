@@ -2620,4 +2620,4 @@ fn rank_raw_candidates(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

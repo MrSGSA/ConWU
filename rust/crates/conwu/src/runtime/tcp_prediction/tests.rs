@@ -626,7 +626,7 @@ async fn install_peer(
     install_peer_with_listener(app, profile, owner, &mode).await
 }
 
-pub(super) async fn install_peer_with_listener(
+pub(in crate::runtime) async fn install_peer_with_listener(
     app: &Arc<crate::backend::App>, profile: Profile, owner: bool, listener_mode: &str,
 ) -> Result<Arc<Running>> {
     let mut settings = Settings::default();
