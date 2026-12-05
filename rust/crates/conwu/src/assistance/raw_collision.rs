@@ -22,7 +22,7 @@ pub(crate) const EXTENDED_CAPABILITY: &str = "RawCollisionExtended";
 pub(crate) const RECOVERY_CAPABILITY: &str = "RawCollisionRecovery";
 pub(crate) const PORT_HINT_CAPABILITY: &str = "CollisionPortHints";
 pub(crate) const OPENING_CAPABILITY: &str = "CollisionOpeningTtl";
-pub(crate) const OPENING_TTL: u8 = 3;
+pub(crate) const OPENING_TTL: u8 = 5;
 pub(crate) const DISABLED: &str = "DisableSymmetricCollision";
 pub(super) const UPDATE: &str = "RawCollisionUpdate";
 pub(super) const REPORT: &str = "RawCollisionReport";
@@ -205,6 +205,7 @@ pub(crate) enum Reason {
     EndpointChanging,
     ContextMismatch,
     RolesPending,
+    PeerMappingTimeout,
     PreviousSubroundActive,
     RoundBudgetInsufficient,
     ScheduleMissing,
@@ -866,7 +867,7 @@ mod tests {
             Ok(schedule.update_with_timing(1, message(index, None, roles[1]), when, end, true, true)?.0.unwrap())
         };
         let first = ready(&mut schedule, 0, now)?;
-        assert_eq!(first.opening.and_then(Opening::ttl), Some(3));
+        assert_eq!(first.opening.and_then(Opening::ttl), Some(5));
         assert!((300..=600).contains(&first.opening.unwrap().lead().as_millis()));
         let acknowledged = now + Duration::from_millis(400);
         for (slot, role) in roles.into_iter().enumerate() {

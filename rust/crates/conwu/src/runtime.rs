@@ -141,9 +141,36 @@ fn coordinated_first_contact(state: &Value) -> Duration {
     if state["ProbePlan"].is_null() { FIRST_CONTACT_TCP_WINDOW } else { crate::assistance::COORDINATED_FIRST_CONTACT }
 }
 
+fn changed_host_port(
+    registered: Option<SocketAddr>, observed: Option<SocketAddr>, reported: Option<SocketAddr>, changes: &mut u8,
+) -> Result<Option<SocketAddr>> {
+    let Some(mapped) = observed.filter(|mapped| Some(*mapped) != registered) else { return Ok(None); };
+    ensure!(registered.is_none_or(|old| old.ip() == mapped.ip()), "public_ip_changed");
+    if reported != Some(mapped) {
+        ensure!(*changes < 2, "confirmed_endpoint_change_limit");
+        *changes += 1;
+    }
+    Ok(Some(mapped))
+}
+
+#[test]
+fn missing_observations_do_not_spend_confirmed_endpoint_changes() {
+    let endpoint = |p| Some(SocketAddr::from(([198,51,100,5], p)));
+    let mut changes = 0;
+    for observation in [None, None, None, endpoint(2000)] {
+        assert_eq!(changed_host_port(endpoint(2000), observation, None, &mut changes).unwrap(), None);
+    }
+    for (port, reported) in [(2001,None),(2001,endpoint(2001)),(2002,None)] {
+        assert_eq!(changed_host_port(endpoint(2000), endpoint(port), reported, &mut changes).unwrap(), endpoint(port));
+    }
+    assert_eq!(changes, 2);
+    assert!(changed_host_port(endpoint(2000), endpoint(2003), None, &mut changes).is_err());
+}
+
 struct GuestExchange<'a> {
     key: KeyExchange,
     rejoin: Option<(String, conwu_core::rejoin::Proof)>,
+    host_binding: Option<(String, String)>,
     stun_servers: &'a [String],
 }
 
@@ -2038,7 +2065,9 @@ impl Engine {
         ensure!(Arc::ptr_eq(network, &running.config.read().unwrap()), "网络设置已改变，请重新生成直连码");
         let port = network.settings.listen_port;
         if let Some(path) = current.as_ref().filter(|path| path.local.port() == port && discovery::public(path.mapped.ip())) {
-            return Ok(path.addresses());
+            let addresses = path.addresses();
+            *running.observed_tcp.write().unwrap() = Some(addresses);
+            return Ok(addresses);
         }
         current.take();
         let path = discovery::observe_tcp_invite(port, &network.settings.tcp_stun, self, mode).await?;
@@ -2120,6 +2149,7 @@ impl Engine {
         }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
         create["HostAckV1"] = json!(1);
+        create[crate::assistance::PREPARE_RENEWAL] = json!(1);
         let (state, retries) = client.create_pair_room(create).await?;
         if direct_paths.as_ref().is_some_and(|paths| paths.ipv6.is_some()) {
             let _ = client.register_ipv6(&state, native_port).await;
@@ -2186,7 +2216,8 @@ impl Engine {
             let mut pending_sample = pending_sample;
             let mut publish_probe: Option<(Value, Option<discovery::TcpAddresses>)> = None;
             let key = state["Room"].as_str().unwrap().to_owned();
-            let invitation_expires = state["Expires"].as_i64().unwrap_or(0);
+            let mut ticket_expires = ticket_expires;
+            let mut invitation_expires = state["Expires"].as_i64().unwrap_or(0);
             let mut signaling_expires = invitation_expires;
             let set_ticket_expiry = |expires| {
                 let mut rooms = engine.rooms.lock().unwrap();
@@ -2258,12 +2289,6 @@ impl Engine {
                         live = live.filter(|p| p.local.port() == native_port && p.observer == previous.observer);
                         let current_endpoint = live.map(|p| p.mapped);
                         if current_endpoint != endpoint && (reported_change.is_none() || current_endpoint != reported_change) {
-                            if drift_checks == 2 {
-                                engine.pair_log("WARN", "主机端点持续漂移：两次刷新已用尽，结束邀请".into());
-                                break;
-                            }
-                            drift_checks += 1;
-                            engine.pair_log("INFO", format!("主机端点漂移 generation={generation} refresh={drift_checks}/2"));
                             let refresh = async {
                                 let mut observation = running.tcp_observation.lock().await;
                                 let config = running.config.read().unwrap().clone();
@@ -2271,27 +2296,33 @@ impl Engine {
                                     &config.settings.tcp_stun, &engine, config.settings.mode()?, same_source.map(|p| p.observer)).await?;
                                 let addresses = fresh.addresses();
                                 *observation = Some(fresh);
+                                *running.observed_tcp.write().unwrap() = Some(addresses);
                                 Ok::<_, anyhow::Error>(addresses)
                             };
                             live = tokio::select! {
                                 _ = stop.cancelled() => break,
                                 result = tokio::time::timeout(Duration::from_secs(3), refresh) => result.ok().and_then(Result::ok),
                             };
-                            *running.observed_tcp.write().unwrap() = live;
                         }
                         if let Some(path) = live.filter(|p| p.local.port() == native_port
                             && same_source.is_some_and(|old| old.observer == p.observer)) {
                             same_source = Some(path);
-                            if Some(path.mapped) != endpoint {
-                                if endpoint.is_some_and(|registered| registered.ip() != path.mapped.ip()) {
-                                    engine.pair_log("WARN", format!("首配主机结束 generation={generation} reason=public_ip_changed，请重新生成直连码"));
-                                    break;
+                        } else { live = None; input["Ready"] = json!(false); }
+                        match changed_host_port(endpoint, live.map(|p| p.mapped), reported_change, &mut drift_checks) {
+                            Ok(Some(mapped)) => {
+                                if reported_change != Some(mapped) {
+                                    engine.pair_log("INFO", format!("主机端点漂移 generation={generation} refresh={drift_checks}/2"));
                                 }
-                                input["NextHostEndpoint"] = json!(path.mapped);
+                                input["NextHostEndpoint"] = json!(mapped);
                                 input["Ready"] = json!(false);
-                                reported_change = Some(path.mapped);
+                                reported_change = Some(mapped);
                             }
-                        } else { input["Ready"] = json!(false); }
+                            Ok(None) => {}
+                            Err(reason) => {
+                                engine.pair_log("WARN", format!("首配主机结束 generation={generation} reason={reason}"));
+                                break;
+                            }
+                        }
                     }
                 }
                 let sent = Instant::now();
@@ -2335,6 +2366,14 @@ impl Engine {
                             };
                             if let Ok((peer, pipe)) = result { engine.serve(pipe, mode, peer, None).await; }
                         });
+                    }
+                    if let Some(end) = updated["PreparationExpires"].as_i64()
+                        && end > invitation_expires && end <= state["Expires"].as_i64().unwrap_or(0) + crate::assistance::RENEW_SECONDS
+                    {
+                        invitation_expires = end;
+                        signaling_expires = end;
+                        ticket_expires = end;
+                        set_ticket_expiry(end);
                     }
                     let round_expiry = if updated[crate::assistance::raw_collision::EXTENDED_CAPABILITY] == 1
                         && crate::assistance::raw_collision::enabled(&updated)
@@ -2901,6 +2940,7 @@ impl Engine {
             raw_reconnect.take();
             return false;
         }
+        if prewarm.is_some_and(|goal| tokio::time::Instant::now() >= goal.deadline()) { return true; }
         if prewarm_after.is_some() && tcp_prediction::member_link_verified_since(running, None, prewarm_after) {
             return true;
         }
@@ -3121,7 +3161,9 @@ impl Engine {
                         || trace.random_rechecked() && trace.dialed_registered_endpoint()
                     { return RoundOutcome::Cooldown; }
                     if trace.native_sampling_failed() { return RoundOutcome::NativeResample; }
-                    if trace.tried_collision() { return RoundOutcome::RawTimedOut; }
+                    if trace.tried_collision() {
+                        return if mode == "tcp" && prewarm.is_none() { RoundOutcome::NativeCollisionMiss } else { RoundOutcome::RawTimedOut };
+                    }
                     let registered = trace.dialed_registered_endpoint();
                     if mode == "phantun" && (trace.raw_reconnect_timed_out() || registered) {
                         return RoundOutcome::RawTimedOut;
@@ -3178,6 +3220,9 @@ impl Engine {
                 None
             };
             if let Some(goal) = prewarm {
+                if !matches!(outcome, Some(RoundOutcome::Connected)) {
+                    running.mobility.lock().unwrap().failed_round(goal);
+                }
                 running.prewarm_progress(goal, &engine.events, "member_round_finished", json!({
                     "round":round,
                     "outcome":outcome.filter(|_| cancelled.is_none()).map_or_else(|| "Cancelled".into(), |outcome| format!("{outcome:?}")),
@@ -3441,10 +3486,10 @@ impl Engine {
                 || discovery::direct_paths::ipv4_available(&n.settings.tcp_stun);
             let fast_poll = if ipv4_available && direct_paths && stream_mode(mode) && !connected && !n.paused {
                 let state = running.reconnect.lock().unwrap();
-                state.fast_native_poll().map(|wait| (wait, state.direct_paths()))
+                state.fast_native_poll().map(|wait| (wait, state.retry_native_collision(), state.direct_paths()))
             } else { None };
-            let fast_poll = fast_poll.and_then(|(wait, paths)| {
-                paths.is_none_or(|paths| paths.dial_tiers(true).iter().all(Vec::is_empty))
+            let fast_poll = fast_poll.and_then(|(wait, collision, paths)| {
+                (collision || paths.is_none_or(|paths| paths.dial_tiers(true).iter().all(Vec::is_empty)))
                     .then_some(wait)
             });
             if let (Some(wait), Some(observed)) = (fast_poll, observed)
@@ -3454,7 +3499,9 @@ impl Engine {
                     _ = running.cancel.cancelled() => break,
                     _ = tokio::time::sleep(wait) => {},
                 }
-                if Arc::ptr_eq(&n, &running.config.read().unwrap())
+                let observation_current = *running.observed_tcp.read().unwrap() == Some(observed);
+                if observation_current && Arc::ptr_eq(&n, &running.config.read().unwrap())
+                    && !running.invalidate_stun.load(std::sync::atomic::Ordering::Acquire)
                     && running.reconnect.lock().unwrap().take_fast_native_poll()
                 {
                     // A sampling failure can re-enter member coordination
@@ -3812,14 +3859,20 @@ impl Engine {
                     Ok(key) => key,
                     Err(error) => { last = error; break; }
                 };
-                let mut exchange = GuestExchange { key, rejoin: None, stun_servers: &stun_servers };
+                let mut exchange = GuestExchange { key, rejoin: None, host_binding: None, stun_servers: &stun_servers };
                 let mut raw_retry = code.coordinator && raw_tcp_mode(&code.mode);
                 let mut retried = 0;
+                let mut refreshed = false;
                 loop {
                     if stop.is_cancelled() { return; }
-                    let result=engine.join(&id,&code,coordinator.as_ref(),&name,&node_private,&requested_ip,retained.as_ref(),&mut exchange,raw_retry,coordinated_only,&stop).await;
+                    let result = engine.join(&id, &code, coordinator.as_ref(), &name, &node_private, &requested_ip,
+                        retained.as_ref(), &mut exchange, raw_retry, coordinated_only, &stop).await;
                     if stop.is_cancelled() { return; }
                     let Err(error) = result else { return };
+                    if crate::assistance::retry_expired_pair(&mut refreshed, &error) {
+                        engine.pair_log("INFO", "辅助会话已过期，用原直连码重新登记一次".into());
+                        continue;
+                    }
                     if retried >= PAIRING_RETRIES {
                         last = error;
                         break;
@@ -3903,6 +3956,10 @@ impl Engine {
                     input[crate::assistance::ipv6_open::CAPABILITY] = json!(1);
                 }
             }
+            if let Some((room, commitment)) = &exchange.host_binding {
+                input["ExpectedHostRoom"] = json!(room);
+                input["ExpectedHostCommitment"] = json!(commitment);
+            }
             let (state, retries) = client.join_pair_room(&input).await.map_err(|error| {
                 if coordinator.is_none() && transient_signal(&error) {
                     error.context("无法通过直连码中的 IP 访问协调服务器，请粘贴主机复制的完整直连码或填写协调地址")
@@ -3910,6 +3967,12 @@ impl Engine {
                     error
                 }
             })?;
+            let binding = (state["HostRoom"].as_str().context("缺少主机房间")?.to_owned(),
+                state["Commitment"].as_str().context("缺少主机承诺")?.to_owned());
+            if exchange.host_binding.get_or_insert_with(|| binding.clone()) != &binding {
+                let _ = client.room(&code.room, &json!({"Token":state["Token"],"Withdraw":true})).await;
+                anyhow::bail!("重新登记的辅助会话与原主机身份不符");
+            }
             if retries > 0 {
                 let _ = self.events.try_send(Event::Log { level: "INFO".into(),
                     text: format!("协调配对提交申请重试 {retries} 次后成功") });
@@ -4462,6 +4525,7 @@ impl Engine {
                     let mut retry = String::new();
                     let await_host = Instant::now();
                     let negotiate = async {
+                        client.refresh_preparation(state).await?;
                         loop {
                             let input = json!({"Token":state["Token"],"Endpoint":endpoint,"Ready":true,"RetryRound":retry,"ProbeHash":state["ProbeHash"]});
                             let input = &input;

@@ -126,12 +126,17 @@ impl Lease {
                 description,
             } => {
                 let query = query(self.endpoint.port());
-                if let Ok(response) =
-                    soap(client, url, service, "GetSpecificPortMappingEntry", &query).await
-                {
-                    if upnp_owned(&response, self.ipv4_gateway()?.0, self.port, description)? {
-                        soap(client, url, service, "DeletePortMapping", &query).await?;
-                    }
+                let lookup = || soap(client, url, service, "GetSpecificPortMappingEntry", &query);
+                let mut result = lookup().await;
+                if result.as_ref().is_err_and(|error| error.downcast_ref::<UpnpFault>().is_none()) {
+                    result = lookup().await;
+                }
+                let response = match result {
+                    Err(error) if error.downcast_ref::<UpnpFault>().is_some_and(|fault| fault.0 == 714) => return Ok(()),
+                    result => result?,
+                };
+                if upnp_owned(&response, self.ipv4_gateway()?.0, self.port, description)? {
+                    soap(client, url, service, "DeletePortMapping", &query).await?;
                 }
             }
         }
@@ -273,16 +278,37 @@ async fn select_gateway(
     result
 }
 
-async fn probe_ipv6(port: u16) -> Result<Lease, ProbeFailure> {
-    probe_within(async {
+async fn probe_ipv6(port: u16, cleanup: &TaskTracker) -> Result<Lease, ProbeFailure> {
+    let end = time::Instant::now() + PROBE_WINDOW;
+    let (local, gateway) = probe_within(async {
         let route = tokio::task::spawn_blocking(|| crate::discovery::physical_route(
             "[2606:4700:4700::1111]:3478".parse().unwrap(),
         )).await.ok().and_then(Result::ok).ok_or(ProbeFailure::NoGateway)?;
         let mut gateway = route.gateway.filter(SocketAddr::is_ipv6).ok_or(ProbeFailure::NoGateway)?;
         if !crate::discovery::public(route.source) { return Err(ProbeFailure::NoGateway); }
         gateway.set_port(5351);
-        pcp(route.source, gateway, port).await.map_err(|_| ProbeFailure::Unsupported)
-    }).await
+        Ok((route.source, gateway))
+    }).await?;
+    pcp_before(local, gateway, port, end, cleanup).await
+}
+
+async fn pcp_before(local: IpAddr, gateway: SocketAddr, port: u16, end: time::Instant, cleanup: &TaskTracker)
+    -> Result<Lease, ProbeFailure>
+{
+    if time::Instant::now() >= end { return Err(ProbeFailure::Timeout); }
+    let mut mapping = Box::pin(pcp(local, gateway, port));
+    match time::timeout_at(end, &mut mapping).await {
+        Ok(result) => result.map_err(|_| ProbeFailure::Unsupported),
+        Err(_) => {
+            // MAP changes gateway state. A delayed success still owns a lease.
+            cleanup.spawn(async move {
+                if let Ok(lease) = mapping.await && let Err(error) = lease.close().await {
+                    tracing::warn!(%error, port, "迟到的 PCP 租约释放失败");
+                }
+            });
+            Err(ProbeFailure::Timeout)
+        }
+    }
 }
 
 type EndpointState = Arc<Mutex<[Option<(SocketAddr, IpAddr, Instant)>; 2]>>;
@@ -301,17 +327,20 @@ impl Mapping {
         let (endpoint, stop, finished) = (mapping.endpoint.clone(), mapping.stop.clone(), mapping.finished.clone());
         tracker.spawn(async move {
             let _finished = finished.drop_guard();
+            let cleanup = TaskTracker::new();
             tokio::join!(
-                Self::maintain(false, ipv4, port, &endpoint, &stop, &events),
-                Self::maintain(true, ipv6, port, &endpoint, &stop, &events),
+                Self::maintain(false, ipv4, port, &endpoint, &stop, &events, &cleanup),
+                Self::maintain(true, ipv6, port, &endpoint, &stop, &events, &cleanup),
             );
+            cleanup.close();
+            cleanup.wait().await;
         });
         mapping
     }
 
     async fn maintain(
         ipv6: bool, enabled: bool, port: u16, endpoint: &EndpointState,
-        stop: &CancellationToken, events: &mpsc::Sender<crate::runtime::Event>,
+        stop: &CancellationToken, events: &mpsc::Sender<crate::runtime::Event>, cleanup: &TaskTracker,
     ) {
             if !enabled { return; }
             let family = usize::from(ipv6);
@@ -347,7 +376,7 @@ impl Mapping {
                 endpoint.lock().unwrap()[family] = None;
                 delay = RETRY;
                 let selected = if ipv6 {
-                    probe_ipv6(port).await.map(|lease| ("pcp", Ok(lease)))
+                    probe_ipv6(port, cleanup).await.map(|lease| ("pcp", Ok(lease)))
                 } else {
                     match probe_gateway(port, |name, status, reason, began| {
                         record(Some(name), status, reason, None, began);
@@ -480,7 +509,14 @@ fn pcp_reply(response: &[u8], port: u16, nonce: [u8; 12]) -> Result<(IpAddr, u16
 async fn pcp(local: IpAddr, gateway: SocketAddr, port: u16) -> Result<Lease> {
     let nonce = conwu_core::crypto::random();
     let suggested = SocketAddr::new(if local.is_ipv6() { local } else { Ipv4Addr::UNSPECIFIED.into() }, port);
-    let (ip, external, lifetime) = pcp_exchange(local, gateway, port, suggested, nonce, 3600).await?;
+    let (ip, external, lifetime) = match pcp_exchange(local, gateway, port, suggested, nonce, 3600).await {
+        Err(error) if error.is::<time::error::Elapsed>() => {
+            // The gateway may have installed MAP even if its reply was lost.
+            let _ = pcp_exchange(local, gateway, port, suggested, nonce, 0).await;
+            return Err(error);
+        }
+        result => result?,
+    };
     let endpoint = (|| {
         ensure!(lifetime >= 30, "PCP 租期过短");
         mapped_endpoint(local, ip, external)
@@ -1038,6 +1074,37 @@ mod tests {
         gateway_task.await??;
         Ok(())
     }
+    #[tokio::test]
+    async fn late_ipv6_map_is_released_after_the_discovery_budget() -> Result<()> {
+        let socket = UdpSocket::bind("[::1]:0").await?;
+        let gateway = socket.local_addr()?;
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 60];
+            let (_, caller) = socket.recv_from(&mut buf).await?;
+            let nonce = buf[24..36].to_vec();
+            assert_eq!(buf[4..8], 3600u32.to_be_bytes());
+            time::sleep(Duration::from_millis(160)).await;
+            buf[1] = 0x81;
+            let external: IpAddr = "2606:4700:4700::1112".parse()?;
+            buf[44..60].copy_from_slice(&pcp_ip(external));
+            socket.send_to(&buf, caller).await?;
+            let (_, caller) = socket.recv_from(&mut buf).await?;
+            assert_eq!(buf[4..8], [0;4]);
+            assert_eq!(buf[24..36], nonce);
+            buf[1] = 0x81;
+            socket.send_to(&buf, caller).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let cleanup = TaskTracker::new();
+        let outcome = pcp_before(Ipv6Addr::LOCALHOST.into(), gateway, 41000,
+            time::Instant::now() + Duration::from_millis(80), &cleanup).await;
+        assert!(matches!(outcome, Err(ProbeFailure::Timeout)));
+        cleanup.close();
+        time::timeout(Duration::from_secs(3), cleanup.wait()).await?;
+        time::timeout(Duration::from_secs(1), task).await???;
+        Ok(())
+    }
+
     #[test]
     fn upnp_urls_stay_on_gateway() {
         assert!(
@@ -1108,6 +1175,8 @@ mod tests {
             "不能修改或删除其他应用的映射"
         );
         server.abort();
+        let _ = server.await;
+        assert!(lease.close().await.is_err(), "无法核实租约时不能报告已释放");
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 const DRAIN: Duration = Duration::from_millis(750);
 const WARMUP_WINDOW: Duration = Duration::from_secs(102);
+const COLLISION_GRACE: Duration = Duration::from_secs(15);
 const WARMUP_RETRY: Duration = Duration::from_secs(30);
 const HANDOFF_ACK: Duration = Duration::from_secs(4);
 
@@ -42,8 +43,53 @@ struct Warmup {
     candidate: Option<String>,
     committed: Option<Instant>,
     confirmed: Option<Instant>,
+    flight: Option<Uuid>,
+    grace: Option<Uuid>,
     direct_attempted: bool,
     last_stage: &'static str,
+}
+
+impl Warmup {
+    fn within_window(&self) -> bool {
+        self.began.elapsed() < WARMUP_WINDOW || self.flight.is_some()
+            && self.grace.is_none_or(|id| self.flight == Some(id))
+            && self.began.elapsed() < WARMUP_WINDOW + COLLISION_GRACE
+    }
+}
+
+// Only an armed subround can borrow time from the handoff grace window.
+pub(super) struct CollisionFlight<'a> {
+    running: Option<&'a Running>,
+    id: Uuid,
+}
+
+impl<'a> CollisionFlight<'a> {
+    pub(super) fn begin(running: Option<&'a Running>, began: Option<Instant>, id: Uuid) -> anyhow::Result<Self> {
+        let running = running.filter(|_| began.is_some());
+        if let Some(running) = running
+            && let Some(warm) = running.mobility.lock().unwrap().warmup.as_mut()
+                .filter(|warm| Some(warm.began) == began)
+        {
+            anyhow::ensure!(warm.began.elapsed() < WARMUP_WINDOW, "预热截止后不能启动新碰撞子轮");
+            warm.flight = Some(id);
+        }
+        Ok(Self { running, id })
+    }
+
+    pub(super) fn handoff(mut self) {
+        self.running = None;
+    }
+}
+
+impl Drop for CollisionFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(running) = self.running
+            && let Some(warm) = running.mobility.lock().unwrap().warmup.as_mut()
+            && warm.flight == Some(self.id)
+        {
+            warm.flight = None;
+        }
+    }
 }
 
 pub(super) struct Mobility {
@@ -119,8 +165,19 @@ impl Mobility {
     pub(super) fn goal(&self) -> Option<Goal> {
         self.warmup
             .as_ref()
-            .filter(|warmup| warmup.confirmed.is_none() && warmup.began.elapsed() < WARMUP_WINDOW)
+            .filter(|warmup| warmup.confirmed.is_none() && warmup.within_window())
             .map(|warm| Goal { id: warm.id, began: warm.began })
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_with_flight(&mut self, subround: Uuid) {
+        let warm = self.warmup.as_mut().unwrap();
+        assert_eq!(warm.flight, Some(subround));
+        warm.began = Instant::now() - WARMUP_WINDOW;
+    }
+
+    pub(super) fn failed_round(&mut self, goal: Goal) {
+        if let Some(warm) = self.warmup.as_mut().filter(|warm| warm.id == goal.id) { warm.flight = None; }
     }
 
     pub(super) fn try_direct_prewarm(&mut self) -> Option<Goal> {
@@ -158,6 +215,8 @@ impl Mobility {
             candidate: None,
             committed: None,
             confirmed: None,
+            flight: None,
+            grace: None,
             direct_attempted: false,
             last_stage: "started",
         });
@@ -223,7 +282,9 @@ fn record(events: &mpsc::Sender<Event>, network: &str, warm: &Warmup, status: &s
 fn record_status(events: &mpsc::Sender<Event>, network: &str, warm: &Warmup, status: &str, failure: Option<&str>) {
     let _ = events.try_send(Event::PathDiagnostic(json!({"event":"path_prewarm","network_id":network,
         "attempt":warm.id,"reason":warm.reason,"status":status,"elapsed_ms":warm.began.elapsed().as_millis(),
-        "carrier":warm.candidate,"last_stage":warm.last_stage,"failure":failure})));
+        "carrier":warm.candidate,"last_stage":warm.last_stage,"failure":failure,
+        "grace_subround":warm.grace,"grace_ms":warm.grace.map(|_| warm.confirmed.unwrap_or_else(Instant::now)
+            .saturating_duration_since(warm.began + WARMUP_WINDOW).as_millis())})));
 }
 
 fn available(peer: &Peer, route: &str) -> bool {
@@ -385,7 +446,7 @@ impl Running {
             return true;
         }
         let Some(warm) = mobility.warmup.as_mut().filter(|warm| {
-            warm.id == id
+            warm.id == id && (warm.confirmed.is_some() || warm.within_window())
                 && warm.previous != route
                 && peer
                     .routes
@@ -459,9 +520,15 @@ impl Running {
             self.refresh.notify_one();
             return;
         }
+        if warm.confirmed.is_none() && warm.began.elapsed() >= WARMUP_WINDOW
+            && warm.grace.is_none() && warm.flight.is_some() && warm.within_window()
+        {
+            warm.grace = warm.flight;
+            record(events, network, warm, "inflight_collision_grace");
+        }
         if warm.committed.is_some() && selected.is_none()
             || warm.confirmed.is_none()
-                && (warm.began.elapsed() >= WARMUP_WINDOW
+                && (!warm.within_window()
                     || warm.committed.is_some_and(|at| at.elapsed() >= HANDOFF_ACK))
         {
             if available(peer, &warm.previous) {
@@ -472,7 +539,7 @@ impl Running {
             }
             let failure = if selected.is_none() && warm.committed.is_some() { "replacement_closed" }
                 else if warm.committed.is_some_and(|at| at.elapsed() >= HANDOFF_ACK) { "handoff_ack_timeout" }
-                else { "warmup_deadline" };
+                else if warm.grace.is_some() { "collision_grace_ended" } else { "warmup_deadline" };
             record_status(events, network, warm, "failed", Some(failure));
             mobility.warmup = None;
             mobility.cooldown = Instant::now() + WARMUP_RETRY;
@@ -518,6 +585,25 @@ impl Running {
 
 #[cfg(test)]
 #[test]
+fn grace_requires_the_same_armed_subround_and_ends_at_the_absolute_deadline() {
+    let mut mobility = Mobility::default();
+    assert!(mobility.start(Uuid::new_v4(), "old".into(), "test", false));
+    let flight = Uuid::new_v4();
+    let warm = mobility.warmup.as_mut().unwrap();
+    warm.began -= WARMUP_WINDOW;
+    assert!(!warm.within_window());
+    warm.flight = Some(flight);
+    assert!(warm.within_window());
+    warm.grace = Some(flight);
+    warm.flight = Some(Uuid::new_v4());
+    assert!(!warm.within_window());
+    warm.flight = Some(flight);
+    warm.began -= COLLISION_GRACE;
+    assert!(!warm.within_window());
+}
+
+#[cfg(test)]
+#[test]
 fn idle_failures_tighten_only_the_current_fingerprint() {
     let base = Fingerprint {
         interface: 2,
@@ -542,6 +628,67 @@ fn idle_failures_tighten_only_the_current_fingerprint() {
     assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(20));
     state.observed(hotspot, true);
     assert_eq!(state.interval("tcp", Some("ipv4")), Duration::from_secs(8));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn expired_collision_grace_keeps_the_authenticated_tcp_path_carrying_data() -> anyhow::Result<()> {
+    use super::tcp_prediction::{tests::install_peer_with_listener, wait_for_member_link};
+    use std::net::SocketAddr;
+
+    let host = crate::tests::app().await?;
+    let guest = crate::tests::app().await?;
+    let mut owner = Profile::create("tcp")?;
+    let member = Profile::import(&owner.issue(None)?.export()?)?;
+    let a = install_peer_with_listener(&host, owner.clone(), true, "tcp").await?;
+    let b = install_peer_with_listener(&guest, member.clone(), false, "tcp").await?;
+    let network = a.config.read().unwrap().id.clone();
+    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, b.config.read().unwrap().settings.listen_port));
+    let pipe = crate::transport::connect(endpoint, &a.cancel).await?;
+    host.engine.tracker.spawn(host.engine.clone().serve(pipe, "tcp".into(), endpoint, Some(network.clone())));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    assert!(wait_for_member_link(&a, deadline, None).await && wait_for_member_link(&b, deadline, None).await);
+    let (events, mut records) = mpsc::channel(4);
+    let subround = Uuid::new_v4();
+    {
+        let mut peer = a.peer.lock().unwrap();
+        let peer = peer.as_mut().unwrap();
+        let old = peer.chosen.clone().unwrap();
+        let request = a.reconnect.lock().unwrap().report().0;
+        {
+            let mut mobility = a.mobility.lock().unwrap();
+            assert!(mobility.start(Uuid::new_v4(), old.clone(), "fixture_changed", false));
+            let warm = mobility.warmup.as_mut().unwrap();
+            warm.flight = Some(subround);
+            warm.began -= WARMUP_WINDOW;
+        }
+        a.service_prewarm(peer, &owner, &network, &events);
+        assert!(!request.is_cancelled());
+        a.mobility.lock().unwrap().warmup.as_mut().unwrap().began -= COLLISION_GRACE;
+        a.service_prewarm(peer, &owner, &network, &events);
+        assert!(request.is_cancelled());
+        assert!(a.mobility.lock().unwrap().goal().is_none());
+        assert_eq!(peer.chosen.as_ref(), Some(&old));
+        assert!(available(peer, &old));
+    }
+    let Event::PathDiagnostic(extended) = records.try_recv()? else { unreachable!() };
+    let Event::PathDiagnostic(expired) = records.try_recv()? else { unreachable!() };
+    assert_eq!(extended["status"], "inflight_collision_grace");
+    assert_eq!(expired["failure"], "collision_grace_ended");
+    assert_eq!(expired["grace_subround"], subround.to_string());
+    assert!(expired["grace_ms"].as_u64().unwrap() >= 15_000);
+
+    let packet = crate::tests::packet(owner.local_ip()?, member.local_ip()?, 7);
+    a.memory.as_ref().unwrap().inject(packet.clone())?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let received = b.memory.as_ref().unwrap().drain();
+            if !received.is_empty() { assert_eq!(received, [packet]); break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await?;
+    tokio::try_join!(host.engine.shutdown(), guest.engine.shutdown())?;
+    Ok(())
 }
 
 #[cfg(test)]

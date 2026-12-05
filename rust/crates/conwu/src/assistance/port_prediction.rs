@@ -541,6 +541,10 @@ pub(super) struct RoundPrediction {
 }
 
 impl RoundPrediction {
+    pub(super) fn collision_declared(&self, round: Uuid) -> bool {
+        self.round == round && self.collision.both_declared()
+    }
+
     fn new(round: Uuid, deadline: Instant) -> Self {
         Self {
             round,

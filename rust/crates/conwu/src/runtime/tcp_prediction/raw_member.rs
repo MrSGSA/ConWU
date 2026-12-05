@@ -213,7 +213,11 @@ impl Session<'_> {
         &self, channel: MemberChannel<'_>, local: NatMappingKind, hint: Option<&PortHint>,
     ) -> Result<(Option<Plan>, Option<PortHint>)> {
         let Signal::Member { peer: member, .. } = self.signal else { unreachable!() };
-        let (peer, peer_hint) = channel.declare(self.client, self.round, local, hint).await?;
+        let (peer, peer_hint) = tokio::select! {
+            _ = self.stop.cancelled() => return Err(Reason::Cancelled.expired()),
+            result = time::timeout(raw_collision::RECOVERY_BUDGET, channel.declare(self.client, self.round, local, hint)) =>
+                result.map_err(|_| Reason::PeerMappingTimeout.expired())??,
+        };
         let peer_hint = peer_hint.filter(|hint| hint.valid_for(*self.target.ip()));
         let plan = Plan::member(channel.profile.member.slot, local, member.slot,
             peer_hint.as_ref().map_or(peer, |hint| hint.kind));
@@ -263,11 +267,13 @@ impl Session<'_> {
                 opener.insert(receiver.serve_scoped_member(engine, mode, &running.cancel,
                     &running.raw_reconnect_workers, &network.id)).control.clone()
             };
+            let mut flight = None;
             let start = async {
                 self.trace.stage("collision_wait_peer");
                 let role = self.collision_opening.then(|| raw_collision::OpeningRole::new(sprayer, control.supports_opening_ttl()));
                 let start = self.client.wait_collision_with_opening(signal, self.round, index, role,
                     |timing| self.trace.collision_timing(timing)).await?;
+                flight = Some(crate::runtime::mobility::CollisionFlight::begin(Some(running), self.prewarm_after, start.id)?);
                 self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
                 self.trace.stage(if sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
                 if sprayer { time::sleep_until(start.spray_at()).await; }
@@ -293,10 +299,12 @@ impl Session<'_> {
                 _ = self.stop.cancelled() => Err(Reason::Cancelled.expired()),
             };
             if self.finish_member_collision_bridge(running, &control, opener).await {
+                if let Some(flight) = flight { flight.handoff(); }
                 feedback.connected();
                 return Ok(true);
             }
             if self.stop.is_cancelled() { return Ok(false); }
+            drop(flight);
             let id = result?;
             let settlement = tokio::select! {
                 _ = self.stop.cancelled() => return Ok(false),
@@ -518,6 +526,8 @@ pub(super) fn reconnect_failure(error: &anyhow::Error) -> &'static str {
         "egress_changed"
     } else if error.downcast_ref::<Reason>() == Some(&Reason::RoundDeadline) {
         "round_deadline"
+    } else if error.downcast_ref::<Reason>() == Some(&Reason::PeerMappingTimeout) {
+        "peer_mapping_timeout"
     } else if error.is::<Reason>() {
         "collision_sync_failed"
     } else {
@@ -621,6 +631,15 @@ mod tests {
             let (spray, open) = tokio::try_join!(worker_command(&mut spray_commands, "round-punch"), worker_command(&mut open_commands, "round-punch"))?;
             assert_eq!(spray["round"], open["round"]);
             let subround = Uuid::parse_str(spray["round"].as_str().context("缺少子轮编号")?)?;
+            for running in [&a, &b] {
+                running.mobility.lock().unwrap().expire_with_flight(subround);
+            }
+            for (running, profile, network, events) in [
+                (&a, &owner, &a_id, &host.engine.events), (&b, &member, &b_id, &guest.engine.events),
+            ] {
+                let mut peer = running.peer.lock().unwrap();
+                running.service_prewarm(peer.as_mut().unwrap(), profile, network, events);
+            }
             assert!(!a_old_route.is_cancelled() && !b_old_route.is_cancelled());
             Ok::<_, anyhow::Error>((subround, relay_bridges(a_io, b_io, a_udp, b_udp)))
         };
@@ -667,6 +686,7 @@ mod tests {
                         if paths.iter().any(|path| path["status"] == "drain_finished" && path["reason"].is_null()
                             && path["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 750))
                         {
+                            assert!(paths.iter().any(|path| path["status"] == "inflight_collision_grace" && path["grace_subround"] == subround.to_string()));
                             assert!(paths.iter().any(|path| path["status"] == "replacement_authenticated"));
                             assert!(paths.iter().any(|path| path["status"] == "switched"));
                             return Ok::<_, anyhow::Error>(());

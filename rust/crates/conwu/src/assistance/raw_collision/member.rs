@@ -183,6 +183,8 @@ pub(in crate::assistance) struct MemberState {
 }
 
 impl MemberState {
+    pub(in crate::assistance) fn both_declared(&self) -> bool { self.mapping.iter().all(Option::is_some) }
+
     pub(in crate::assistance) fn exchange(
         &mut self, input: &MemberRequest, peer_slot: u8, message: &MemberMessage, now: Instant, deadline: Instant,
         events: &mut Vec<RoomEvent>,
@@ -291,6 +293,36 @@ mod tests {
             assert_eq!(a_plan.rounds[0].sprayer, a_plan.rounds[1].opener);
             assert_eq!(a_plan.rounds[0].opener, a_plan.rounds[1].sprayer);
         }
+    }
+
+    #[test]
+    fn missing_peer_mapping_releases_the_unstarted_mimic_round_for_both_peers() -> Result<()> {
+        let assist = Assist::default();
+        let mut host = Profile::create("mimic")?;
+        let guest = Profile::import(&host.issue(None)?.export()?)?;
+        let network = &host.pair.network;
+        let boots = [Uuid::new_v4(), Uuid::new_v4()];
+        let report = |slot: usize, port, finished| -> Result<MemberRequest> {
+            let profile = [&host, &guest][slot];
+            let mut req = MemberRequest::create(profile, boots[slot], (Ipv4Addr::LOCALHOST, port).into())?;
+            req.synchronize_prediction(profile, finished)?;
+            req.sign_member_collision(profile, MemberMessage::Capability)?;
+            Ok(req)
+        };
+        assist.member(network, report(0, 44000, None)?, &guest.member)?;
+        let first = assist.member(network, report(1, 44001, None)?, &host.member)?;
+        let round = Uuid::parse_str(first["Round"].as_str().unwrap())?;
+        let mut declare = MemberRequest::create(&host, boots[0], (Ipv4Addr::LOCALHOST, 44000).into())?;
+        declare.sign_member_collision(&host, MemberMessage::Declare { round, mapping: NatMappingKind::Eim, port_hint: None })?;
+        let reply = assist.exchange_member_collision(network, declare, &guest.member, &mut Vec::new())?;
+        assert!(reply["PeerMapping"].is_null());
+        let waiting = assist.member(network, report(0, 45000, Some(round))?, &guest.member)?;
+        assert_eq!(waiting["MemberReadiness"], "report_changed");
+        let next = assist.member(network, report(1, 44001, None)?, &host.member)?;
+        assert_eq!(next["MemberReadiness"], "scheduled");
+        assert_ne!(next["Round"], first["Round"]);
+        assert_eq!(next["PeerEndpoint"], "127.0.0.1:45000");
+        Ok(())
     }
 
     #[test]

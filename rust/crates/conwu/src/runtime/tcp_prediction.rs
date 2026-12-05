@@ -2402,7 +2402,7 @@ impl Engine {
                 return Ok(connected);
             }
             let stream = if let Some(deadline) = collision_deadline {
-                session.collide_stream_member(&entry, &network, &running.collision_backoff, deadline,
+                session.collide_stream_member(&entry, &network, running, deadline,
                     state[crate::assistance::raw_collision::PORT_HINT_CAPABILITY] == 1).await?
             } else {
                 trace.stage("warmup");

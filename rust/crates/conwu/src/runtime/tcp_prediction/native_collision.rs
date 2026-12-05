@@ -246,12 +246,12 @@ impl Session<'_> {
         }
         let Some(plan) = plan else { return Ok(None) };
         self.trace.stage(if plan.directed { "collision_direct_eim_edm" } else { "collision_fallback_after_prediction" });
-        let stream = self.run_stream_collision(Channel::Room(state), slot, &plan, peer_hint.as_ref(), backoff, deadline).await?;
+        let stream = self.run_stream_collision(Channel::Room(state), slot, &plan, peer_hint.as_ref(), backoff, deadline, None).await?;
         Ok(stream.map(|(stream, path)| (stream, Some(path))))
     }
 
     pub(super) async fn collide_stream_member(
-        &self, entry: &CachedEgress, network: &crate::model::Network, backoff: &Arc<Backoff>,
+        &self, entry: &CachedEgress, network: &crate::model::Network, running: &Running,
         deadline: time::Instant, supports_port_hints: bool,
     ) -> Result<Option<TcpStream>> {
         let Signal::Member { profile, boot, .. } = self.signal else { unreachable!() };
@@ -280,13 +280,13 @@ impl Session<'_> {
         let Some(plan) = plan else { return Ok(None) };
         if !plan.directed { self.trace.stage("collision_fallback_after_prediction"); }
         let stream = self.run_stream_collision(Channel::Member(channel), profile.member.slot, &plan,
-            hint.as_ref(), backoff, deadline).await?;
+            hint.as_ref(), &running.collision_backoff, deadline, Some(running)).await?;
         Ok(stream.map(|(stream, _)| stream))
     }
 
     async fn run_stream_collision(
         &self, channel: Channel<'_>, slot: u8, plan: &Plan, hint: Option<&PortHint>,
-        backoff: &Arc<Backoff>, deadline: time::Instant,
+        backoff: &Arc<Backoff>, deadline: time::Instant, running: Option<&Running>,
     ) -> Result<Option<(TcpStream, CollisionPath)>> {
         let feedback = backoff.begin();
         let mut index = 0;
@@ -303,6 +303,7 @@ impl Session<'_> {
                     let role = Some(OpeningRole::new(sprayer, false));
                     let start = self.client.wait_collision_with_opening(channel, self.round, index, role,
                         |timing| self.trace.collision_timing(timing)).await?;
+                    let flight = crate::runtime::mobility::CollisionFlight::begin(running, self.prewarm_after, start.id)?;
                     let path = CollisionPath { round: self.round, subround: start.id, index };
                     self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
                     let hairpin_tail = index > 0 && self.path.mapped.ip() == self.target.ip() && previous_no_reply;
@@ -316,6 +317,7 @@ impl Session<'_> {
                     previous_no_reply = counts.commands > 0 && counts.response == 0 && !pressured;
                     feedback.native_result(counts.response, pressured);
                     if hairpin_tail && previous_no_reply { self.trace.stage("hairpin_unsupported_suspected"); }
+                    if stream.is_some() { flight.handoff(); }
                     Ok::<_, anyhow::Error>((stream, path))
                 };
                 let attempted = if sprayer {

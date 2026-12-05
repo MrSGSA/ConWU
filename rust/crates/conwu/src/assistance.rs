@@ -177,6 +177,21 @@ const WAITING_MEMBER_LEAD: Duration = Duration::from_secs(2);
 const MEMBER_WAIT: Duration = Duration::from_secs(4);
 const MEMBER_POLL_GRACE: Duration = Duration::from_secs(6);
 const MEMBER_TTL: Duration = Duration::from_secs(30);
+pub(crate) const PREPARE_RENEWAL: &str = "PairPrepareRenewal";
+pub(crate) const RENEW_BEFORE: i64 = 45;
+pub(crate) const RENEW_SECONDS: i64 = 90;
+
+#[derive(Debug)]
+pub(crate) struct PairSessionExpired;
+impl std::fmt::Display for PairSessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("辅助会话已过期") }
+}
+impl std::error::Error for PairSessionExpired {}
+
+pub(crate) fn retry_expired_pair(retried: &mut bool, error: &anyhow::Error) -> bool {
+    error.is::<PairSessionExpired>() && !std::mem::replace(retried, true)
+}
+
 const ROOM_LIFETIME: Duration = Duration::from_secs(300);
 // A scheduled TCP attempt can include discovery, warmup, and two candidate rounds.
 pub(crate) const TCP_PREDICTION_TTL: Duration = Duration::from_secs(45);
@@ -399,6 +414,8 @@ struct Room {
     create_digest: Option<[u8; 32]>,
     began: Instant,
     expires: i64,
+    renewal_supported: bool,
+    renewed: bool,
     round: uuid::Uuid,
     start: Option<Instant>,
     attempts: u8,
@@ -408,8 +425,12 @@ struct Room {
 }
 
 impl Room {
+    fn invitation_lifetime(&self) -> Duration {
+        if self.renewed { ROOM_LIFETIME + Duration::from_secs(RENEW_SECONDS as u64) } else { ROOM_LIFETIME }
+    }
+
     fn invitation_live(&self) -> bool {
-        self.expires > unix_seconds() && self.began.elapsed() < ROOM_LIFETIME
+        self.expires > unix_seconds() && self.began.elapsed() < self.invitation_lifetime()
     }
 
     fn live(&self) -> bool {
@@ -522,7 +543,7 @@ impl Room {
     fn round_deadline(&self) -> Option<Instant> {
         let end = self.start? + self.prediction_window().unwrap_or(FIRST_CONTACT_LEAD + LATE_TOLERANCE);
         Some(if self.raw_collision_sync() && !self.raw_collision_extended() {
-            end.min(self.began + ROOM_LIFETIME - Duration::from_secs(1))
+            end.min(self.began + self.invitation_lifetime() - Duration::from_secs(1))
         } else { end })
     }
 }
@@ -793,7 +814,9 @@ impl Assist {
                 probe_pending: input[TRICKLE] == 1 && input["ProbePlan"].is_null() && source.is_ipv4(),
                 create_digest,
                 began: Instant::now(),
-                expires: unix_seconds() + 300,
+                expires: unix_seconds() + ROOM_LIFETIME.as_secs() as i64,
+                renewal_supported: input[PREPARE_RENEWAL] == 1,
+                renewed: false,
                 round: uuid::Uuid::nil(),
                 start: None,
                 attempts: 0,
@@ -826,6 +849,10 @@ impl Assist {
             return Ok(json!({"Mode":r.mode,"Expires":r.expires}));
         }
         if action == "join" {
+            if let Some(expected) = input.get("ExpectedHostCommitment") {
+                ensure!(expected == &r.commitment && input["ExpectedHostRoom"] == r.host_room,
+                    "重新登记的辅助会话与原主机身份不符");
+            }
             let request = text("RequestId");
             let commitment = text("Commitment");
             ensure!(
@@ -916,6 +943,18 @@ impl Assist {
             return Ok(room_state(&key, r, if owner { &r.owner } else { r.guest.as_ref().unwrap() }));
         }
         ensure!(p.source == source, "辅助会话来源已变化");
+        if input["RenewPreparation"] == true {
+            ensure!(!owner && r.renewal_supported && input["GuestGeneration"] == r.generation
+                && input["ProbeHash"] == json!(r.probe_hash), "辅助会话续期绑定无效");
+            if !r.renewed && r.start.is_none() && r.invitation_live()
+                && r.expires <= unix_seconds() + RENEW_BEFORE
+            {
+                r.expires += RENEW_SECONDS;
+                r.renewed = true;
+                events.push(r.event("preparation_renewed"));
+            }
+            return Ok(room_state(&key, r, r.guest.as_ref().unwrap()));
+        }
         if input["TricklePoll"] == true {
             let participant = if owner { &r.owner } else { r.guest.as_ref().unwrap() };
             return Ok(room_state(&key, r, participant));
@@ -1322,7 +1361,7 @@ impl Assist {
             members.len() < 8192 || members.contains_key(&key),
             "协同成员表已满"
         );
-        let changed = members.get(&key).is_some_and(|r| {
+        let mut changed = members.get(&key).is_some_and(|r| {
             let old = &r.latest;
             old.device != request.device
                 || old.boot != request.boot
@@ -1366,7 +1405,14 @@ impl Assist {
             current.collision_finished = Some(round);
             // Keep the old signed endpoint available to the peer still authenticating.
             if members.get(&peer_key).is_none_or(|peer| peer.collision_finished != Some(round)) {
-                return Ok(MemberReply::Waiting("peer_finishing_collision"));
+                let mappings_ready = self.predictions.lock().unwrap().get(network)
+                    .is_some_and(|state| state.collision_declared(round));
+                if mappings_ready {
+                    return Ok(MemberReply::Waiting("peer_finishing_collision"));
+                }
+                // With only one declaration no subround can have started. Require
+                // fresh reports from both peers before reusing the changed tuple.
+                changed = true;
             }
             rounds.remove(network);
         }
@@ -1505,6 +1551,10 @@ fn room_state(key: &str, r: &Room, p: &Participant) -> Value {
         "MimicRoundRetry":r.mode == "mimic" && r.stable_raw_round() && !dynamic,
         "MimicEndpointRotation":r.rotate_mimic_endpoint && r.stable_raw_round() && !dynamic,
         "RawHostPort":r.raw_host_port,"RawGuestReady":r.raw_guest_ready,"ProbePlan":r.probe,"ProbeHash":r.probe_hash,"ShortCode":r.probe.is_some()});
+    if r.renewal_supported {
+        state[PREPARE_RENEWAL] = json!(1);
+        if r.renewed { state["PreparationExpires"] = json!(r.expires); }
+    }
     if dynamic {
         state["RawPairRoles"] = json!(1);
     }
@@ -1746,6 +1796,69 @@ mod tests {
         assert!(client.create_pair_room(invalid).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(PAIRING_RETRIES) + 2,
             "server validation errors must stop the retry");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_ready_re_registers_once_and_renews_the_same_invitation() -> Result<()> {
+        use axum::{Json, Router, extract::Path, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let assist = Arc::new(Assist::default());
+        let ready = Arc::new(AtomicUsize::new(0));
+        let source = "127.0.0.1".parse()?;
+        let host = assist.request("create", &json!({"Endpoint":"127.0.0.1:44000","HostRoom":"123456",
+            "Commitment":"A".repeat(64),"Mode":"tcp","HostAckV1":1,(PREPARE_RENEWAL):1}), source)?;
+        let code = host["Room"].as_str().unwrap();
+        {
+            let mut rooms = assist.rooms.lock().unwrap();
+            let room = rooms.get_mut(code).unwrap();
+            room.began -= Duration::from_secs(280);
+            room.expires -= 280;
+        }
+        let router = Router::new().route("/v1/punch-assist/{action}", post({
+            let assist = assist.clone();
+            let ready = ready.clone();
+            move |Path(action): Path<String>, Json(input): Json<Value>| {
+                let result = if input["Ready"] == true && ready.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(anyhow::anyhow!("辅助会话已过期"))
+                } else { assist.request(&action, &input, source) };
+                async move { match result {
+                    Ok(value) => Json(value).into_response(),
+                    Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"Error":error.to_string()}))).into_response(),
+                }}
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = Client { http:reqwest::Client::builder().no_proxy().build()?, base:format!("http://{addr}/").parse()?,
+            endpoint:addr, ipv6:None };
+        let mut retried = false;
+        let mut tokens = Vec::new();
+        let mut register = async || {
+            let input = json!({"Code":code,"Mode":"tcp","HostAckV1":1,"Commitment":"B".repeat(64),"RequestId":conwu_core::id()});
+            let (state, _) = client.join_pair_room(&input).await?;
+            tokens.push(state["Token"].clone());
+            client.refresh_preparation(&state).await?;
+            let result = client.room(code, &json!({"Token":state["Token"],"Ready":true,"Endpoint":"127.0.0.1:44001"})).await;
+            if result.is_err() { client.room(code, &json!({"Token":state["Token"],"Withdraw":true})).await?; }
+            result
+        };
+        let result = loop {
+            match register().await {
+                Err(error) if retry_expired_pair(&mut retried, &error) => continue,
+                result => break result?,
+            }
+        };
+        assert!(!retry_expired_pair(&mut retried, &PairSessionExpired.into()));
+        assert!(retried);
+        assert_eq!(tokens.len(), 2);
+        assert_ne!(tokens[0], tokens[1]);
+        assert_eq!(ready.load(Ordering::Relaxed), 2);
+        assert_eq!(result["PreparationExpires"], host["Expires"].as_i64().unwrap() - 280 + RENEW_SECONDS);
+        assert_eq!(result["Commitment"], host["Commitment"]);
         server.abort();
         Ok(())
     }
@@ -2653,6 +2766,9 @@ impl Client {
         if status.is_success() {
             crate::dns::remember_coordinator(&self.base, remote);
         }
+        if status == reqwest::StatusCode::BAD_REQUEST && result["Error"] == "辅助会话已过期" {
+            return Err(PairSessionExpired.into());
+        }
         if status == reqwest::StatusCode::BAD_REQUEST
             && (input.get("RawPredictionRound").is_some() || input.get("RawPairRoleUpdate").is_some()
                 || input.get(raw_collision::UPDATE).is_some() || input.get(raw_collision::REPORT).is_some()
@@ -2691,10 +2807,8 @@ impl Client {
                 && result["HostEndpointChanging"].is_boolean() && result["HostConfirmed"].is_boolean(),
                 "协调申请代次或主机就绪状态无效");
         }
-        ensure!(
-            expires > unix_seconds() && expires <= unix_seconds() + 305,
-            "辅助会话已过期"
-        );
+        ensure!(expires > unix_seconds(), PairSessionExpired);
+        ensure!(expires <= unix_seconds() + 305, "辅助会话期限无效");
         let paths = room_host_paths(&result)?;
         let host = result["HostEndpoint"].as_str().context("主机候选缺失")?;
         let host = if host.is_empty() {
@@ -2719,6 +2833,20 @@ impl Client {
         let room = state["Room"].as_str()?;
         let input = json!({"Token":state["Token"],"RegisterIpv6":port});
         tokio::time::timeout(Duration::from_secs(2), alternate.room(room, &input)).await.ok()?.ok()
+    }
+
+    pub(crate) async fn refresh_preparation(&self, state: &Value) -> Result<()> {
+        if state["Expires"].as_i64().is_some_and(|end| end <= unix_seconds() + RENEW_BEFORE)
+            && state[PREPARE_RENEWAL] == 1
+        {
+            let room = state["Room"].as_str().context("缺少辅助房间")?;
+            let input = json!({"Token":state["Token"],"GuestGeneration":state["GuestGeneration"],
+                "ProbeHash":state["ProbeHash"],"RenewPreparation":true});
+            let updated = self.room(room, &input).await?;
+            ensure!(["Room","Token","HostRoom","Commitment","GuestGeneration","ProbeHash","Mode"]
+                .iter().all(|k| updated[*k] == state[*k]), "续期后辅助会话绑定已改变");
+        }
+        Ok(())
     }
 
     pub(crate) async fn create_pair_room(&self, mut input: Value) -> Result<(Value, u8)> {

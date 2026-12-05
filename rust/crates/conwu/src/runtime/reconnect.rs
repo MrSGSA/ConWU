@@ -68,6 +68,7 @@ pub(super) enum RoundOutcome {
     CandidatesTried,
     Resample,
     NativeResample,
+    NativeCollisionMiss,
     RawTimedOut,
     Cooldown,
 }
@@ -139,6 +140,7 @@ pub(super) struct Reconnect {
     finished: Option<Uuid>,
     collision_peer_boot: Option<Uuid>,
     native_resamples: usize,
+    native_collision_misses: u8,
     fast_native_poll: bool,
     direct_paths_exhausted: bool,
     private_raw: bool,
@@ -154,7 +156,7 @@ impl Default for Reconnect {
         Self { peer: None, fallback_endpoints: Vec::new(), fallback_boot: None,
             epoch: CancellationToken::new(), failures: 0,
             due: now, peer_ready: now, failure_started: None, presence_only: false,
-            round: None, finished: None, collision_peer_boot: None, native_resamples: 0,
+            round: None, finished: None, collision_peer_boot: None, native_resamples: 0, native_collision_misses: 0,
             fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false,
             phantun_entry_sources: None, reflexive: None, last_ipv6_open: None }
     }
@@ -171,6 +173,7 @@ impl Reconnect {
         self.round = None;
         self.finished = None;
         self.collision_peer_boot = None;
+        self.native_collision_misses = 0;
         self.native_resamples = 0;
         self.fast_native_poll = false;
         self.direct_paths_exhausted = false;
@@ -344,6 +347,8 @@ impl Reconnect {
         self.fast_native_poll.then(|| self.delay())
     }
 
+    pub(super) fn retry_native_collision(&self) -> bool { self.fast_native_poll && self.native_collision_misses > 0 }
+
     pub(super) fn take_fast_native_poll(&mut self) -> bool {
         self.delay().is_zero() && std::mem::take(&mut self.fast_native_poll)
     }
@@ -375,6 +380,7 @@ impl Reconnect {
         self.finished = Some(round);
         self.collision_peer_boot = None;
         self.fast_native_poll = false;
+        if !matches!(outcome, RoundOutcome::NativeCollisionMiss) { self.native_collision_misses = 0; }
         if !matches!(outcome, RoundOutcome::NativeResample) {
             self.native_resamples = 0;
         }
@@ -384,6 +390,11 @@ impl Reconnect {
         }
         let delay = match outcome {
             RoundOutcome::Connected => { self.connected(); return; }
+            RoundOutcome::NativeCollisionMiss => {
+                self.native_collision_misses = self.native_collision_misses.saturating_add(1);
+                self.fast_native_poll = self.native_collision_misses < 3;
+                if self.fast_native_poll { Duration::from_secs(1) } else { worker_retry_delay(&mut self.failures) }
+            }
             RoundOutcome::NativeResample => {
                 let delay = NATIVE_RESAMPLE_DELAYS.get(self.native_resamples).copied().unwrap_or(BACKGROUND_RETRY_DELAY);
                 self.native_resamples = (self.native_resamples + 1).min(NATIVE_RESAMPLE_DELAYS.len());
@@ -418,6 +429,7 @@ impl Reconnect {
             sources.fresh_attempts = 0;
         }
         self.native_resamples = 0;
+        self.native_collision_misses = 0;
         self.fast_native_poll = false;
         self.private_raw = false;
         self.retire_raw_listener = false;
@@ -580,6 +592,23 @@ mod tests {
         assert!(reconnect.presence_delay().is_none() && request.is_cancelled());
         reconnect.waiting_for_peer(&request);
         assert_eq!(reconnect.delay(), Duration::ZERO);
+    }
+
+    #[test]
+    fn native_cold_recovery_fast_tracks_the_next_two_parents_then_resumes_backoff() {
+        let mut state = Reconnect::default();
+        for miss in 1..=3 {
+            let (token, _) = state.report();
+            let round = Uuid::new_v4();
+            state.begin(round, None, &token).unwrap();
+            state.complete(round, &token, RoundOutcome::NativeCollisionMiss);
+            assert_eq!(state.retry_native_collision(), miss < 3);
+            assert_eq!(state.report().1, Some(round));
+            state.due = Instant::now();
+            assert_eq!(state.take_fast_native_poll(), miss < 3);
+        }
+        state.connected();
+        assert_eq!(state.native_collision_misses, 0);
     }
 
     #[test]
