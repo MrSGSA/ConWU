@@ -1670,6 +1670,13 @@ impl Session<'_> {
                 if let Some(receiver) = isolated {
                     let greeting = running.member_greeting(profile)?;
                     receiver.control.punch(peer, &greeting).await?;
+                } else if let Some(after) = self.prewarm_after {
+                    let goal = running.mobility.lock().unwrap().goal().filter(|goal| goal.began == after);
+                    if let Some(goal) = goal {
+                        return engine.dial_replacement(running, network.settings.mode()?, peer, goal, self.stop,
+                            Some(self.path.local.into())).await;
+                    }
+                    return Ok(false);
                 } else if let Some(dial) = engine.dial_reserved(&network.id, peer, running).await? {
                     return Ok(dial.authenticate_until(running, self.stop, deadline).await);
                 }

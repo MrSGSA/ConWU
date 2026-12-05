@@ -6,7 +6,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -29,11 +29,15 @@ pub fn pinned_http_bootstrap(
     bootstrap: bool,
     resolve: Option<(&str, &[SocketAddr])>,
 ) -> Result<reqwest::Client> {
-    build_coordinator_http(pin, bootstrap, resolve, None)
+    build_coordinator_http(pin, bootstrap, resolve, None, None)
 }
 
 pub(crate) fn coordinator_http(pin: &str, url: &url::Url) -> Result<reqwest::Client> {
-    build_coordinator_http(pin, false, None, url.port_or_known_default())
+    build_coordinator_http(pin, false, None, url.port_or_known_default(), None)
+}
+
+pub(crate) fn coordinator_http_from(pin: &str, host: &str, addresses: &[SocketAddr], source: Ipv4Addr) -> Result<reqwest::Client> {
+    build_coordinator_http(pin, false, Some((host, addresses)), None, Some(source))
 }
 
 fn build_coordinator_http(
@@ -41,8 +45,9 @@ fn build_coordinator_http(
     bootstrap: bool,
     resolve: Option<(&str, &[SocketAddr])>,
     coordinator_port: Option<u16>,
+    source: Option<Ipv4Addr>,
 ) -> Result<reqwest::Client> {
-    if pin.is_empty() && !bootstrap && resolve.is_none() && coordinator_port.is_none() {
+    if pin.is_empty() && !bootstrap && resolve.is_none() && coordinator_port.is_none() && source.is_none() {
         return crate::discovery::http_client();
     }
     ensure!(
@@ -74,6 +79,9 @@ fn build_coordinator_http(
     }
     if let Some(port) = coordinator_port {
         builder = builder.dns_resolver(Arc::new(crate::dns::CoordinatorResolver(port)));
+    }
+    if let Some(source) = source {
+        builder = builder.local_address(IpAddr::V4(source));
     }
     Ok(builder.build()?)
 }

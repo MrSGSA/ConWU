@@ -192,43 +192,85 @@ async fn probe_within<T>(
     time::timeout(PROBE_WINDOW, probe).await.unwrap_or(Err(ProbeFailure::Timeout))
 }
 
-async fn probe_gateway(port: u16) -> Result<(Ipv4Addr, Ipv4Addr, Gateway), ProbeFailure> {
-    use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+const IPV4_PROTOCOLS: [&str; 3] = ["upnp_igd", "nat_pmp", "pcp"];
+
+async fn probe_gateway(
+    port: u16,
+    mut record: impl FnMut(&'static str, &'static str, Option<&str>, Instant),
+) -> Result<(Ipv4Addr, Ipv4Addr, Gateway), ProbeFailure> {
+    use futures_util::FutureExt;
+    let began = Instant::now();
     let end = time::Instant::now() + PROBE_WINDOW;
-    let (local, gateway) = probe_within(async {
+    let route = probe_within(async {
         tokio::task::spawn_blocking(route).await.ok().and_then(Result::ok).ok_or(ProbeFailure::NoGateway)
-    }).await?;
-    // Race read-only discovery. Prefer a gateway that already confirmed
-    // public IPv4. PCP ANNOUNCE can only confirm protocol support.
-    let mut probes = FuturesUnordered::new();
-    probes.push(async move {
+    }).await;
+    let (local, gateway) = match route {
+        Ok(route) => route,
+        Err(error) => {
+            for name in IPV4_PROTOCOLS {
+                record(name, "probe_skipped", Some(error.reason()), began);
+            }
+            return Err(error);
+        }
+    };
+    let upnp = async move {
         let igd = upnp(local, gateway).await?;
         public_endpoint(upnp_ip(&igd.client, &igd.url, &igd.service).await?, port)?;
         Ok::<_, anyhow::Error>(Gateway::Upnp(igd))
-    }.boxed());
-    probes.push(async move {
+    };
+    let nat_pmp = async move {
         let ip = pmp_public(local, gateway).await?;
         public_endpoint(ip, port)?;
         Ok(Gateway::Pmp(ip))
-    }.boxed());
-    probes.push(async move {
+    };
+    let pcp = async move {
         let mut request = pcp_wire(local.into(), port, (Ipv4Addr::UNSPECIFIED, port).into(), [0; 12], 0);
         request[1] = 0; // ANNOUNCE
         let reply = exchange(local.into(), (gateway, 5351).into(), &request[..24], 24).await?;
         ensure!(reply[..4] == [2, 128, 0, 0], "PCP ANNOUNCE 应答无效");
         Ok(Gateway::Pcp)
-    }.boxed());
+    };
+    select_gateway(end, [upnp.boxed(), nat_pmp.boxed(), pcp.boxed()], |name, status, reason| {
+        record(name, status, reason, began);
+    }).await.map(|protocol| (local, gateway, protocol))
+}
+
+async fn select_gateway(
+    end: time::Instant,
+    probes: [futures_util::future::BoxFuture<'_, Result<Gateway>>; 3],
+    mut record: impl FnMut(&'static str, &'static str, Option<&str>),
+) -> Result<Gateway, ProbeFailure> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    // Prefer a confirmed public IPv4 over PCP ANNOUNCE, which only proves support.
+    let mut probes: FuturesUnordered<_> = probes.into_iter().enumerate()
+        .map(|(index, probe)| async move { (index, probe.await) }).collect();
+    let mut pending = [true; 3];
     let mut fallback = None;
-    let failure = loop {
+    let (result, pending_status, pending_reason) = loop {
         match time::timeout_at(end, probes.next()).await {
-            Ok(Some(Ok(Gateway::Pcp))) => fallback = Some((local, gateway, Gateway::Pcp)),
-            Ok(Some(Ok(protocol))) => return Ok((local, gateway, protocol)),
-            Ok(Some(Err(_))) => {}
-            Ok(None) => break ProbeFailure::Unsupported,
-            Err(_) => break ProbeFailure::Timeout,
+            Ok(Some((index, result))) => {
+                pending[index] = false;
+                let name = IPV4_PROTOCOLS[index];
+                match result {
+                    Ok(Gateway::Pcp) => {
+                        record(name, "probe_ready", None);
+                        fallback = Some(Gateway::Pcp);
+                    }
+                    Ok(protocol) => {
+                        record(name, "probe_ready", None);
+                        break (Ok(protocol), "probe_cancelled", "other_protocol_selected");
+                    }
+                    Err(error) => record(name, "probe_failed", Some(&crate::logging::redact(&error.to_string()))),
+                }
+            }
+            Ok(None) => break (fallback.ok_or(ProbeFailure::Unsupported), "probe_failed", "no_gateway_with_public_ipv4"),
+            Err(_) => break (fallback.ok_or(ProbeFailure::Timeout), "probe_timeout", "probe_timeout"),
         }
     };
-    fallback.ok_or(failure)
+    for name in IPV4_PROTOCOLS.into_iter().zip(pending).filter_map(|(name, pending)| pending.then_some(name)) {
+        record(name, pending_status, Some(pending_reason));
+    }
+    result
 }
 
 async fn probe_ipv6(port: u16) -> Result<Lease, ProbeFailure> {
@@ -307,7 +349,9 @@ impl Mapping {
                 let selected = if ipv6 {
                     probe_ipv6(port).await.map(|lease| ("pcp", Ok(lease)))
                 } else {
-                    match probe_gateway(port).await {
+                    match probe_gateway(port, |name, status, reason, began| {
+                        record(Some(name), status, reason, None, began);
+                    }).await {
                         Ok((local, gateway, protocol)) if !stop.is_cancelled() => {
                             let name = protocol.protocol();
                             Ok((name, protocol.map(local, gateway, port).await))
@@ -329,7 +373,8 @@ impl Mapping {
                                 record(Some(name), "mapping_failed", Some(&reason), None, began);
                             }
                     },
-                    Err(error) => record(ipv6.then_some("pcp"), "unavailable", Some(error.reason()), None, began),
+                    Err(error) if ipv6 => record(Some("pcp"), "unavailable", Some(error.reason()), None, began),
+                    Err(_) => {}
                 }
             }
             endpoint.lock().unwrap()[family] = None;
@@ -777,6 +822,35 @@ mod tests {
             probe_within(std::future::pending::<Result<Gateway, ProbeFailure>>())).await;
         assert!(matches!(result, Ok(Err(ProbeFailure::Timeout))));
         assert!(began.elapsed() >= PROBE_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn ipv4_probes_record_failures_timeouts_and_cancelled_losers() {
+        use futures_util::{FutureExt, future::{pending, ready}};
+        let mut records = Vec::new();
+        let mut record = |protocol, status, reason: Option<&str>| {
+            records.push((protocol, status, reason.map(str::to_owned)));
+        };
+        let deadline = || time::Instant::now() + Duration::from_millis(30);
+        let result = select_gateway(deadline(), [
+            ready(Err(anyhow::anyhow!("no IGD device"))).boxed(),
+            pending().boxed(),
+            ready(Ok(Gateway::Pcp)).boxed(),
+        ], &mut record).await;
+        assert!(matches!(result, Ok(Gateway::Pcp)));
+        assert_eq!(records, [
+            ("upnp_igd", "probe_failed", Some("no IGD device".into())),
+            ("pcp", "probe_ready", None),
+            ("nat_pmp", "probe_timeout", Some("probe_timeout".into())),
+        ]);
+        let mut records = Vec::new();
+        let result = select_gateway(deadline(), [
+            pending().boxed(),
+            ready(Ok(Gateway::Pmp(Ipv4Addr::new(203, 0, 113, 1)))).boxed(),
+            pending().boxed(),
+        ], |protocol, status, _| records.push((protocol, status))).await;
+        assert!(matches!(result, Ok(Gateway::Pmp(_))));
+        assert_eq!(records, [("nat_pmp", "probe_ready"), ("upnp_igd", "probe_cancelled"), ("pcp", "probe_cancelled")]);
     }
     #[tokio::test]
     async fn gateway_lookup_faults_distinguish_a_free_port_from_a_failed_query() -> Result<()> {

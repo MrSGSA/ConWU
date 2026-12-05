@@ -687,7 +687,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
                 config.id = id.clone();
                 config.created_here = false;
                 config.profile = Some(profile);
-                config.settings.listen_port = crate::raw::free_tcp()?;
+            config.settings.listen_port = crate::raw::free_tcp_excluding(&[config.settings.source_port])?;
                 config.settings.path_selection = "tcp-only".into();
                 guest.engine.install(config).await?;
                 let installed_network = guest.engine.current(&id).unwrap();

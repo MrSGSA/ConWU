@@ -69,16 +69,17 @@ pub fn open(
     components: &Path,
     cancel: &tokio_util::sync::CancellationToken,
     legacy: Option<&crate::model::LegacyAdapter>,
+    events: &tokio::sync::mpsc::Sender<crate::runtime::Event>,
 ) -> Result<Arc<dyn Adapter>> {
     #[cfg(target_os = "linux")]
     {
-        let _ = (components, cancel, legacy);
+        let _ = (components, cancel, legacy, events);
         return Ok(Arc::new(linux::Tun::open(network, ip)?));
     }
     #[cfg(windows)]
     {
         return Ok(Arc::new(windows::Wintun::open(
-            network, ip, components, cancel, legacy,
+            network, ip, components, cancel, legacy, events,
         )?));
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -252,10 +253,12 @@ mod windows {
         wait_until(until, cancel)
     }
 
-    fn creation_retry_delay(error: &std::io::Error, remaining: std::time::Duration,
-        backoff: std::time::Duration,
-    ) -> Option<std::time::Duration> {
-        (error.raw_os_error() == Some(4319) && !remaining.is_zero()).then(|| remaining.min(backoff))
+    fn creation_retry_delay(error: &std::io::Error, retries: usize) -> Option<std::time::Duration> {
+        use windows_sys::Win32::Foundation::ERROR_DEVICE_NOT_AVAILABLE;
+        if error.raw_os_error() != Some(ERROR_DEVICE_NOT_AVAILABLE as i32) {
+            return None;
+        }
+        [300, 600, 1000].get(retries).copied().map(std::time::Duration::from_millis)
     }
     unsafe extern "system" fn logger(level: i32, _: u64, message: *const u16) {
         if message.is_null() {
@@ -425,6 +428,7 @@ mod windows {
             components: &Path,
             cancel: &tokio_util::sync::CancellationToken,
             legacy_scope: Option<&crate::model::LegacyAdapter>,
+            events: &tokio::sync::mpsc::Sender<crate::runtime::Event>,
         ) -> Result<Self> {
             ensure!(conwu_core::valid_id(network), "invalid network identity");
             let path = std::path::absolute(components.join("wintun.dll"))?;
@@ -541,8 +545,13 @@ mod windows {
                 // The old PnP instances have been checked and any stale IP
                 // Helper rows have been attributed by GUID, LUID and alias.
                 // Retry only when the driver reports a device-class transition.
-                let mut retry_until = None;
-                let mut backoff = std::time::Duration::from_millis(750);
+                let mut retries = 0;
+                let log_create = |level: &str, result: &str, retries, detail: String| {
+                    let _ = events.try_send(crate::runtime::Event::Log {
+                        level: level.into(),
+                        text: format!("WintunCreateAdapter network={network} result={result} retries={retries}{detail}"),
+                    });
+                };
                 let (adapter, expected, generation) = loop {
                     ensure!(!cancel.is_cancelled(), "虚拟网卡准备已取消");
                     let id = uuid::Uuid::new_v4();
@@ -573,6 +582,9 @@ mod windows {
                         (&expected as *const AdapterGuid).cast(),
                     );
                     if !adapter.is_null() {
+                        if retries > 0 {
+                            log_create("INFO", "created", retries, String::new());
+                        }
                         break (adapter, expected, generation);
                     }
                     let error = std::io::Error::last_os_error();
@@ -583,14 +595,21 @@ mod windows {
                     if let Some(legacy) = legacy.as_mut() {
                         legacy.closed(true)?;
                     }
-                    let now = std::time::Instant::now();
-                    let deadline = *retry_until.get_or_insert(now + std::time::Duration::from_secs(30));
-                    let delay = creation_retry_delay(&error, deadline.saturating_duration_since(now), backoff)
-                        .with_context(|| format!("WintunCreateAdapter failed: {error}"))?;
-                    tracing::info!(retry_ms = delay.as_millis(), errno = 4319, "Windows 网卡类配置尚未完成");
-                    wait_until(now + delay, cancel)?;
-                    ensure!(!device_present(id)?, "创建失败的旧网卡尚未释放，未创建第二个实例");
-                    backoff = (backoff * 2).min(std::time::Duration::from_secs(8));
+                    let Some(delay) = creation_retry_delay(&error, retries) else {
+                        log_create("WARN", "failed", retries, format!(" errno={:?}", error.raw_os_error()));
+                        let message = format!("WintunCreateAdapter failed: {error} (retries={retries})");
+                        return Err(error).context(message);
+                    };
+                    log_create("INFO", "retry_wait", retries, format!(" errno=4319 next_retry={} retry_ms={}", retries + 1, delay.as_millis()));
+                    if let Err(error) = wait_until(std::time::Instant::now() + delay, cancel).and_then(|()| {
+                        ensure!(!cancel.is_cancelled(), "虚拟网卡准备已取消");
+                        ensure!(!device_present(id)?, "创建失败的网卡尚未释放");
+                        Ok(())
+                    }) {
+                        log_create("WARN", "retry_aborted", retries, format!(" reason={error}"));
+                        return Err(error);
+                    }
+                    retries += 1;
                     if !history.contains(&id) {
                         history.push(id);
                     }
@@ -726,13 +745,13 @@ mod windows {
 
     #[cfg(test)]
     #[test]
-    fn creation_retries_class_cleanup_within_the_remaining_budget() {
+    fn creation_retries_only_transient_device_errors_with_a_fixed_budget() {
         use std::time::Duration;
         let transition = std::io::Error::from_raw_os_error(4319);
-        let backoff = Duration::from_millis(750);
-        assert_eq!(creation_retry_delay(&transition, Duration::from_secs(30), backoff), Some(backoff));
-        assert_eq!(creation_retry_delay(&transition, Duration::from_millis(100), backoff), Some(Duration::from_millis(100)));
-        assert_eq!(creation_retry_delay(&transition, Duration::ZERO, backoff), None);
-        assert_eq!(creation_retry_delay(&std::io::Error::from_raw_os_error(5), Duration::from_secs(30), backoff), None);
+        for (retry, delay) in [300, 600, 1000].into_iter().enumerate() {
+            assert_eq!(creation_retry_delay(&transition, retry), Some(Duration::from_millis(delay)));
+        }
+        assert_eq!(creation_retry_delay(&transition, 3), None);
+        assert_eq!(creation_retry_delay(&std::io::Error::from_raw_os_error(5), 0), None);
     }
 }

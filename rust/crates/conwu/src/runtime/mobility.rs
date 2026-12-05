@@ -22,6 +22,18 @@ pub(super) struct Fingerprint {
     pub public: Ipv4Addr,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Goal {
+    pub(super) id: Uuid,
+    pub(super) began: Instant,
+}
+
+impl Goal {
+    pub(super) fn deadline(self) -> tokio::time::Instant {
+        (self.began + WARMUP_WINDOW).into()
+    }
+}
+
 struct Warmup {
     id: Uuid,
     reason: &'static str,
@@ -31,6 +43,7 @@ struct Warmup {
     committed: Option<Instant>,
     confirmed: Option<Instant>,
     direct_attempted: bool,
+    last_stage: &'static str,
 }
 
 pub(super) struct Mobility {
@@ -103,21 +116,21 @@ impl Mobility {
         raised
     }
 
-    pub(super) fn goal(&self) -> Option<(Uuid, Instant)> {
+    pub(super) fn goal(&self) -> Option<Goal> {
         self.warmup
             .as_ref()
             .filter(|warmup| warmup.confirmed.is_none() && warmup.began.elapsed() < WARMUP_WINDOW)
-            .map(|warmup| (warmup.id, warmup.began))
+            .map(|warm| Goal { id: warm.id, began: warm.began })
     }
 
-    pub(super) fn try_direct_prewarm(&mut self) -> Option<Instant> {
+    pub(super) fn try_direct_prewarm(&mut self) -> Option<Goal> {
         let warm = self.warmup.as_mut().filter(|warm| {
             warm.confirmed.is_none()
                 && warm.began.elapsed() < WARMUP_WINDOW
                 && !warm.direct_attempted
         })?;
         warm.direct_attempted = true;
-        Some(warm.began)
+        Some(Goal { id: warm.id, began: warm.began })
     }
 
     fn start(&mut self, id: Uuid, previous: String, reason: &'static str, remote: bool) -> bool {
@@ -146,6 +159,7 @@ impl Mobility {
             committed: None,
             confirmed: None,
             direct_attempted: false,
+            last_stage: "started",
         });
         true
     }
@@ -203,9 +217,13 @@ fn initiator(profile: &Profile) -> bool {
 }
 
 fn record(events: &mpsc::Sender<Event>, network: &str, warm: &Warmup, status: &str) {
+    record_status(events, network, warm, status, None);
+}
+
+fn record_status(events: &mpsc::Sender<Event>, network: &str, warm: &Warmup, status: &str, failure: Option<&str>) {
     let _ = events.try_send(Event::PathDiagnostic(json!({"event":"path_prewarm","network_id":network,
         "attempt":warm.id,"reason":warm.reason,"status":status,"elapsed_ms":warm.began.elapsed().as_millis(),
-        "carrier":warm.candidate})));
+        "carrier":warm.candidate,"last_stage":warm.last_stage,"failure":failure})));
 }
 
 fn available(peer: &Peer, route: &str) -> bool {
@@ -215,6 +233,7 @@ fn available(peer: &Peer, route: &str) -> bool {
 }
 
 pub(super) struct RouteDrain {
+    attempt: Uuid,
     previous: String,
     replacement: String,
     deadline: Instant,
@@ -225,27 +244,49 @@ fn switch_route(peer: &mut Peer, warm: &mut Warmup, replacement: &str) {
     warm.confirmed = Some(now);
     peer.chosen = Some(replacement.into());
     peer.drain = Some(RouteDrain {
+        attempt: warm.id,
         previous: warm.previous.clone(),
         replacement: replacement.into(),
         deadline: now + DRAIN,
     });
 }
 
-pub(super) fn finish_drain(peer: &mut Peer) {
+pub(super) fn finish_drain(peer: &mut Peer, network: &str, events: &mpsc::Sender<Event>) {
     if peer
         .drain
         .as_ref()
         .is_some_and(|drain| drain.deadline <= Instant::now())
         && let Some(drain) = peer.drain.take()
-        && peer.chosen.as_deref() == Some(drain.replacement.as_str())
-        && available(peer, &drain.replacement)
-        && let Some(old) = peer.routes.get(&drain.previous)
     {
-        old.cancel.cancel();
+        let (status, reason) = if peer.chosen.as_deref() != Some(drain.replacement.as_str())
+            || !available(peer, &drain.replacement)
+        {
+            ("drain_skipped", Some("replacement_no_longer_active"))
+        } else if let Some(old) = peer.routes.get(&drain.previous).filter(|old| !old.cancel.is_cancelled()) {
+            old.cancel.cancel();
+            ("drain_finished", None)
+        } else {
+            ("drain_finished", Some("old_carrier_already_closed"))
+        };
+        let _ = events.try_send(Event::PathDiagnostic(json!({"event":"path_prewarm","network_id":network,
+            "attempt":drain.attempt,"status":status,"reason":reason,"old_carrier":drain.previous,
+            "carrier":drain.replacement,"elapsed_ms":(drain.deadline - DRAIN).elapsed().as_millis()})));
     }
 }
 
 impl Running {
+    pub(super) fn prewarm_progress(&self, goal: Goal, events: &mpsc::Sender<Event>, status: &'static str, mut detail: serde_json::Value) {
+        if let Some(warm) = self.mobility.lock().unwrap().warmup.as_mut().filter(|warm| warm.id == goal.id && warm.confirmed.is_none()) {
+            warm.last_stage = status;
+        }
+        detail["event"] = json!("path_prewarm");
+        detail["network_id"] = json!(self.config.read().unwrap().id);
+        detail["attempt"] = json!(goal.id);
+        detail["status"] = json!(status);
+        detail["elapsed_ms"] = json!(goal.began.elapsed().as_millis());
+        let _ = events.try_send(Event::PathDiagnostic(detail));
+    }
+
     pub(super) fn accept_peer_prewarm(&self, id: Uuid, events: &mpsc::Sender<Event>) {
         let network = self.config.read().unwrap().clone();
         if network.paused || !network.enabled || self.pair_delivery_pending() {
@@ -356,7 +397,11 @@ impl Running {
         let leader = initiator(profile);
         match message {
             Message::Select if !leader && warm.committed.is_none() => {
-                warm.candidate = Some(route.into());
+                if warm.candidate.as_deref() != Some(route) {
+                    warm.candidate = Some(route.into());
+                    warm.last_stage = "replacement_authenticated";
+                    record(events, network, warm, warm.last_stage);
+                }
                 Message::Ready.send(peer, profile, route, id);
             }
             Message::Ready if leader && warm.candidate.as_deref() == Some(route) => {
@@ -413,9 +458,14 @@ impl Running {
             if let Some(route) = selected.and_then(|id| peer.routes.get(id)) {
                 route.cancel.cancel();
             }
-            record(events, network, warm, "failed");
+            let failure = if selected.is_none() && warm.committed.is_some() { "replacement_closed" }
+                else if warm.committed.is_some_and(|at| at.elapsed() >= HANDOFF_ACK) { "handoff_ack_timeout" }
+                else { "warmup_deadline" };
+            record_status(events, network, warm, "failed", Some(failure));
             mobility.warmup = None;
             mobility.cooldown = Instant::now() + WARMUP_RETRY;
+            self.reconnect.lock().unwrap().reset();
+            self.refresh.notify_one();
             return;
         }
         if let Some(confirmed) = warm.confirmed {
@@ -442,6 +492,10 @@ impl Running {
                             && !route.cancel.is_cancelled()
                     })
                     .map(|(id, _)| id.clone());
+                if warm.candidate.is_some() {
+                    warm.last_stage = "replacement_authenticated";
+                    record(events, network, warm, warm.last_stage);
+                }
             }
             if let Some(route) = &warm.candidate {
                 Message::Select.send(peer, profile, route, warm.id);

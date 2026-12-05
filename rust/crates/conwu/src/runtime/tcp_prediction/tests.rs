@@ -707,7 +707,8 @@ async fn prewarm_keeps_the_old_path_until_the_new_route_is_mutually_authenticate
         let (a_old, a_cancel) = active(&a);
         let (b_old, b_cancel) = active(&b);
         a.request_prewarm("fixture_link_changed", &host.engine.events);
-        let began = a.mobility.lock().unwrap().goal().context("主机预热未启动")?.1;
+        let goal = a.mobility.lock().unwrap().goal().context("主机预热未启动")?;
+        let began = goal.began;
         time::timeout(TEST_WAIT, async {
             loop {
                 if b.mobility.lock().unwrap().goal().is_some() { break; }
@@ -721,7 +722,7 @@ async fn prewarm_keeps_the_old_path_until_the_new_route_is_mutually_authenticate
         let invalid_endpoint = invalid_listener.local_addr()?;
         let request = CancellationToken::new();
         let (failed, _) = tokio::join!(
-            host.engine.dial_replacement(&a, "tcp", invalid_endpoint, began, &request),
+            host.engine.dial_replacement(&a, "tcp", invalid_endpoint, goal, &request, None),
             async {
                 let (foreign, _) = invalid_listener.accept().await?;
                 drop(foreign);
@@ -750,7 +751,7 @@ async fn prewarm_keeps_the_old_path_until_the_new_route_is_mutually_authenticate
             Ok::<_, anyhow::Error>(())
         };
         let new_path = async {
-            assert!(host.engine.dial_replacement(&a, "tcp", b_listen, began, &request).await?);
+            assert!(host.engine.dial_replacement(&a, "tcp", b_listen, goal, &request, None).await?);
             time::timeout(TEST_WAIT, async {
                 loop {
                     if active(&a).0 != a_old && active(&b).0 != b_old { break; }
@@ -767,6 +768,141 @@ async fn prewarm_keeps_the_old_path_until_the_new_route_is_mutually_authenticate
         host.engine.shutdown().await?;
         guest.engine.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moved_exit_prewarm_reaches_member_coordination_after_direct_dial_fails() -> Result<()> {
+    use crate::model::LocalPortRange;
+
+    let host = crate::tests::app().await?;
+    let guest = crate::tests::app().await?;
+    let mut owner = Profile::create("tcp")?;
+    let member = Profile::import(&owner.issue(None)?.export()?)?;
+    let a = install_peer(&host, owner.clone(), true).await?;
+    let b = install_peer(&guest, member.clone(), false).await?;
+    let listen = |running: &Running| (LOCAL, running.config.read().unwrap().settings.listen_port).into();
+    let (a_listen, b_listen): (SocketAddr, SocketAddr) = (listen(&a), listen(&b));
+    for running in [&a, &b] {
+        Arc::make_mut(&mut running.config.write().unwrap()).settings.stream_flow_lanes = true;
+    }
+
+    let pipe = transport::connect(b_listen, &a.cancel).await?;
+    let old_pipe = pipe.cancel.clone();
+    let id = a.config.read().unwrap().id.clone();
+    host.engine.tracker.spawn(host.engine.clone().serve(pipe, "tcp".into(), b_listen, Some(id)));
+    let deadline = time::Instant::now() + TEST_WAIT;
+    assert!(wait_for_member_link(&a, deadline, None).await && wait_for_member_link(&b, deadline, None).await);
+    time::timeout_at(deadline, async {
+        while !a.metrics.read().unwrap().connected || !b.metrics.read().unwrap().connected {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await?;
+    let active = |running: &Running| running.peer.lock().unwrap().as_ref().and_then(|peer| peer.chosen.clone());
+    let a_old = active(&a).context("主机缺少活跃路径")?;
+    let b_old = active(&b).context("从机缺少活跃路径")?;
+
+    // The test NAT forwards the new mapping to the listener. Its old listener
+    // source addresses cannot take a Binding measurement after moving exits.
+    let a_port = crate::raw::free_tcp_in(None, &[a_listen.port(), b_listen.port()])?;
+    let b_port = crate::raw::free_tcp_in(None, &[a_listen.port(), b_listen.port(), a_port])?;
+    let (coordinator, observer, stop, server, requests) = crate::coordinator::prediction_fixture(host.clone(), &owner, move |source| async move {
+        match source.port() {
+            port if port == a_port => Some(a_listen),
+            port if port == b_port => Some(b_listen),
+            _ => None,
+        }
+    }).await?;
+    let _stop_guard = stop.clone().drop_guard();
+    let refused = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+    refused.bind(&SocketAddr::from((LOCAL, 0)).into())?;
+    let refused = (refused.local_addr()?.as_socket().context("缺少拒绝连接的回环地址")?, refused);
+    for (running, port) in [(&a, a_port), (&b, b_port)] {
+        let mut config = running.config.write().unwrap();
+        let network = Arc::make_mut(&mut config);
+        network.settings.discovery_mode = "coordinator".into();
+        network.settings.service = format!("http://{coordinator}/");
+        network.settings.tcp_stun = vec![observer.to_string()];
+        network.settings.local_port_range = Some(LocalPortRange { min: port, max: port });
+        // Exercise the synchronized member fallback without relying on
+        // simultaneous open or random NAT port collisions on loopback.
+        network.settings.disable_symmetric_collision = true;
+        network.bootstrap = vec![refused.0.to_string()];
+    }
+    *a.observed_tcp.write().unwrap() = Some(TcpAddresses {
+        local: SocketAddr::from(([10, 2, 0, 12], a_listen.port())),
+        mapped: a_listen,
+        observer,
+    });
+    host.engine.physical_link_changed(false).await;
+    let goal = a.mobility.lock().unwrap().goal().context("出口切换未启动预热")?;
+
+    let receive = async |running: &Running, packet: Vec<u8>| -> Result<()> {
+        time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packets = running.memory.as_ref().unwrap().drain();
+                if !packets.is_empty() { assert_eq!(packets, [packet]); break; }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        Ok(())
+    };
+    let run = async {
+        let mut saw_old = false;
+        for marker in 1u16.. {
+            // Use TCP-shaped IP frames with opposite directions and keep the
+            // same pair of virtual endpoints across the carrier switch.
+            let packet = |from, to| {
+                let mut p = crate::tests::packet(from, to, marker as u8);
+                p[9] = 6;
+                let checksum = u32::from(u16::from_be_bytes([p[10], p[11]])) + 11;
+                p[10..12].copy_from_slice(&(((checksum & 0xffff) + (checksum >> 16)) as u16).to_be_bytes());
+                p[32] = 5 << 4;
+                p
+            };
+            let left = packet(owner.local_ip()?, member.local_ip()?);
+            let right = packet(member.local_ip()?, owner.local_ip()?);
+            a.memory.as_ref().unwrap().inject(left.clone())?;
+            b.memory.as_ref().unwrap().inject(right.clone())?;
+            tokio::try_join!(receive(&b, left), receive(&a, right))?;
+            assert!(a.metrics.read().unwrap().connected && b.metrics.read().unwrap().connected);
+            let (ta, tb) = (active(&a), active(&b));
+            saw_old |= ta.as_ref() == Some(&a_old) && tb.as_ref() == Some(&b_old);
+            let drained = |running: &Running, old: &str| running.peer.lock().unwrap().as_ref()
+                .is_some_and(|peer| peer.drain.is_none() && !peer.routes.contains_key(old));
+            if old_pipe.is_cancelled() && ta.is_some() && tb.is_some()
+                && drained(&a, &a_old) && drained(&b, &b_old)
+            {
+                assert!(saw_old);
+                assert!(member_link_verified_since(&a, None, Some(goal.began)));
+                break;
+            }
+            time::sleep(Duration::from_millis(30)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    time::timeout(Duration::from_secs(25), run).await.context("成员预热未在预算内认证、切换并关闭旧 TCP 承载")??;
+    assert!(requests.load(Ordering::Relaxed) >= 2);
+    for (app, source) in [(&host, a_port), (&guest, b_port)] {
+        let path = time::timeout(Duration::from_secs(1), async {
+            loop {
+                let journal = std::fs::read_to_string(app.store.root.join("conwu.log.jsonl"))?;
+                let path: Vec<Value> = journal.lines().filter_map(|line| serde_json::from_str(line).ok())
+                    .map(|entry: Value| entry["path"].clone()).filter(|entry| entry["attempt"] == goal.id.to_string()).collect();
+                if path.iter().any(|entry| entry["status"] == "drain_finished") { return Ok::<_, anyhow::Error>(path); }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await??;
+        for stage in ["direct_dial_failed", "egress_resolved", "member_scheduled", "replacement_authenticated", "switched", "drain_finished"] {
+            assert!(path.iter().any(|entry| entry["status"] == stage), "缺少 {stage}：{path:?}");
+        }
+        assert!(path.iter().any(|entry| entry["local"] == format!("{LOCAL}:{source}")));
+        assert!(path.iter().any(|entry| entry["status"] == "drain_finished" && entry["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 750)));
+    }
+    stop.cancel();
+    server.await?;
+    host.engine.shutdown().await?;
+    guest.engine.shutdown().await?;
     Ok(())
 }
 

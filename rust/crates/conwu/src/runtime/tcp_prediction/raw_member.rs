@@ -18,12 +18,14 @@ pub(in crate::runtime) struct RawMemberObservation {
 pub(in crate::runtime) struct RawMemberReconnect {
     pending: Option<RawMemberObservation>,
     used_ports: VecDeque<u16>,
+    prewarm: Option<(Uuid, discovery::TcpIpv4Route)>,
 }
 
 impl RawMemberReconnect {
     pub(in crate::runtime) async fn prepare(&mut self, base: ObservedPath,
         range: Option<crate::model::LocalPortRange>,
     ) -> Result<SocketAddr> {
+        if self.prewarm.take().is_some() { self.pending = None; }
         if let Some(pending) = &self.pending
             && pending.measured.elapsed() < REPORT_MAX_AGE
             && pending.path.local.ip() == base.local.ip()
@@ -42,13 +44,42 @@ impl RawMemberReconnect {
         if path.mapped.ip() != base.mapped.ip() {
             return Err(ExitChanged.into());
         }
+        let mapped = observation.mapped;
+        self.remember(path, observation);
+        Ok(mapped)
+    }
+
+    pub(in crate::runtime) async fn prepare_prewarm(
+        &mut self, id: Uuid, engine: &Engine, mode: &str, settings: &crate::model::Settings,
+    ) -> Result<(TcpAddresses, discovery::TcpIpv4Route, bool)> {
+        if let Some(pending) = &self.pending
+            && let Some((attempt, route)) = self.prewarm
+            && attempt == id && pending.measured.elapsed() < REPORT_MAX_AGE
+            && discovery::tcp_ipv4_route(pending.path.observer).await.is_ok_and(|current| current == route)
+        {
+            return Ok((pending.path.addresses(), route, true));
+        }
+        self.pending = None;
+        self.prewarm = None;
+        let mut excluded = self.used_ports.iter().copied().collect::<Vec<_>>();
+        excluded.push(settings.listen_port);
+        let port = crate::raw::free_tcp_in(settings.local_port_range, &excluded)?;
+        let observation = discovery::observe_tcp_replacement(settings.listen_port, port, &settings.tcp_stun, engine, mode).await?;
+        let path = ObservedPath::new(observation.local, observation.mapped, observation.observer)
+            .context("预热需要新源端口的 IPv4 STUN 映射")?;
+        let route = discovery::tcp_ipv4_route(path.observer).await?;
+        ensure!(route.source == *path.local.ip(), "预热采样期间物理出口已改变");
+        self.prewarm = Some((id, route));
+        self.remember(path, ClientObservation::tcp(observation));
+        Ok((path.addresses(), route, false))
+    }
+
+    fn remember(&mut self, path: ObservedPath, observation: ClientObservation) {
         if self.used_ports.len() == RECENT_PORTS {
             self.used_ports.pop_front();
         }
         self.used_ports.push_back(path.local.port());
-        let mapped = observation.mapped;
         self.pending = Some(RawMemberObservation { path, observation, measured: time::Instant::now() });
-        Ok(mapped)
     }
 
     pub(in crate::runtime) fn take(&mut self) -> Option<RawMemberObservation> {
@@ -740,7 +771,7 @@ mod tests {
             let mut reconnect = running.reconnect.lock().unwrap();
             assert!(!reconnect.private_raw());
             let (request, _) = reconnect.report();
-            assert!(reconnect.begin(first, None, &request));
+            assert!(reconnect.begin(first, None, &request).is_ok());
         }
         let (old, old_bridge) = CandidateReceiver::test_member_bridge(base_left.local.into(), base_right.mapped.into()).await?;
         let old_address = old.socket.local_addr()?;

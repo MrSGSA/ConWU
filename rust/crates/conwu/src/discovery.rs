@@ -19,7 +19,7 @@ pub(crate) mod direct_paths;
 mod ipv4_route;
 mod stun_lease;
 pub(crate) mod tcp_nat;
-pub(crate) use ipv4_route::{bind_source, physical_route, source_interface, tcp_ipv4_route};
+pub(crate) use ipv4_route::{TcpIpv4Route, bind_source, physical_route, source_interface, tcp_ipv4_route};
 pub(crate) use stun_lease::{StunLease, StunLeaseLost, StunLeaseStatus};
 
 pub fn validate_service(text: &str) -> Result<()> {
@@ -636,9 +636,20 @@ fn reusable_tcp_v4() -> std::io::Result<socket2::Socket> {
 async fn observe_tcp_before(
     local: SocketAddr, remote: SocketAddr, deadline: Option<tokio::time::Instant>,
 ) -> Result<TcpObservation> {
+    observe_tcp_bound(local, remote, deadline, None).await
+}
+
+async fn observe_tcp_bound(
+    local: SocketAddr, remote: SocketAddr, deadline: Option<tokio::time::Instant>,
+    interface: Option<u32>,
+) -> Result<TcpObservation> {
     let socket = reusable_tcp_v4()?;
     socket.set_linger(Some(Duration::ZERO))?;
-    bind_source(&socket, local.ip())?;
+    if let Some(interface) = interface {
+        conwu_core::nat_tcp_punch::bind_interface(&socket, false, (interface != 0).then_some(interface))?;
+    } else {
+        bind_source(&socket, local.ip())?;
+    }
     socket.bind(&local.into()).with_context(|| format!("绑定 TCP STUN 源端口 {local}"))?;
     let socket: std::net::TcpStream = socket.into();
     let connect = tokio::net::TcpSocket::from_std_stream(socket).connect(remote);
@@ -859,7 +870,15 @@ pub async fn observe_tcp(
     engine: &crate::runtime::Engine,
     mode: &str,
 ) -> Result<TcpObservation> {
-    observe_tcp_impl(port, servers, engine, mode, false, &Default::default()).await
+    observe_tcp_impl(port, servers, engine, mode, false, &Default::default(), None).await
+}
+
+pub(crate) async fn observe_tcp_replacement(
+    listener_port: u16, source_port: u16, servers: &[String], engine: &crate::runtime::Engine, mode: &str,
+) -> Result<TcpObservation> {
+    // Keep observer ranking with the network's listener, while probing a
+    // dedicated tuple that requires no protection command on its raw worker.
+    observe_tcp_impl(listener_port, servers, engine, mode, false, &Default::default(), Some(source_port)).await
 }
 
 pub(crate) async fn observe_tcp_with_keepalive(
@@ -868,7 +887,7 @@ pub(crate) async fn observe_tcp_with_keepalive(
     engine: &crate::runtime::Engine,
     mode: &str,
 ) -> Result<TcpObservation> {
-    observe_tcp_impl(port, servers, engine, mode, true, &Default::default()).await
+    observe_tcp_impl(port, servers, engine, mode, true, &Default::default(), None).await
 }
 
 pub(crate) fn transient_observer(error: &anyhow::Error) -> bool {
@@ -925,7 +944,7 @@ pub(crate) async fn observe_tcp_invite(
     crate::assistance::retry_pair_step("主机 TCP STUN 观察", |error| {
         !stun_source_unavailable(error) && transient_observer(error)
     }, |attempt| async move {
-        let result = observe_tcp_impl(port, servers, engine, mode, false, resolved).await;
+        let result = observe_tcp_impl(port, servers, engine, mode, false, resolved, None).await;
         // Confirm that changing source can help before replacing a configured
         // listener. A Binding timeout or an unreachable server leaves it alone.
         if attempt == 1 && stream_mode(mode) && servers.len() == 1
@@ -945,6 +964,7 @@ async fn observe_tcp_impl(
     mode: &str,
     require_keepalive: bool,
     resolved: &ObserverLookup,
+    replacement_port: Option<u16>,
 ) -> Result<TcpObservation> {
     ensure!(servers.len() <= 256, "STUN 列表超过限制");
     let key = (mode.to_owned(), port);
@@ -994,7 +1014,15 @@ async fn observe_tcp_impl(
         }
         let budget = std::cmp::min(deadline, tokio::time::Instant::now() + TCP_OBSERVER_ATTEMPT);
         let started = tokio::time::Instant::now();
-        let observed = observe_tcp_endpoint(port, remote, engine, mode, budget).await;
+        let observed = if let (Some(port), SocketAddr::V4(remote)) = (replacement_port, remote) {
+            tokio::time::timeout_at(budget, async {
+                let route = tcp_ipv4_route(remote).await.context("解析预热物理出口")?;
+                observe_tcp_bound((route.source, port).into(), remote.into(), Some(budget), Some(route.interface))
+                    .await.with_context(|| format!("预热出口 interface={} source={} gateway={:?}", route.interface, route.source, route.gateway))
+            }).await.unwrap_or_else(|error| Err(error.into()))
+        } else {
+            observe_tcp_endpoint(port, remote, engine, mode, budget).await
+        };
         tcp_nat::note_observer(remote, started.elapsed(), observed.as_ref().err());
         let mut result = match observed {
             Ok(result) => result,

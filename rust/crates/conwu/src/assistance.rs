@@ -541,14 +541,19 @@ impl MemberRound {
     }
 }
 enum MemberReply {
-    Waiting,
+    Waiting(&'static str),
     Refresh,
     Scheduled(MemberRound, String, uuid::Uuid),
 }
 impl MemberReply {
     fn json(self, mode: &str) -> Value {
+        let readiness = match &self {
+            Self::Waiting(reason) => *reason,
+            Self::Refresh => "peer_report_changed",
+            Self::Scheduled(..) => "scheduled",
+        };
         let (round, endpoint, delay, refresh, prediction, boot, window, collision) = match self {
-            Self::Waiting => (uuid::Uuid::nil(), String::new(), 0, false, false, None, None, false),
+            Self::Waiting(_) => (uuid::Uuid::nil(), String::new(), 0, false, false, None, None, false),
             Self::Refresh => (uuid::Uuid::nil(), String::new(), 0, true, false, None, None, false),
             Self::Scheduled(row, endpoint, boot) => {
                 let delay = row.lead.as_millis() as i64 - row.start.elapsed().as_millis() as i64;
@@ -566,6 +571,7 @@ impl MemberReply {
             "TcpPrediction": prediction,
             "PeerBoot": boot,
             "PredictionWindowMilliseconds": window,
+            "MemberReadiness": readiness,
         });
         if prediction && window.is_some() { response["TcpDual"] = json!(1); }
         if collision {
@@ -1269,13 +1275,13 @@ impl Assist {
         let request_id = request.request_id;
         let (send, mut receive) = oneshot::channel();
         let reply = match self.report_member(network, request, peer, Some(send))? {
-            MemberReply::Waiting => tokio::select! {
+            MemberReply::Waiting(reason) => tokio::select! {
                 _ = cancel.cancelled() => anyhow::bail!("协调服务已停止"),
                 reply = tokio::time::timeout(MEMBER_WAIT, &mut receive) => match reply {
-                    Ok(reply) => reply.unwrap_or(MemberReply::Waiting),
+                    Ok(reply) => reply.unwrap_or(MemberReply::Waiting("report_replaced")),
                     Err(_) => {
                         self.member_poll_timed_out(network, slot, request_id);
-                        MemberReply::Waiting
+                        MemberReply::Waiting(reason)
                     }
                 }
             },
@@ -1360,7 +1366,7 @@ impl Assist {
             current.collision_finished = Some(round);
             // Keep the old signed endpoint available to the peer still authenticating.
             if members.get(&peer_key).is_none_or(|peer| peer.collision_finished != Some(round)) {
-                return Ok(MemberReply::Waiting);
+                return Ok(MemberReply::Waiting("peer_finishing_collision"));
             }
             rounds.remove(network);
         }
@@ -1402,20 +1408,22 @@ impl Assist {
                     let _ = waiter.send(MemberReply::Refresh);
                 }
             }
-            return Ok(MemberReply::Waiting);
+            return Ok(MemberReply::Waiting("report_changed"));
         }
         if expired {
             rounds.remove(network);
         }
-        let Some(remote) = remote.filter(|r| {
-            caller_ready
-                && r.confirmed
-                && r.latest.mode == mode
-                && r.latest.device == peer.device
-                && now.duration_since(r.received) < r.latest.member_ttl()
-        }) else {
-            return Ok(MemberReply::Waiting);
+        let Some(remote) = remote else {
+            return Ok(MemberReply::Waiting("peer_report_missing"));
         };
+        if !caller_ready { return Ok(MemberReply::Waiting("local_not_ready")); }
+        if !remote.confirmed { return Ok(MemberReply::Waiting("peer_not_ready")); }
+        if remote.latest.mode != mode || remote.latest.device != peer.device {
+            return Ok(MemberReply::Waiting("peer_report_mismatch"));
+        }
+        if now.duration_since(remote.received) >= remote.latest.member_ttl() {
+            return Ok(MemberReply::Waiting("peer_report_expired"));
+        }
         if let Some(row) = rounds.get(network).filter(|row| row.synchronized) {
             let remote_finished = remote.latest.round_control().and_then(|control| control.finished);
             if remote_finished == Some(row.round) {
@@ -1424,7 +1432,7 @@ impl Assist {
                 // for it. Neither side can use that round any longer.
                 rounds.remove(network);
             } else if caller_finished == Some(row.round) {
-                return Ok(MemberReply::Waiting);
+                return Ok(MemberReply::Waiting("peer_finishing_round"));
             }
         }
         let prior = rounds.get(network).copied();
@@ -1438,7 +1446,7 @@ impl Assist {
             if !remote_waiting && !remote_returning
                 && (caller_waiting || now.duration_since(remote.received) >= MEMBER_WAIT)
             {
-                return Ok(MemberReply::Waiting);
+                return Ok(MemberReply::Waiting("peer_poll_missing"));
             }
         }
         let mut row = prior.unwrap_or_else(|| MemberRound {
@@ -1457,7 +1465,7 @@ impl Assist {
             if waiter.send(MemberReply::Scheduled(offered, caller_endpoint, caller_boot)).is_ok() {
                 row = offered;
             } else if prior.is_none() && synchronized && caller_waiting {
-                return Ok(MemberReply::Waiting);
+                return Ok(MemberReply::Waiting("peer_poll_abandoned"));
             }
         }
         let endpoint = remote.latest.endpoint.clone();
@@ -2277,7 +2285,7 @@ mod tests {
             &peer.member,
             Some(owner_send),
         )?;
-        assert!(matches!(first, MemberReply::Waiting));
+        assert!(matches!(first, MemberReply::Waiting("peer_report_missing")));
         let second = service.report_member(
             network,
             MemberRequest::create(&peer, uuid::Uuid::new_v4(), b)?,
@@ -2324,14 +2332,14 @@ mod tests {
         service.report_member(network, a(None)?, &peer.member, Some(abandoned))?;
         drop(receiver);
         let (b_send, mut b_receive) = oneshot::channel();
-        assert!(matches!(service.report_member(network, b(None)?, &owner.member, Some(b_send))?, MemberReply::Waiting));
+        assert!(matches!(service.report_member(network, b(None)?, &owner.member, Some(b_send))?, MemberReply::Waiting("peer_poll_missing")));
         let (a_send, _a_receive) = oneshot::channel();
         let MemberReply::Scheduled(first, _, _) = service.report_member(network, a(None)?, &peer.member, Some(a_send))?
             else { anyhow::bail!("双方在线后未发放轮次") };
         assert!(matches!(b_receive.try_recv()?, MemberReply::Scheduled(row, ..) if row.round == first.round && row.prediction));
 
         let (a_send, mut a_receive) = oneshot::channel();
-        assert!(matches!(service.report_member(network, a(Some(first.round))?, &peer.member, Some(a_send))?, MemberReply::Waiting));
+        assert!(matches!(service.report_member(network, a(Some(first.round))?, &peer.member, Some(a_send))?, MemberReply::Waiting(_)));
         let (b_send, _b_receive) = oneshot::channel();
         let MemberReply::Scheduled(retry, _, _) = service.report_member(network, b(Some(first.round))?, &owner.member, Some(b_send))?
             else { anyhow::bail!("冷却结束后未发放新轮次") };
@@ -2360,7 +2368,7 @@ mod tests {
             let (send, _receive) = oneshot::channel();
             let waiting = a(finished)?;
             let request_id = waiting.request_id;
-            assert!(matches!(service.report_member(network, waiting, &peer.member, Some(send))?, MemberReply::Waiting));
+            assert!(matches!(service.report_member(network, waiting, &peer.member, Some(send))?, MemberReply::Waiting(_)));
             // The first request completes normally just before its peer
             // arrives. No two live long polls overlap in these rounds.
             service.member_poll_timed_out(network, owner.member.slot, request_id);
@@ -2450,11 +2458,11 @@ mod tests {
         let (send, mut receive) = oneshot::channel();
         let result = service.report_member(network,
             MemberRequest::create(&owner, owner_boot, a)?, &peer.member, Some(send))?;
-        assert!(matches!(result, MemberReply::Waiting));
+        assert!(matches!(result, MemberReply::Waiting(_)));
         let (peer_send, mut peer_receive) = oneshot::channel();
         let result = service.report_member(network,
             MemberRequest::create(&peer, uuid::Uuid::new_v4(), b)?, &owner.member, Some(peer_send))?;
-        assert!(matches!(result, MemberReply::Waiting));
+        assert!(matches!(result, MemberReply::Waiting("report_changed")));
         assert!(matches!(receive.try_recv()?, MemberReply::Refresh));
         let (send, _receive) = oneshot::channel();
         let result = service.report_member(network,
@@ -2536,7 +2544,7 @@ impl InviteLocator {
         }
     }
     pub async fn connect(&self) -> Result<Client> {
-        Ok(self.client.get_or_try_init(|| Client::open_resolved(&self.service, &self.pin, false, true, true))
+        Ok(self.client.get_or_try_init(|| Client::open_resolved(&self.service, &self.pin, false, true, true, None))
             .await?.clone())
     }
 }
@@ -2569,9 +2577,14 @@ impl Client {
         }).await?
     }
     pub async fn open(service: &str, pin: &str, bootstrap: bool) -> Result<Self> {
-        Self::open_resolved(service, pin, bootstrap, false, false).await
+        Self::open_resolved(service, pin, bootstrap, false, false, None).await
     }
-    async fn open_resolved(service: &str, pin: &str, bootstrap: bool, public_only: bool, allow_ipv6: bool) -> Result<Self> {
+    pub(crate) async fn open_member_from(service: &str, pin: &str, source: std::net::Ipv4Addr) -> Result<Self> {
+        Self::open_resolved(service, pin, false, false, false, Some(source)).await
+    }
+    async fn open_resolved(service: &str, pin: &str, bootstrap: bool, public_only: bool, allow_ipv6: bool,
+        source: Option<std::net::Ipv4Addr>,
+    ) -> Result<Self> {
         crate::discovery::validate_service(service)?;
         let mut base = url::Url::parse(service)?;
         if !base.path().ends_with('/') {
@@ -2599,7 +2612,11 @@ impl Client {
         } else {
             "协调辅助需要 IPv4"
         })?;
-        let http = crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, preferred)))?;
+        let http = if let Some(source) = source {
+            crate::transport::coordinator_http_from(pin, host, preferred, source)?
+        } else {
+            crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, preferred)))?
+        };
         let ipv6 = if let Some(alternate) = ipv6.first().filter(|_| endpoint.is_ipv4()) {
             Some((*alternate, crate::transport::pinned_http_bootstrap(pin, bootstrap, Some((host, &ipv6)))?))
         } else { None };

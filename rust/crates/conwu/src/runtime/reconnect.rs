@@ -179,7 +179,7 @@ impl Reconnect {
     }
 
     /// Return whether to wake discovery and whether the prior link is stale.
-    pub(super) fn update_peer(&mut self, next: PeerPresence) -> (bool, bool) {
+    pub(super) fn update_peer(&mut self, next: PeerPresence, prewarming: bool) -> (bool, bool) {
         if self.peer.as_ref().is_some_and(|peer| peer.device == next.device && next.revision <= peer.revision) {
             return (false, false);
         }
@@ -190,7 +190,9 @@ impl Reconnect {
             || peer.direct_paths != next.direct_paths || peer.gateway != next.gateway);
         // Announcements refresh the primary STUN port independently of
         // an active collision's signed endpoints and temporary opener ports.
-        let preserve = self.collision_peer_boot.is_some() && self.collision_peer_boot == next.boot
+        let collision_active = self.collision_peer_boot.is_some() && self.collision_peer_boot == next.boot;
+        let prewarm_active = prewarming && self.peer.as_ref().is_some_and(|peer| peer.boot == next.boot);
+        let preserve = (collision_active || prewarm_active)
             && !next.paused && self.peer.as_ref().is_none_or(|peer| peer.device == next.device && !peer.paused)
             && !restarted;
         let new_prewarm = next.prewarm.is_some() && self.peer.as_ref().is_none_or(|peer| peer.prewarm != next.prewarm);
@@ -342,17 +344,18 @@ impl Reconnect {
     pub(super) fn retiring_raw_listener(&self) -> bool { self.retire_raw_listener }
     pub(super) fn retire_raw_listener(&mut self, needed: bool) { self.retire_raw_listener = needed; }
 
-    pub(super) fn begin(&mut self, round: Uuid, peer_boot: Option<Uuid>, request: &CancellationToken) -> bool {
-        if request.is_cancelled() || !self.delay().is_zero() || self.round == Some(round)
-            || self.peer.as_ref().is_some_and(|peer| peer.paused
-                || peer.boot.is_some() && peer_boot.is_some() && peer.boot != peer_boot)
-        {
-            return false;
+    pub(super) fn begin(&mut self, round: Uuid, peer_boot: Option<Uuid>, request: &CancellationToken) -> Result<(), &'static str> {
+        if request.is_cancelled() { return Err("report_cancelled"); }
+        if !self.delay().is_zero() { return Err("retry_backoff"); }
+        if self.round == Some(round) { return Err("round_already_seen"); }
+        if let Some(peer) = &self.peer {
+            if peer.paused { return Err("peer_paused"); }
+            if peer.boot.is_some() && peer_boot.is_some() && peer.boot != peer_boot { return Err("peer_boot_changed"); }
         }
         self.round = Some(round);
         self.collision_peer_boot = None;
         self.peer_ready = Instant::now();
-        true
+        Ok(())
     }
 
     pub(super) fn preserve_collision_round(&mut self, peer_boot: Option<Uuid>) {
@@ -434,14 +437,29 @@ mod tests {
     fn active_collision_ignores_endpoint_refresh_but_stops_for_a_new_peer_boot() {
         let mut state = Reconnect::default();
         let boot = Uuid::new_v4();
-        state.update_peer(presence(1, boot, 44000));
+        state.update_peer(presence(1, boot, 44000), false);
         let (request, _) = state.report();
-        assert!(state.begin(Uuid::new_v4(), Some(boot), &request));
+        assert!(state.begin(Uuid::new_v4(), Some(boot), &request).is_ok());
         state.preserve_collision_round(Some(boot));
-        assert_eq!(state.update_peer(presence(2, boot, 45000)), (true, false));
+        assert_eq!(state.update_peer(presence(2, boot, 45000), false), (true, false));
         assert!(!request.is_cancelled());
-        assert_eq!(state.update_peer(presence(3, Uuid::new_v4(), 45000)), (true, true));
+        assert_eq!(state.update_peer(presence(3, Uuid::new_v4(), 45000), false), (true, true));
         assert!(request.is_cancelled());
+    }
+
+    #[test]
+    fn prewarm_readiness_survives_a_peer_address_update_but_respects_pause() {
+        let mut state = Reconnect::default();
+        let boot = Uuid::new_v4();
+        state.update_peer(presence(1, boot, 44000), false);
+        let (request, _) = state.report();
+        assert_eq!(state.update_peer(presence(2, boot, 45000), true), (true, false));
+        assert!(!request.is_cancelled());
+        let mut paused = presence(3, boot, 45000);
+        paused.paused = true;
+        assert_eq!(state.update_peer(paused, true), (true, false));
+        assert!(request.is_cancelled());
+        assert_eq!(state.begin(Uuid::new_v4(), Some(boot), &state.report().0), Err("peer_paused"));
     }
 
     #[test]
@@ -452,7 +470,7 @@ mod tests {
             lan: vec![SocketAddr::from(([10, 61, 0, 2], 40000))],
             ipv6: None,
         });
-        state.update_peer(peer);
+        state.update_peer(peer, false);
         let (expired, _) = state.report();
         state.reset();
         state.allow_ipv4_after_direct_paths(&expired);
@@ -533,7 +551,7 @@ mod tests {
     fn missing_peer_slows_probes_and_presence_changes_wake_them() {
         let mut reconnect = Reconnect::default();
         let boot = Uuid::new_v4();
-        reconnect.update_peer(presence(1, boot, 41000));
+        reconnect.update_peer(presence(1, boot, 41000), false);
         let (request, _) = reconnect.report();
         reconnect.waiting_for_peer(&request);
         assert_eq!(reconnect.delay(), Duration::ZERO);
@@ -548,8 +566,8 @@ mod tests {
         assert!(reconnect.delay() > Duration::from_secs(59));
         assert!(reconnect.delay() <= LONG_RETRY_DELAY);
         assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
-        assert_eq!(reconnect.update_peer(presence(2, boot, 41000)), (false, false));
-        assert_eq!(reconnect.update_peer(presence(3, boot, 41001)), (true, false));
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41000), false), (false, false));
+        assert_eq!(reconnect.update_peer(presence(3, boot, 41001), false), (true, false));
         assert_eq!(reconnect.delay(), Duration::ZERO);
         assert!(reconnect.presence_delay().is_none() && request.is_cancelled());
         reconnect.waiting_for_peer(&request);
@@ -560,17 +578,17 @@ mod tests {
     fn five_minutes_of_failed_rounds_caps_resampling_at_sixty_seconds() {
         let mut reconnect = Reconnect::default();
         let boot = Uuid::new_v4();
-        reconnect.update_peer(presence(1, boot, 41000));
+        reconnect.update_peer(presence(1, boot, 41000), false);
         reconnect.failure_started = Some(Instant::now() - LONG_OUTAGE);
         let (request, _) = reconnect.report();
         let round = Uuid::new_v4();
-        assert!(reconnect.begin(round, Some(boot), &request));
+        assert!(reconnect.begin(round, Some(boot), &request).is_ok());
         reconnect.complete(round, &request, RoundOutcome::NativeResample);
         assert!(reconnect.delay() > Duration::from_secs(59));
         assert!(reconnect.delay() <= LONG_RETRY_DELAY);
         assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
         assert!(reconnect.fast_native_poll().is_none());
-        assert_eq!(reconnect.update_peer(presence(2, Uuid::new_v4(), 41000)), (true, true));
+        assert_eq!(reconnect.update_peer(presence(2, Uuid::new_v4(), 41000), false), (true, true));
         assert_eq!(reconnect.delay(), Duration::ZERO);
         assert!(reconnect.failure_started.is_some());
     }
@@ -579,15 +597,15 @@ mod tests {
     fn cooldown_waits_for_the_deadline_and_wakes_on_a_changed_endpoint() {
         let mut reconnect = Reconnect::default();
         let boot = Uuid::new_v4();
-        reconnect.update_peer(presence(1, boot, 41000));
+        reconnect.update_peer(presence(1, boot, 41000), false);
         let (request, _) = reconnect.report();
         let round = Uuid::new_v4();
-        assert!(reconnect.begin(round, Some(boot), &request));
+        assert!(reconnect.begin(round, Some(boot), &request).is_ok());
         reconnect.complete(round, &request, RoundOutcome::Cooldown);
         assert!(reconnect.delay() > Duration::from_secs(14));
         assert_eq!(reconnect.presence_delay(), Some(PRESENCE_POLL));
-        assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
-        assert_eq!(reconnect.update_peer(presence(2, boot, 41001)), (true, false));
+        assert!(reconnect.begin(Uuid::new_v4(), Some(boot), &request).is_err());
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41001), false), (true, false));
         assert!(request.is_cancelled() && reconnect.delay().is_zero());
     }
 
@@ -595,29 +613,29 @@ mod tests {
     async fn resumes_immediately_on_endpoint_or_boot_change() {
         let mut reconnect = Reconnect::default();
         let boot = Uuid::new_v4();
-        assert_eq!(reconnect.update_peer(presence(1, boot, 41000)), (true, false));
+        assert_eq!(reconnect.update_peer(presence(1, boot, 41000), false), (true, false));
         for (index, delay) in [2, 4, 8, 16, 32, 60].into_iter().enumerate() {
             let round = Uuid::new_v4();
             let (request, _) = reconnect.report();
-            assert!(reconnect.begin(round, Some(boot), &request));
+            assert!(reconnect.begin(round, Some(boot), &request).is_ok());
             reconnect.complete(round, &request, RoundOutcome::CandidatesTried);
             assert_eq!(reconnect.failures, (index + 1).min(5));
             assert_eq!(reconnect.report().1, Some(round));
             assert!(reconnect.delay().as_secs_f64() > delay as f64 - 0.1);
-            assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
+            assert!(reconnect.begin(Uuid::new_v4(), Some(boot), &request).is_err());
             reconnect.due = Instant::now();
         }
         let (prior, _) = reconnect.report();
-        assert_eq!(reconnect.update_peer(presence(2, boot, 41001)), (true, false));
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41001), false), (true, false));
         assert!(prior.is_cancelled());
         assert_eq!(reconnect.failures, 5);
         assert!(reconnect.report().1.is_none());
-        assert_eq!(reconnect.update_peer(presence(1, boot, 41000)), (false, false));
+        assert_eq!(reconnect.update_peer(presence(1, boot, 41000), false), (false, false));
         let next = Uuid::new_v4();
-        assert_eq!(reconnect.update_peer(presence(3, next, 41001)), (true, true));
+        assert_eq!(reconnect.update_peer(presence(3, next, 41001), false), (true, true));
         let (request, _) = reconnect.report();
-        assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
-        assert!(reconnect.begin(Uuid::new_v4(), Some(next), &request));
+        assert!(reconnect.begin(Uuid::new_v4(), Some(boot), &request).is_err());
+        assert!(reconnect.begin(Uuid::new_v4(), Some(next), &request).is_ok());
         reconnect.connected();
         assert_eq!(reconnect.failures, 0);
         assert!(reconnect.failure_started.is_none());
@@ -655,7 +673,7 @@ mod tests {
         let mut listener = ListenerRetry::default();
         let boot = Uuid::new_v4();
         let mut now = Instant::now();
-        reconnect.update_peer(presence(1, boot, 41000));
+        reconnect.update_peer(presence(1, boot, 41000), false);
         let (request, _) = reconnect.report();
         for seconds in [2, 4, 8, 16, 32, 60, 60] {
             assert!(listener.begin(now));
@@ -665,16 +683,16 @@ mod tests {
             reconnect.worker_failed(&request);
             assert!(reconnect.delay() <= Duration::from_secs(seconds));
             assert!(reconnect.delay() > Duration::from_millis(seconds * 1000 - 200));
-            assert!(!reconnect.begin(Uuid::new_v4(), Some(boot), &request));
+            assert!(reconnect.begin(Uuid::new_v4(), Some(boot), &request).is_err());
             now += Duration::from_secs(seconds);
             reconnect.due = Instant::now();
         }
         reconnect.worker_failed(&request);
         assert!(reconnect.delay() >= Duration::from_secs(59));
-        assert_eq!(reconnect.update_peer(presence(2, boot, 41000)), (false, false));
+        assert_eq!(reconnect.update_peer(presence(2, boot, 41000), false), (false, false));
         assert!(!request.is_cancelled());
         assert!(reconnect.delay() >= Duration::from_secs(59));
-        assert_eq!(reconnect.update_peer(presence(3, boot, 41001)), (true, false));
+        assert_eq!(reconnect.update_peer(presence(3, boot, 41001), false), (true, false));
         assert!(request.is_cancelled());
         assert_eq!(reconnect.delay(), Duration::ZERO);
         assert_eq!(reconnect.failures, 5);
@@ -688,7 +706,7 @@ mod tests {
         for round_number in 0..5 {
             let missing = Uuid::new_v4();
             let (request, _) = reconnect.report();
-            assert!(reconnect.begin(missing, None, &request));
+            assert!(reconnect.begin(missing, None, &request).is_ok());
             reconnect.complete(missing, &request, RoundOutcome::Resample);
             assert_eq!(reconnect.report().1, Some(missing));
             assert_eq!(reconnect.failures, round_number);
@@ -696,7 +714,7 @@ mod tests {
             assert!(reconnect.delay() <= Duration::from_secs(2));
             reconnect.due = Instant::now();
             let effective = Uuid::new_v4();
-            assert!(reconnect.begin(effective, None, &request));
+            assert!(reconnect.begin(effective, None, &request).is_ok());
             reconnect.complete(effective, &request, RoundOutcome::CandidatesTried);
             assert_eq!(reconnect.failures, round_number + 1);
             reconnect.due = Instant::now();
@@ -713,7 +731,7 @@ mod tests {
                 (&mut sender, "burst", "anchors_failed"), (&mut dialer, "dial", "empty_offer"),
             ] {
                 let (request, _) = side.report();
-                assert!(side.begin(round, None, &request));
+                assert!(side.begin(round, None, &request).is_ok());
                 let trace = Trace::new(round, "reconnect", role, mode);
                 trace.attempt(0, role);
                 if role == "burst" { trace.stage("middle_abandoned_after_anchors"); }
@@ -725,7 +743,7 @@ mod tests {
                 assert!(side.delay() <= Duration::from_secs(expected));
                 assert!(side.delay() >= Duration::from_millis(expected * 1000 - 250));
                 assert_eq!(side.fast_native_poll().is_some(), expected <= 4);
-                assert!(!side.begin(Uuid::new_v4(), None, &request));
+                assert!(side.begin(Uuid::new_v4(), None, &request).is_err());
                 side.due = Instant::now();
                 assert_eq!(side.take_fast_native_poll(), expected <= 4);
                 assert!(!side.take_fast_native_poll());
