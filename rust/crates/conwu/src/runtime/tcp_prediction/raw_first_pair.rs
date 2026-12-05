@@ -196,7 +196,7 @@ impl Engine {
                     if plan.directed {
                         trace.stage("collision_direct_eim_edm");
                         return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan,
-                            peer_hint.as_ref(), &backoff, &collision_lease, round_deadline).await;
+                            peer_hint.as_ref(), &entry, &backoff, &collision_lease, round_deadline).await;
                     }
                     if plan.dual_edm {
                         trace.stage("collision_dual_edm_fallback");
@@ -226,7 +226,7 @@ impl Engine {
                     if fallback && let Some(plan) = &collision_plan && !stop.is_cancelled() {
                         trace.stage("collision_fallback_after_registered");
                         return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan,
-                            peer_hint.as_ref(), &backoff, &collision_lease, round_deadline).await;
+                            peer_hint.as_ref(), &entry, &backoff, &collision_lease, round_deadline).await;
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
@@ -279,7 +279,7 @@ impl Engine {
                 if let Some(plan) = &collision_plan && !stop.is_cancelled() {
                     trace.stage("collision_fallback_after_prediction");
                     return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan,
-                        peer_hint.as_ref(), &backoff, &collision_lease, round_deadline).await;
+                        peer_hint.as_ref(), &entry, &backoff, &collision_lease, round_deadline).await;
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
                     trace.stop_dual_prediction();
@@ -336,6 +336,7 @@ impl Engine {
         mut receiver: Option<&mut CandidateReceiver>,
         plan: &raw_collision::Plan,
         peer_hint: Option<&PortHint>,
+        entry: &CachedEgress,
         backoff: &Arc<crate::collision_feedback::Backoff>,
         lease: &CollisionLease,
         round_deadline: time::Instant,
@@ -380,9 +381,11 @@ impl Engine {
             };
             let start = if synchronized {
                 trace.stage("collision_wait_peer");
+                let try_probe = entry.allow_opening_probe(plan.directed, *target.ip());
+                if idx == 0 && !is_sprayer && !try_probe { trace.stage("opening_system_ttl_path_policy"); }
                 let role = session.collision_opening.then(|| OpeningRole::new(is_sprayer, match &carrier {
                     Carrier::Sprayer(_) => false,
-                    Carrier::Opener(rx) => rx.control.supports_opening_ttl(),
+                    Carrier::Opener(rx) => rx.control.supports_opening_ttl() && try_probe,
                 }));
                 match session.client.wait_collision_with_opening(channel, session.round, idx, role,
                     |timing| trace.collision_timing(timing)).await
@@ -477,6 +480,9 @@ impl Engine {
                         opener.finish().await;
                     }
                 }
+            }
+            if !is_sprayer && start.opening_ttl().is_some() && !stop.is_cancelled() {
+                entry.opening_probe_missed(*target.ip());
             }
             if recovering {
                 if hairpin_tail { trace.stage("hairpin_unsupported_suspected"); }

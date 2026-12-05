@@ -678,6 +678,63 @@ fn coordinated_config(running: &Running, service: &str) -> Arc<Network> {
 }
 
 #[tokio::test]
+async fn resumed_route_requires_a_fresh_pong_before_it_can_carry_payload() -> Result<()> {
+    let host = crate::tests::app().await?;
+    let guest = crate::tests::app().await?;
+    let mut owner = Profile::create("tcp")?;
+    let member = Profile::import(&owner.issue(None)?.export()?)?;
+    let a = install_peer_with_listener(&host, owner.clone(), true, "tcp").await?;
+    let b = install_peer_with_listener(&guest, member.clone(), false, "tcp").await?;
+    let address = (LOCAL, b.config.read().unwrap().settings.listen_port).into();
+    let pipe = transport::connect(address, &a.cancel).await?;
+    let id = a.config.read().unwrap().id.clone();
+    host.engine.tracker.spawn(host.engine.clone().serve(pipe, "tcp".into(), address, Some(id)));
+    let deadline = time::Instant::now() + TEST_WAIT;
+    assert!(wait_for_member_link(&a, deadline, None).await && wait_for_member_link(&b, deadline, None).await);
+
+    for remote in [false, true] {
+        let (sink, _silent) = tokio::sync::mpsc::channel(32);
+        let (id, original, old_nonce) = {
+            let mut guard = a.peer.lock().unwrap();
+            let peer = guard.as_mut().unwrap();
+            let id = peer.chosen.clone().unwrap();
+            let route = peer.routes.get_mut(&id).unwrap();
+            (id, std::mem::replace(&mut route.tx, sink), route.challenge)
+        };
+        if remote {
+            a.resume_routes(Some(true));
+            a.resume_routes(Some(false));
+        } else {
+            let mut config = a.config.read().unwrap().as_ref().clone();
+            config.paused = true;
+            host.engine.install(config.clone()).await?;
+            config.paused = false;
+            host.engine.install(config).await?;
+        }
+        // A valid protected reply carrying the pre-pause nonce must not restore the route.
+        let stale = a.peer.lock().unwrap().as_mut().unwrap().link.probe(old_nonce)?.unwrap();
+        let reply = b.peer.lock().unwrap().as_mut().unwrap().link.receive(&stale, false).reply.unwrap();
+        assert!(a.receive(&reply, &id, &host.engine.events));
+        assert!(!member_link_verified(&a, None));
+        assert!(!a.metrics.read().unwrap().connected);
+        a.peer.lock().unwrap().as_mut().unwrap().routes.get_mut(&id).unwrap().tx = original;
+        assert!(wait_for_member_link(&a, time::Instant::now() + TEST_WAIT, None).await);
+        assert_eq!(a.peer.lock().unwrap().as_ref().unwrap().chosen.as_ref(), Some(&id));
+        let packet = crate::tests::packet(owner.local_ip()?, member.local_ip()?, u8::from(remote));
+        a.memory.as_ref().unwrap().inject(packet.clone())?;
+        time::timeout(TEST_WAIT, async {
+            loop {
+                if b.memory.as_ref().unwrap().drain().contains(&packet) { break; }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+    }
+    host.engine.shutdown().await?;
+    guest.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn prewarm_keeps_the_old_path_until_the_new_route_is_mutually_authenticated() -> Result<()> {
     for lanes in [false, true] {
         let host = crate::tests::app().await?;
@@ -1259,6 +1316,25 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     stop.cancel();
     server.await?;
     Ok(())
+}
+
+#[test]
+fn missed_low_ttl_is_scoped_to_the_egress_and_peer_and_expires() {
+    let cache = Cache::default();
+    let key = Egress { observer: SocketAddrV4::new(LOCAL, 3478), local: LOCAL,
+        public: Ipv4Addr::new(203, 0, 113, 4), interface: 1, gateway: None };
+    let remote = Ipv4Addr::new(198, 51, 100, 7);
+    let entry = cache.entry(key);
+    assert!(!entry.allow_opening_probe(false, remote));
+    assert!(!entry.allow_opening_probe(true, key.public));
+    assert!(entry.allow_opening_probe(true, remote));
+    entry.opening_probe_missed(remote);
+    assert!(!entry.allow_opening_probe(true, remote));
+    assert!(entry.allow_opening_probe(true, Ipv4Addr::new(198, 51, 100, 8)));
+    assert!(cache.entry(Egress { interface: 2, ..key }).allow_opening_probe(true, remote));
+    assert!(!cache.entry(key).allow_opening_probe(true, remote));
+    entry.missed_openings.lock().unwrap().front_mut().unwrap().1 = time::Instant::now() - TARGET_POOL_RECHECK;
+    assert!(cache.entry(key).allow_opening_probe(true, remote));
 }
 
 #[tokio::test]

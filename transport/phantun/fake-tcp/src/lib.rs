@@ -102,6 +102,7 @@ struct Shared {
 #[derive(Default)]
 struct Tuples {
     active: HashMap<AddrTuple, flume::Sender<Bytes>>,
+    passive: HashSet<AddrTuple>,
     quiet: HashMap<AddrTuple, time::Instant>,
 }
 
@@ -149,6 +150,7 @@ pub struct Socket {
     state: State,
     handshake_ack: u32,
     registered: bool,
+    quiet_on_drop: bool,
 }
 
 /// A socket that represents a unique TCP connection between a server and client.
@@ -184,6 +186,7 @@ impl Socket {
                 state,
                 handshake_ack: ack.unwrap_or(0),
                 registered: true,
+                quiet_on_drop: false,
             },
             incoming_tx,
         )
@@ -421,6 +424,7 @@ impl Socket {
         {
             let mut tuples = self.shared.tuples.write().unwrap();
             assert!(tuples.active.remove(&tuple).is_some());
+            tuples.passive.remove(&tuple);
             if quiet && !matches!(self.state, State::Idle) {
                 // Retire the active slot immediately and ignore delayed packets
                 // from this handshake until an explicit new open or expiry.
@@ -449,7 +453,7 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        self.release(false);
+        self.release(self.quiet_on_drop);
     }
 }
 
@@ -640,8 +644,10 @@ impl Stack {
                                 // SYN seen on listening socket
                                 if tcp_packet.get_sequence() == 0 {
                                     let mut tuples = shared.tuples.write().unwrap();
-                                    if tuples.active.len() >= MAX_CONNECTIONS
-                                        || tuples.active.keys().filter(|t| t.remote_addr.ip() == remote_addr.ip()).count() >= MAX_CONNECTIONS_PER_IP
+                                    // Locally scheduled active opens have their own bounded pool.
+                                    // They cannot consume the listener's admission quota.
+                                    if tuples.passive.len() >= MAX_CONNECTIONS
+                                        || tuples.passive.iter().filter(|t| t.remote_addr.ip() == remote_addr.ip()).count() >= MAX_CONNECTIONS_PER_IP
                                         || tuples.active.contains_key(&tuple)
                                         || tuples.quiet.get(&tuple).is_some_and(|until| *until > time::Instant::now()) {
                                         continue;
@@ -654,6 +660,7 @@ impl Stack {
                                         Some(tcp_packet.get_sequence().wrapping_add(1)),
                                         State::Idle,
                                     );
+                                    tuples.passive.insert(tuple.clone());
                                     tuples.insert(tuple, incoming);
                                     drop(tuples);
                                     tokio::spawn(sock.accept());
@@ -739,6 +746,11 @@ pub struct Connector {
     local_ip6: Option<Ipv6Addr>,
 }
 impl Connector {
+    /// An incoming handshake owns this tuple until the listener accepts it or it expires.
+    pub fn has_passive_tuple(&self, local: SocketAddr, remote: SocketAddr) -> bool {
+        self.shared.tuples.read().unwrap().passive.contains(&AddrTuple::new(local, remote))
+    }
+
     pub async fn connect_from(&self, addr: SocketAddr, port: u16) -> Option<Socket> {
         self.connect_reporting_syn(addr, port, || {}).await
     }
@@ -781,6 +793,9 @@ impl Connector {
             .unwrap_or(MAX_CONNECTIONS)
             .min(MAX_CANDIDATE_CONNECTIONS);
         let mut socket = self.open_with_limit(addr, port, limit)?;
+        // A sibling can win while this future is suspended in connect. Dropping
+        // the unfinished candidate must obey the same reset policy as cancellation.
+        socket.quiet_on_drop = options.suppress_timeout_rst;
         let mut timed_out = false;
         let opened = tokio::select! {
             biased;
@@ -795,7 +810,10 @@ impl Connector {
             })) => result,
         };
         match opened {
-            Ok(Some(())) => return Some(socket),
+            Ok(Some(())) => {
+                socket.quiet_on_drop = false;
+                return Some(socket);
+            }
             Ok(None) => {}
             Err(_) => {
                 timed_out = true;

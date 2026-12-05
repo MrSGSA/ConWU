@@ -87,7 +87,7 @@ fn round_summary_log(carrier: &str, data: &Value) -> Option<(uuid::Uuid, String)
         let n = data[key].as_u64()?;
         text.push_str(&format!(" {key}={n}"));
     }
-    for key in ["rstSent", "cancelled"] {
+    for key in ["rstSent", "cancelled", "passiveHandoff"] {
         if let Some(count) = data[key].as_u64() {
             text.push_str(&format!(" {key}={count}"));
         }
@@ -617,11 +617,13 @@ async fn spawn(
                         if let Some((subround, text)) = round_summary_log(&carrier, &v) {
                             let batch = batches.lock().unwrap().remove(&subround);
                             let event = if let Some(batch) = batch {
-                                batch.feedback.reported(v["firstSyn"].as_u64().unwrap(), v["response"].as_u64().unwrap());
+                                let responses = v["response"].as_u64().unwrap()
+                                    .saturating_add(v["passiveHandoff"].as_u64().unwrap_or(0));
+                                batch.feedback.reported(v["firstSyn"].as_u64().unwrap(), responses);
                                 let mut counts = v;
                                 counts.as_object_mut().unwrap().retain(|key, _| {
                                     matches!(key.as_str(), "commands" | "reused" | "skipped" | "firstSyn" | "response"
-                                        | "rst" | "rstSent" | "cancelled" | "timeout" | "firstSynMs" | "lastEventMs" | "shutdown")
+                                        | "rst" | "rstSent" | "cancelled" | "passiveHandoff" | "timeout" | "firstSynMs" | "lastEventMs" | "shutdown")
                                 });
                                 let summary = json!({
                                     "flow":batch.flow, "transport":carrier, "round":batch.round, "backoff":batch.feedback.level,
@@ -1830,10 +1832,11 @@ mod tests {
         assert!(text.ends_with("firstSyn=4 response=1 rst=0 timeout=0"));
         data["cancelled"] = json!(7);
         data["rstSent"] = json!(0);
+        data["passiveHandoff"] = json!(1);
         let Some(crate::runtime::Event::Log { text, .. }) = round_summary("phantun", &data) else {
             panic!("round summary with optional counts");
         };
-        assert!(text.ends_with("rstSent=0 cancelled=7"));
+        assert!(text.ends_with("rstSent=0 cancelled=7 passiveHandoff=1"));
     }
 
     #[test]

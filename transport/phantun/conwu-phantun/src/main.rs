@@ -1,6 +1,8 @@
 //! Process-owned Phantun carrier. The ConWU parent owns authorization and keys;
 //! this child sees only already protected datagrams and public endpoint tuples.
 mod datagram;
+#[cfg(test)]
+mod accept_tests;
 mod parent;
 mod punch;
 mod round_counts;
@@ -16,6 +18,11 @@ use std::{
     time::Duration,
 };
 use tokio::net::UdpSocket;
+
+struct PeerTask {
+    greetings: tokio::sync::mpsc::Sender<Vec<u8>>,
+    accepted: Option<tokio::sync::oneshot::Sender<Socket>>,
+}
 
 const ABI: u32 = 1;
 const IDLE: Duration = Duration::from_secs(180);
@@ -236,13 +243,18 @@ fn reject_probe(peer: SocketAddr, id: Option<String>, reason: &str) {
 async fn run(config: Config) -> io::Result<()> {
     // Validate parent before acquiring any packet capture or UDP endpoint.
     let parent_gone = parent::watch(config.parent)?;
-    let (mut commands,input_stop) = input_commands()?;
+    let (commands,input_stop) = input_commands()?;
     let device = platform::open(&config)?;
     let (ipv4, ipv6) = match config.source.ip() {
         IpAddr::V4(address) => (address, None),
         IpAddr::V6(address) => (Ipv4Addr::UNSPECIFIED, Some(address)),
     };
-    let mut stack = Stack::new(vec![device], ipv4, ipv6);
+    let stack = Stack::new(vec![device], ipv4, ipv6);
+    run_stack(config, stack, commands, parent_gone, input_stop).await
+}
+
+async fn run_stack(config: Config, mut stack: Stack, mut commands: tokio::sync::mpsc::Receiver<Command>,
+    parent_gone: tokio::sync::oneshot::Receiver<()>, input_stop: tokio::sync::oneshot::Receiver<()>) -> io::Result<()> {
     let mut capture_failure = stack.failures();
     if config.server {
         let port = config.source.port();
@@ -251,7 +263,7 @@ async fn run(config: Config) -> io::Result<()> {
             json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1,"multiSourcePort":1,"openingTtl":1}),
         );
         let connector=stack.connector();
-        let mut peers=std::collections::HashMap::<PeerKey,tokio::sync::mpsc::Sender<Vec<u8>>>::new();
+        let mut peers=std::collections::HashMap::<PeerKey, PeerTask>::new();
         let mut tasks=tokio::task::JoinSet::new();
         let mut counts = round_counts::RoundCounts::for_attempts(event);
         let mut rounds = punch::Rounds::default();
@@ -264,7 +276,11 @@ async fn run(config: Config) -> io::Result<()> {
             res = async {
                 loop {
                     tokio::select! {
-                        Some(Ok(peer))=tasks.join_next(),if !tasks.is_empty()=>{peers.remove(&peer);},
+                        Some(Ok(peer))=tasks.join_next(),if !tasks.is_empty()=>{
+                            if peers.get(&peer).is_some_and(|task| task.greetings.is_closed()) {
+                                peers.remove(&peer);
+                            }
+                        },
                         _=flush.tick()=>{
                             counts.flush(false);
                             rounds.expire();
@@ -309,14 +325,16 @@ async fn run(config: Config) -> io::Result<()> {
                                         continue;
                                     }
                                     if let Some(tx) = peers.get(&key) {
-                                        let _ = tx.try_send(greeting);
+                                        let _ = tx.greetings.try_send(greeting);
                                         continue;
                                     }
                                     let schedule = schedule.take().map(punch::Round::schedule).unwrap_or_default();
                                     let (tx, rx) = tokio::sync::mpsc::channel(8);
                                     let _ = tx.try_send(greeting);
-                                    peers.insert(key, tx);
+                                    let (accept, incoming) = tokio::sync::oneshot::channel();
+                                    peers.insert(key, PeerTask { greetings: tx, accepted: Some(accept) });
                                     let active = connector.clone();
+                                    let local = SocketAddr::new(config.source.ip(), local_port);
                                     let target = config.remote;
                                     tasks.spawn(async move {
                                         let mut observe = |observation| {
@@ -349,9 +367,27 @@ async fn run(config: Config) -> io::Result<()> {
                                                 observe(HandshakeObservation::Cancelled);
                                                 None
                                             }
-                                            () = schedule.ready() => active.connect_candidate(
-                                                remote, local_port, options.into(), schedule.cancelled(), observe,
-                                            ).await,
+                                            Ok(accepted) = async {
+                                                // Only a cancel-on-hit batch may finish ahead of its pacing ticket.
+                                                if !options.is_controlled_batch() { schedule.ready().await; }
+                                                incoming.await
+                                            } => {
+                                                stats.mark(round_counts::PASSIVE_HANDOFF);
+                                                Some(accepted)
+                                            }
+                                            result = async {
+                                                schedule.ready().await;
+                                                let handshake = fake_tcp::HandshakeOptions::from(options);
+                                                let deadline = tokio::time::Instant::now() + handshake.deadline()?;
+                                                let opened = active.connect_candidate(remote, local_port, handshake, schedule.cancelled(), &mut observe).await;
+                                                if opened.is_none() && active.has_passive_tuple(local, remote) {
+                                                    // A SYN can reserve the tuple before accept() delivers the final ACK.
+                                                    // Keep the greeting available without holding up the next SYN.
+                                                    schedule.release_turn();
+                                                    tokio::time::sleep_until(deadline).await;
+                                                }
+                                                opened
+                                            } => result,
                                         };
                                         schedule.release_turn();
                                         if opened.is_some() {
@@ -371,8 +407,18 @@ async fn run(config: Config) -> io::Result<()> {
                         },
                         socket=stack.accept()=>{
                             let key = (port, socket.remote_addr());
-                            if peers.contains_key(&key)||peers.len()>=64{continue;}
-                            let (tx,rx)=tokio::sync::mpsc::channel(8);peers.insert(key,tx);let target=config.remote;
+                            // A queued active open may not have submitted its SYN yet.
+                            // Hand the accepted socket to that task, including its greeting.
+                            let socket = match peers.get_mut(&key).and_then(|task| task.accepted.take()) {
+                                Some(accept) => match accept.send(socket) {
+                                    Ok(()) => continue,
+                                    Err(socket) => socket,
+                                },
+                                None => socket,
+                            };
+                            let (tx,rx)=tokio::sync::mpsc::channel(8);
+                            peers.insert(key, PeerTask { greetings: tx, accepted: None });
+                            let target=config.remote;
                             tasks.spawn(async move{if let Err(error)=forward_server(socket,target,rx).await{event(json!({"event":"peer-failed","abi":ABI,"reason":error.to_string()}));}key});
                         }
                     }

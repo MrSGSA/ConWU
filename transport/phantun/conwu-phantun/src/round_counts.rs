@@ -11,7 +11,8 @@ pub const RESET: u8 = 4;
 pub const TIMEOUT: u8 = 8;
 pub const RESET_SENT: u8 = 16;
 pub const CANCELLED: u8 = 32;
-const EVENTS: [u8; 6] = [SYN, RESPONSE, RESET, TIMEOUT, RESET_SENT, CANCELLED];
+pub const PASSIVE_HANDOFF: u8 = 64;
+const EVENTS: [u8; 7] = [SYN, RESPONSE, RESET, TIMEOUT, RESET_SENT, CANCELLED, PASSIVE_HANDOFF];
 
 struct RoundTimes {
     start: Instant,
@@ -62,6 +63,9 @@ impl Round {
         if per_attempt {
             summary["rstSent"] = serde_json::json!(count(RESET_SENT));
             summary["cancelled"] = serde_json::json!(count(CANCELLED));
+            if count(PASSIVE_HANDOFF) > 0 {
+                summary["passiveHandoff"] = serde_json::json!(count(PASSIVE_HANDOFF));
+            }
         }
         summary
     }
@@ -163,8 +167,11 @@ mod tests {
         first.mark(SYN | TIMEOUT | RESET_SENT);
         rows.command(&round, peer, false, false).mark(SYN | RESPONSE | RESET);
         rows.command(&round, peer, false, false).mark(CANCELLED);
+        rows.command(&round, peer, false, false).mark(PASSIVE_HANDOFF);
         let summary = rows.rows[&round].summary(&round, false, true);
-        assert_eq!(summary["commands"], 3);
+        assert_eq!(summary["commands"], 4);
+        assert_eq!(summary["passiveHandoff"], 1);
+        assert_eq!(summary["response"], 1);
         assert_eq!(summary["firstSyn"], 2);
         assert_eq!(summary["cancelled"], 1);
         assert_eq!(summary["timeout"], 1);

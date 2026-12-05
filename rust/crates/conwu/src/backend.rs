@@ -332,7 +332,8 @@ impl App {
                 .map(|r| r.metrics.read().unwrap().clone())
                 .unwrap_or_default();
             let peer = runtime::remote_member(p);
-            let live = metrics.connected && !n.paused && n.enabled && !metrics.peer_paused;
+            let live = metrics.connected && !n.paused && n.enabled && !metrics.peer_paused
+                && running.as_ref().is_some_and(|r| !r.config.read().unwrap().paused);
             out["networkId"] = json!(p.pair.network);
             out["virtualIp"] = json!(p.local_ip().unwrap().to_string());
             out["isOwner"] = json!(!p.owner_private.is_empty());
@@ -1697,7 +1698,7 @@ impl App {
             self.commit(next)?;
             self.engine.install(n).await?;
             if let (Some(r), Some(paused)) = (self.engine.current(id), paused) {
-                r.metrics.write().unwrap().peer_paused = paused;
+                r.resume_routes(Some(paused));
             }
         }
         Ok(())

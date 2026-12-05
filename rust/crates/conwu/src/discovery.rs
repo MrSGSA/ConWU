@@ -504,9 +504,10 @@ pub(crate) fn raw_route(remote: SocketAddr) -> Result<IpAddr> {
     #[cfg(not(windows))]
     local_route(remote)
 }
+const IPV6_ROUTE_TARGET: SocketAddr = SocketAddr::new(
+    IpAddr::V6(std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)), 3478);
 pub fn ipv6_candidate(port: u16) -> Option<SocketAddr> {
-    let remote = "[2606:4700:4700::1111]:3478".parse().ok()?;
-    direct_paths::ipv6_source(remote).map(|ip| SocketAddr::new(ip, port))
+    direct_paths::ipv6_source(IPV6_ROUTE_TARGET).map(|ip| SocketAddr::new(ip, port))
 }
 pub struct TcpObservation {
     pub stream: TcpStream,

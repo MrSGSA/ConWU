@@ -133,6 +133,8 @@ pub(super) struct Reconnect {
     epoch: CancellationToken,
     failures: usize,
     due: Instant,
+    standalone_due: Instant,
+    standalone_failures: usize,
     peer_ready: Instant,
     failure_started: Option<Instant>,
     presence_only: bool,
@@ -155,7 +157,7 @@ impl Default for Reconnect {
         let now = Instant::now();
         Self { peer: None, fallback_endpoints: Vec::new(), fallback_boot: None,
             epoch: CancellationToken::new(), failures: 0,
-            due: now, peer_ready: now, failure_started: None, presence_only: false,
+            due: now, standalone_due: now, standalone_failures: 0, peer_ready: now, failure_started: None, presence_only: false,
             round: None, finished: None, collision_peer_boot: None, native_resamples: 0, native_collision_misses: 0,
             fast_native_poll: false, direct_paths_exhausted: false, private_raw: false, retire_raw_listener: false,
             phantun_entry_sources: None, reflexive: None, last_ipv6_open: None }
@@ -168,6 +170,8 @@ impl Reconnect {
         self.epoch = CancellationToken::new();
         let now = Instant::now();
         self.due = now;
+        self.standalone_due = now;
+        self.standalone_failures = 0;
         self.peer_ready = now;
         self.presence_only = false;
         self.round = None;
@@ -225,6 +229,20 @@ impl Reconnect {
 
     pub(super) fn delay(&self) -> Duration {
         self.due.saturating_duration_since(Instant::now())
+    }
+
+    pub(super) fn standalone_ready(&self) -> bool {
+        self.delay().is_zero() && Instant::now() >= self.standalone_due
+    }
+
+    pub(super) fn standalone_failed(&mut self, request: &CancellationToken, coordinated: bool) {
+        if request.is_cancelled() { return; }
+        if coordinated {
+            // A stale direct endpoint says nothing about the signed rendezvous service.
+            self.standalone_due = Instant::now() + worker_retry_delay(&mut self.standalone_failures);
+        } else {
+            self.worker_failed(request);
+        }
     }
 
     pub(super) fn worker_failed(&mut self, request: &CancellationToken) {
@@ -435,6 +453,8 @@ impl Reconnect {
         self.retire_raw_listener = false;
         let now = Instant::now();
         self.due = now;
+        self.standalone_due = now;
+        self.standalone_failures = 0;
         self.peer_ready = now;
         self.failure_started = None;
         self.presence_only = false;
@@ -565,6 +585,21 @@ mod tests {
         assert!(same_local_settings(&previous, &next));
         next.listen_port += 1;
         assert!(!same_local_settings(&previous, &next));
+    }
+
+    #[test]
+    fn failed_standalone_dials_cannot_delay_a_coordinated_member_report() {
+        let mut state = Reconnect::default();
+        let (request, _) = state.report();
+        state.standalone_failed(&request, true);
+        assert!(!state.standalone_ready());
+        assert!(state.begin(Uuid::new_v4(), None, &request).is_ok());
+        state.reset();
+        state.standalone_failed(&request, true);
+        assert!(state.standalone_ready());
+        let (current, _) = state.report();
+        state.standalone_failed(&current, false);
+        assert!(!state.delay().is_zero());
     }
 
     #[test]

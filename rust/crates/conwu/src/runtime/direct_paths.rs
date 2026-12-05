@@ -117,7 +117,7 @@ impl Engine {
             .as_ref()
             .and_then(|profile| profile.local_ip().ok())
             .map(IpAddr::from);
-        let mut paths = DirectPaths::local(port, preferred, virtual_ip);
+        let mut paths = DirectPaths::local(port, preferred, virtual_ip, ipv6, mapped_ipv6);
         if raw_tcp_mode(mode) {
             let ipv4_source = self.raw_controls.lock().unwrap().get(&(mode.to_owned(), port))
                 .map(|control| control.source.ip());
@@ -126,22 +126,6 @@ impl Engine {
                     || ipv4_source
                         .is_some_and(|source| source.is_unspecified() || source == endpoint.ip())
             });
-        }
-        match ipv6 {
-            None => {
-                paths.ipv6 = None;
-                paths.lan.retain(SocketAddr::is_ipv4);
-            }
-            Some(address) if !address.is_unspecified() => {
-                paths.ipv6 = discovery::public(address).then(|| SocketAddr::new(address, port));
-                paths.lan.retain(|endpoint| endpoint.is_ipv4() || endpoint.ip() == address);
-            }
-            _ => {}
-        }
-        if let (Some(address), Some((endpoint, local))) = (ipv6, mapped_ipv6)
-            && (address.is_unspecified() || address == local)
-        {
-            paths.ipv6 = Some(endpoint);
         }
         paths
     }

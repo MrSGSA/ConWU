@@ -12,15 +12,16 @@ pub(in crate::runtime) struct RawMemberObservation {
     pub(in crate::runtime) path: ObservedPath,
     pub(in crate::runtime) observation: ClientObservation,
     measured: time::Instant,
-    prewarm: Option<(Uuid, discovery::TcpIpv4Route)>,
+    bound_route: Option<discovery::TcpIpv4Route>,
+    prewarm: Option<Uuid>,
 }
 
 impl RawMemberObservation {
     pub(super) async fn egress(&self) -> Result<Egress> {
         let current = Egress::read(self.path).await.map_err(|error| {
-            if self.prewarm.is_some() { error.context(ExitChanged) } else { error }
+            if self.bound_route.is_some() { error.context(ExitChanged) } else { error }
         })?;
-        if let Some((_, route)) = self.prewarm
+        if let Some(route) = self.bound_route
             && (current.interface != route.interface || current.gateway != route.gateway)
         {
             return Err(ExitChanged.into());
@@ -58,16 +59,16 @@ impl RawMemberReconnect {
             return Err(ExitChanged.into());
         }
         let mapped = observation.mapped;
-        self.remember(path, observation, None);
+        self.remember(path, observation, None, None);
         Ok(mapped)
     }
 
-    pub(in crate::runtime) async fn prepare_prewarm(
-        &mut self, id: Uuid, engine: &Engine, mode: &str, settings: &crate::model::Settings,
+    pub(in crate::runtime) async fn prepare_dedicated(
+        &mut self, id: Option<Uuid>, engine: &Engine, mode: &str, settings: &crate::model::Settings,
     ) -> Result<(TcpAddresses, discovery::TcpIpv4Route, bool)> {
         if let Some(pending) = &self.pending
-            && let Some((attempt, route)) = pending.prewarm
-            && attempt == id && pending.measured.elapsed() < REPORT_MAX_AGE
+            && let Some(route) = pending.bound_route
+            && pending.prewarm == id && pending.measured.elapsed() < REPORT_MAX_AGE
             && discovery::tcp_ipv4_route(pending.path.observer).await.is_ok_and(|current| current == route)
         {
             return Ok((pending.path.addresses(), route, true));
@@ -78,19 +79,19 @@ impl RawMemberReconnect {
         let port = crate::raw::free_tcp_in(settings.local_port_range, &excluded)?;
         let observation = discovery::observe_tcp_replacement(settings.listen_port, port, &settings.tcp_stun, engine, mode).await?;
         let path = ObservedPath::new(observation.local, observation.mapped, observation.observer)
-            .context("预热需要新源端口的 IPv4 STUN 映射")?;
-        let route = observation.bound_route.context("预热 TCP STUN 未保留绑定出口")?;
-        ensure!(discovery::tcp_ipv4_route(path.observer).await? == route, "预热采样期间物理出口已改变");
-        self.remember(path, ClientObservation::tcp(observation), Some((id, route)));
+            .context("独立源端口缺少 IPv4 STUN 映射")?;
+        let route = observation.bound_route.context("独立 TCP STUN 未保留绑定出口")?;
+        ensure!(discovery::tcp_ipv4_route(path.observer).await? == route, "独立端口采样期间物理出口已改变");
+        self.remember(path, ClientObservation::tcp(observation), Some(route), id);
         Ok((path.addresses(), route, false))
     }
 
-    fn remember(&mut self, path: ObservedPath, observation: ClientObservation, prewarm: Option<(Uuid, discovery::TcpIpv4Route)>) {
+    fn remember(&mut self, path: ObservedPath, observation: ClientObservation, bound_route: Option<discovery::TcpIpv4Route>, prewarm: Option<Uuid>) {
         if self.used_ports.len() == RECENT_PORTS {
             self.used_ports.pop_front();
         }
         self.used_ports.push_back(path.local.port());
-        self.pending = Some(RawMemberObservation { path, observation, measured: time::Instant::now(), prewarm });
+        self.pending = Some(RawMemberObservation { path, observation, measured: time::Instant::now(), bound_route, prewarm });
     }
 
     pub(in crate::runtime) fn take(&mut self) -> Option<RawMemberObservation> {
@@ -194,7 +195,7 @@ impl Session<'_> {
         if !plan.directed {
             self.trace.stage("collision_fallback_after_prediction");
         }
-        let outcome = self.run_member_collision(engine, running, network, isolated, channel, &plan,
+        let outcome = self.run_member_collision(engine, running, network, entry, isolated, channel, &plan,
             peer_hint.as_ref(), deadline).await;
         let reason = if self.stop.is_cancelled() {
             Some(Reason::Cancelled)
@@ -231,7 +232,7 @@ impl Session<'_> {
 
     async fn run_member_collision(
         &self, engine: &Arc<Engine>, running: &Arc<Running>, network: &crate::model::Network,
-        isolated: Option<&MemberReceiver>, channel: MemberChannel<'_>, plan: &Plan,
+        entry: &CachedEgress, isolated: Option<&MemberReceiver>, channel: MemberChannel<'_>, plan: &Plan,
         peer_hint: Option<&PortHint>, deadline: time::Instant,
     ) -> Result<bool> {
         let mode = network.settings.mode()?;
@@ -268,11 +269,15 @@ impl Session<'_> {
                     &running.raw_reconnect_workers, &network.id)).control.clone()
             };
             let mut flight = None;
+            let mut low_ttl_opener = false;
             let start = async {
                 self.trace.stage("collision_wait_peer");
-                let role = self.collision_opening.then(|| raw_collision::OpeningRole::new(sprayer, control.supports_opening_ttl()));
+                let try_probe = entry.allow_opening_probe(plan.directed, *self.target.ip());
+                if index == 0 && !sprayer && !try_probe { self.trace.stage("opening_system_ttl_path_policy"); }
+                let role = self.collision_opening.then(|| raw_collision::OpeningRole::new(sprayer, control.supports_opening_ttl() && try_probe));
                 let start = self.client.wait_collision_with_opening(signal, self.round, index, role,
                     |timing| self.trace.collision_timing(timing)).await?;
+                low_ttl_opener = !sprayer && start.opening_ttl().is_some();
                 flight = Some(crate::runtime::mobility::CollisionFlight::begin(Some(running), self.prewarm_after, start.id)?);
                 self.trace.stage(if index == 0 { "collision_subround_1" } else { "collision_subround_2" });
                 self.trace.stage(if sprayer { "collision_round_sprayer" } else { "collision_round_opener" });
@@ -306,6 +311,7 @@ impl Session<'_> {
             if self.stop.is_cancelled() { return Ok(false); }
             drop(flight);
             let id = result?;
+            if low_ttl_opener { entry.opening_probe_missed(*self.target.ip()); }
             let settlement = tokio::select! {
                 _ = self.stop.cancelled() => return Ok(false),
                 result = time::timeout_at(deadline, self.client.finish_raw_collision(signal, self.round, index, id, Completion::Finished)) =>
@@ -712,6 +718,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mimic_can_report_and_schedule_with_no_listener_mapping_on_either_side() -> Result<()> {
+        let host = crate::tests::app().await?;
+        let guest = crate::tests::app().await?;
+        let mut owner = Profile::create("mimic")?;
+        let member = Profile::import(&owner.issue(None)?.export()?)?;
+        let a = super::super::tests::install_peer_with_listener(&host, owner.clone(), true, "tcp").await?;
+        let b = super::super::tests::install_peer_with_listener(&guest, member.clone(), false, "tcp").await?;
+        let (coordinator, observer, stop, server, _) = crate::coordinator::prediction_fixture(
+            host.clone(), &owner, |source| async move { Some(source) }).await?;
+        let _stop = stop.clone().drop_guard();
+        let config = |running: &Running| {
+            let mut n = running.config.read().unwrap().as_ref().clone();
+            n.settings.path_selection = "mimic-only".into();
+            n.settings.service = format!("http://{coordinator}/");
+            n.settings.tcp_stun = vec![observer.to_string()];
+            n
+        };
+        let (left, right) = (config(&a), config(&b));
+        let (mut ar, mut br) = (RawMemberReconnect::default(), RawMemberReconnect::default());
+        let (mut ac, mut bc) = (None, None);
+        let (a_ready, b_ready) = tokio::join!(
+            host.engine.coordinate_member(&a, &left, &owner, &[], None, &mut ac, &mut ar),
+            guest.engine.coordinate_member(&b, &right, &member, &[], None, &mut bc, &mut br),
+        );
+        assert!(a_ready && b_ready);
+        for running in [&a, &b] {
+            assert_eq!(running.member_readiness.lock().unwrap().as_deref(), Some("scheduled"));
+        }
+        stop.cancel();
+        server.await?;
+        host.engine.shutdown().await?;
+        guest.engine.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn stopped_prewarm_records_network_shutdown_with_a_live_request_token() -> Result<()> {
         let app = crate::tests::app().await?;
         let mut owner = Profile::create("phantun")?;
@@ -732,7 +774,7 @@ mod tests {
             network.settings.clone()
         };
         let mut reconnect = RawMemberReconnect::default();
-        reconnect.prepare_prewarm(Uuid::new_v4(), &app.engine, "phantun", &settings).await?;
+        reconnect.prepare_dedicated(Some(Uuid::new_v4()), &app.engine, "phantun", &settings).await?;
         let client = Client::open(&service, "", false).await?;
         let trace = Trace::new(Uuid::new_v4(), "reconnect", "member", "phantun");
         let request = CancellationToken::new();

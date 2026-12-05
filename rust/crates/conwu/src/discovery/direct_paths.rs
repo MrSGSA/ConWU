@@ -57,16 +57,14 @@ impl DirectPaths {
         self.lan.is_empty() && self.ipv6.is_none()
     }
 
-    pub fn local(port: u16, preferred: Option<IpAddr>, virtual_ip: Option<IpAddr>) -> Self {
+    pub fn local(port: u16, preferred: Option<IpAddr>, virtual_ip: Option<IpAddr>,
+        listener_v6: Option<IpAddr>, mapped_v6: Option<(SocketAddr, IpAddr)>) -> Self {
         let mut addresses = local_subnets();
         addresses.sort_by_key(|subnet| (subnet.temporary, Some(subnet.ip) != preferred, subnet.ip, subnet.prefix));
-        let ipv6 = super::ipv6_candidate(port)
-            .or_else(|| {
-                addresses.iter().find_map(|subnet| {
-                    (subnet.ip.is_ipv6() && public(subnet.ip))
-                        .then_some(SocketAddr::new(subnet.ip, port))
-                })
-            });
+        let ipv6 = listener_v6.and_then(|listener| {
+            let source = local_route(super::IPV6_ROUTE_TARGET).ok()?;
+            routed_ipv6(&addresses, source, listener, port, mapped_v6)
+        });
         let mut lan = Vec::new();
         for subnet in addresses
             .into_iter()
@@ -132,10 +130,22 @@ pub(super) struct Subnet {
 pub(super) fn ipv6_source(peer: SocketAddr) -> Option<IpAddr> {
     let source = local_route(peer).ok()?;
     let addresses = local_subnets();
-    let index = addresses.iter().find(|address| address.ip == source)?.index;
-    addresses.into_iter().filter(|address| address.index == index && address.ip.is_ipv6() && public(address.ip))
+    routed_ipv6(&addresses, source, Ipv6Addr::UNSPECIFIED.into(), peer.port(), None).map(|v| v.ip())
+}
+
+fn routed_ipv6(addresses: &[Subnet], source: IpAddr, listener: IpAddr, port: u16,
+    mapped: Option<(SocketAddr, IpAddr)>) -> Option<SocketAddr> {
+    let index = addresses.iter().find(|address| address.ip == source && source.is_ipv6())?.index;
+    let eligible = |address: &Subnet| address.index == index && address.ip.is_ipv6()
+        && (listener.is_unspecified() || listener == address.ip);
+    if let Some((endpoint, local)) = mapped
+        && addresses.iter().any(|address| eligible(address) && address.ip == local)
+    {
+        return Some(endpoint);
+    }
+    addresses.iter().filter(|address| eligible(address) && public(address.ip))
         .min_by_key(|address| (address.temporary, address.ip != source))
-        .map(|address| address.ip)
+        .map(|address| SocketAddr::new(address.ip, port))
 }
 
 #[cfg(target_os = "linux")]
@@ -357,6 +367,22 @@ pub(super) fn local_subnets() -> Vec<Subnet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_advertisement_follows_its_own_route_and_listener() {
+        let ethernet: IpAddr = "fe80::1".parse().unwrap();
+        let wlan: IpAddr = "2606:4700::2".parse().unwrap();
+        let any = Ipv6Addr::UNSPECIFIED.into();
+        let addresses = [
+            Subnet { ip: ethernet, index: 1, prefix: 64, temporary: false },
+            Subnet { ip: wlan, index: 2, prefix: 64, temporary: false },
+        ];
+        let mapped: SocketAddr = "[2606:4700::4]:44001".parse().unwrap();
+        assert_eq!(routed_ipv6(&addresses, ethernet, any, 4000, Some((mapped, wlan))), None);
+        assert_eq!(routed_ipv6(&addresses, wlan, ethernet, 4000, None), None);
+        assert_eq!(routed_ipv6(&addresses, wlan, any, 4000, None), Some(SocketAddr::new(wlan, 4000)));
+        assert_eq!(routed_ipv6(&addresses, wlan, wlan, 4000, Some((mapped, wlan))), Some(mapped));
+    }
 
     #[test]
     fn private_candidates_include_carrier_grade_nat_and_exclude_other_shared_ranges() -> anyhow::Result<()> {

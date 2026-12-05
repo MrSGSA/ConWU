@@ -339,6 +339,9 @@ struct Observations {
     target_pools: tokio::sync::Mutex<Option<TargetPools>>,
     dual_ip: tokio::sync::Mutex<Option<CachedDualIp>>,
     symmetric_ports: tokio::sync::Mutex<Option<CachedPortHint>>,
+    // A completed low-TTL subround without a handoff is weak evidence.
+    // Reuse the existing profile recheck window and forget it on expiry.
+    missed_openings: Mutex<VecDeque<(Ipv4Addr, time::Instant)>>,
 }
 
 impl std::ops::Deref for CachedEgress {
@@ -354,6 +357,20 @@ struct TargetPools {
     measured: time::Instant,
     classification: &'static str,
     samples: usize,
+}
+
+impl CachedEgress {
+    fn allow_opening_probe(&self, directed: bool, peer: Ipv4Addr) -> bool {
+        directed && self.key.public != peer && !self.missed_openings.lock().unwrap().iter()
+            .any(|&(ip, at)| ip == peer && at.elapsed() < TARGET_POOL_RECHECK)
+    }
+
+    fn opening_probe_missed(&self, peer: Ipv4Addr) {
+        let mut recent = self.missed_openings.lock().unwrap();
+        recent.retain(|&(ip, at)| ip != peer && at.elapsed() < TARGET_POOL_RECHECK);
+        if recent.len() >= 32 { recent.pop_front(); }
+        recent.push_back((peer, time::Instant::now()));
+    }
 }
 
 struct CachedDualIp {

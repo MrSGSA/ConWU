@@ -236,6 +236,29 @@ async fn simultaneous_closes_do_not_panic_purge_cache_or_prevent_tuple_reuse() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_active_candidates_do_not_starve_bounded_passive_accepts() {
+    let (mut client, mut server, _) = pair();
+    server.listen(40002);
+    let connector = server.connector();
+    let pending: Vec<_> = (45000..45128).map(|port| connector.open_with_limit(
+        SocketAddr::new(client.local_ip.into(), port), 40002, MAX_CANDIDATE_CONNECTIONS).unwrap()).collect();
+    let mut live = Vec::new();
+    for i in 0..MAX_CONNECTIONS_PER_IP {
+        live.push(connect(&mut client, &mut server, 41000 + i as u16).await);
+    }
+    let (outgoing, incoming) = &live[0];
+    outgoing.send(b"retained").await.unwrap();
+    let mut buffer = [0; 32];
+    let size = time::timeout(time::Duration::from_secs(1), incoming.recv(&mut buffer)).await.unwrap().unwrap();
+    assert_eq!(&buffer[..size], b"retained");
+    assert!(time::timeout(time::Duration::from_millis(100),
+        client.connect_from("192.0.2.2:40002".parse().unwrap(), 42000)).await.is_err());
+    live.pop();
+    let _reused = connect(&mut client, &mut server, 42001).await;
+    drop(pending);
+}
+
 #[test]
 fn parser_rejects_truncated_fragmented_and_oversized_packets_without_panics() {
     let valid = build_tcp_packet(
@@ -359,6 +382,27 @@ async fn quiet_timeout_and_cancellation_release_a_tuple_without_late_resets() {
         assert!(stack.shared.tuples.read().unwrap().quiet.is_empty());
         drop(reopened);
     }
+}
+
+#[tokio::test]
+async fn dropping_a_racing_candidate_after_its_syn_does_not_send_a_reset() {
+    let (sent, packets) = flume::unbounded();
+    let (_inject, receive) = flume::unbounded();
+    let device = Arc::new(Memory { send: sent, receive, fail_send: false.into(), fail_try_send: false.into() });
+    let stack = Stack::new(vec![device], "192.0.2.1".parse().unwrap(), None);
+    let connector = stack.connector();
+    let remote = "192.0.2.2:40002".parse().unwrap();
+    let options = HandshakeOptions { max_syn_attempts: Some(1), suppress_timeout_rst: true, ..Default::default() };
+    let mut probe = Box::pin(connector.connect_candidate(remote, 43000, options, std::future::pending(), |_| {}));
+    tokio::select! {
+        _ = &mut probe => panic!("candidate completed without a peer"),
+        syn = packets.recv_async() => assert_eq!(parse_ip_packet(&syn.unwrap()).unwrap().1.get_flags(), tcp::TcpFlags::SYN),
+    }
+    drop(probe);
+    assert!(packets.try_recv().is_err());
+    let tuples = stack.shared.tuples.read().unwrap();
+    assert!(tuples.active.is_empty());
+    assert_eq!(tuples.quiet.len(), 1);
 }
 
 #[tokio::test]
