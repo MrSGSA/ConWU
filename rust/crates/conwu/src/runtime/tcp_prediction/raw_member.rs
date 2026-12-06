@@ -738,6 +738,14 @@ mod tests {
         let (left, right) = (config(&a), config(&b));
         let (mut ar, mut br) = (RawMemberReconnect::default(), RawMemberReconnect::default());
         let (mut ac, mut bc) = (None, None);
+        let waiting = host.engine.coordinate_member(&a, &left, &owner, &[], None, &mut ac, &mut ar).await;
+        assert!(waiting);
+        assert_eq!(a.member_readiness.lock().unwrap().as_deref(), Some("peer_report_missing"));
+        assert!(!crate::runtime::standalone_candidates_allowed("mimic", waiting));
+        assert!(crate::runtime::standalone_candidates_allowed("mimic", false));
+        assert!(crate::runtime::standalone_candidates_allowed("phantun", waiting));
+        assert!(crate::runtime::standalone_candidates_allowed("tcp", waiting));
+        assert!(a.dialing.try_lock().is_ok());
         let (a_ready, b_ready) = tokio::join!(
             host.engine.coordinate_member(&a, &left, &owner, &[], None, &mut ac, &mut ar),
             guest.engine.coordinate_member(&b, &right, &member, &[], None, &mut bc, &mut br),
@@ -750,6 +758,43 @@ mod tests {
         server.await?;
         host.engine.shutdown().await?;
         guest.engine.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mimic_fallback_releases_the_member_reservation_during_helper_startup() -> Result<()> {
+        use crate::runtime::CarrierDial;
+        use tokio::{io::AsyncReadExt, net::TcpStream};
+
+        let app = crate::tests::app().await?;
+        let mut owner = Profile::create("mimic")?;
+        owner.issue(None)?;
+        let running = super::super::tests::install_peer_with_listener(&app, owner, true, "tcp").await?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let endpoint = listener.local_addr()?;
+
+        for cancel_epoch in [true, false] {
+            let request = running.reconnect.lock().unwrap().report().0;
+            let active = running.clone();
+            let worker = tokio::spawn(async move {
+                let _reservation = active.dialing.lock().await;
+                let window = if cancel_epoch { Duration::from_secs(5) } else { Duration::from_millis(500) };
+                CarrierDial::authenticate_standalone(&active, &request, Some(time::Instant::now() + window), async {
+                    let _bridge = TcpStream::connect(endpoint).await?;
+                    std::future::pending().await
+                }).await
+            });
+            let (mut bridge, _) = time::timeout(Duration::from_secs(2), listener.accept()).await??;
+            if cancel_epoch {
+                assert!(running.dialing.try_lock().is_err());
+                running.reconnect.lock().unwrap().reset();
+            }
+            let authenticated = time::timeout(Duration::from_secs(2), worker).await??;
+            assert_eq!(authenticated, if cancel_epoch { None } else { Some(false) });
+            assert_eq!(time::timeout(Duration::from_secs(1), bridge.read(&mut [0])).await??, 0);
+            assert!(running.dialing.try_lock().is_ok());
+        }
+        app.engine.shutdown().await?;
         Ok(())
     }
 

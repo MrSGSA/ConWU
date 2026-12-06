@@ -423,7 +423,43 @@ struct CarrierDial {
     cleanup: DropGuard,
 }
 
+const RAW_DIAL_AUTH_WINDOW: Duration = Duration::from_secs(18);
+
+fn standalone_candidates_allowed(mode: &str, coordinator_available: bool) -> bool {
+    // A waiting member report still needs the next poll. A remembered Mimic
+    // endpoint must yield the shared reservation to that report.
+    mode != "mimic" || !coordinator_available
+}
+
 impl CarrierDial {
+    async fn authenticate_standalone(
+        running: &Running, request: &CancellationToken, deadline: Option<tokio::time::Instant>,
+        connect: impl std::future::Future<Output = Result<Option<Self>>>,
+    ) -> Option<bool> {
+        let opened = if let Some(deadline) = deadline {
+            tokio::select! {
+                biased;
+                _ = running.cancel.cancelled() => return None,
+                _ = request.cancelled() => return None,
+                result = tokio::time::timeout_at(deadline, connect) => match result {
+                    Ok(result) => result,
+                    Err(_) => return Some(false),
+                },
+            }
+        } else {
+            connect.await
+        };
+        match opened {
+            Ok(Some(dial)) => {
+                let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + RAW_DIAL_AUTH_WINDOW);
+                Some(dial.authenticate_until(running, request, deadline).await)
+            }
+            // A shared receiver or an existing pending carrier owns this path.
+            Ok(None) => None,
+            Err(_) => Some(false),
+        }
+    }
+
     async fn authenticate_until(
         self, running: &Running, request: &CancellationToken, deadline: tokio::time::Instant,
     ) -> bool {
@@ -1350,7 +1386,8 @@ impl Engine {
             if !state.standalone_ready() { return false; }
             state.report().0
         };
-        let raw = running.config.read().unwrap().settings.mode().is_ok_and(raw_tcp_mode);
+        let (raw, coordinated_mimic) = running.config.read().unwrap().settings.mode()
+            .map_or((false, false), |mode| (raw_tcp_mode(mode), coordinated && mode == "mimic"));
         if raw {
             let engine = self.clone();
             let running = running.clone();
@@ -1358,21 +1395,19 @@ impl Engine {
             let tracker = running.raw_reconnect_workers.clone();
             tracker.spawn(async move {
                 if request.is_cancelled() || running.cancel.is_cancelled() { return; }
-                let failed = match engine.dial_reserved(&id, endpoint, &running).await {
-                    Ok(Some(dial)) => {
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-                        !dial.authenticate_until(&running, &request, deadline).await
-                    }
-                    // A pending route or a shared listener owns this path.
-                    // Let the discovery timer run and the next round proceed.
-                    Ok(None) => return,
-                    Err(_) => true,
-                };
-                if failed && !running.cancel.is_cancelled() && !tcp_prediction::member_link_verified(&running, None) {
+                // A managed Mimic fallback shares the member round reservation.
+                // Include helper startup in its deadline and honor epoch changes during startup.
+                let deadline = coordinated_mimic.then(|| tokio::time::Instant::now() + RAW_DIAL_AUTH_WINDOW);
+                let authenticated = CarrierDial::authenticate_standalone(&running, &request, deadline,
+                    engine.dial_reserved(&id, endpoint, &running)).await;
+                if authenticated == Some(false) && !running.cancel.is_cancelled()
+                    && !tcp_prediction::member_link_verified(&running, None)
+                {
                     running.reconnect.lock().unwrap().standalone_failed(&request, coordinated);
                 }
                 drop(dialing);
-                if !request.is_cancelled() && !running.cancel.is_cancelled() {
+                let wake = if request.is_cancelled() { coordinated_mimic } else { authenticated.is_some() };
+                if wake && !running.cancel.is_cancelled() {
                     running.refresh.notify_one();
                 }
             });
@@ -3834,6 +3869,7 @@ impl Engine {
             }
             let raw = raw_tcp_mode(mode);
             if !connected && !preferred_connected && remote_member(profile).is_some()
+                && standalone_candidates_allowed(mode, coordinator_available)
                 && (raw && !coordinated || running.reconnect.lock().unwrap().presence_delay().is_none())
             {
                 let mut entries = n
@@ -3863,7 +3899,7 @@ impl Engine {
                 let direct = !n.settings.existing_only() && n.settings.discovery_mode == "direct";
                 let mut targets: Vec<SocketAddr> = if entries.is_empty() && (direct || n.peer_pkarr.is_empty())
                 {
-                    // Give a responding coordinator time to schedule both Mimic
+                    // Give a responding coordinator time to schedule both
                     // peers before trying the remembered address on our own.
                     // An early SYN can leave this tuple half-open at a NAT.
                     if coordinator_available
