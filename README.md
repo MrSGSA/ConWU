@@ -1,12 +1,12 @@
 # ConWU
 
-1.6.2 改进了 Phantun 和 Mimic 的首配及冷恢复，修复了常规首配连续交付凭据时的请求限流。Windows 的 Projection 集成同窗串流、键鼠操作、双向文件互传和文本剪贴板同步。
+1.6.3 改进了 Phantun、Mimic 和纯 TCP 的双机直连、断线恢复与切网。Windows 的 Projection 集成同窗串流、键鼠操作、双向文件互传和文本剪贴板同步。
 
-ConWU 在两台设备间建立直连通道，可通过 Phantun、Mimic 或纯 TCP 承载远程串流。当前开发版本为 1.6.3，支持 Windows 和 Linux。
+ConWU 在两台设备间建立直连通道，可通过 Phantun、Mimic 或纯 TCP 承载远程串流。当前正式版为 1.6.3，支持 Windows 和 Linux。
 
 首次连接只需分享 16 位直连码，由主机批准。从机会自动获取网络设置，之后继续发现和更新入口。
 
-[下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.2.md) · [使用文档](docs/README.md)
+[下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.3.md) · [使用文档](docs/README.md)
 
 | 系统 | 下载与安装 |
 | --- | --- |

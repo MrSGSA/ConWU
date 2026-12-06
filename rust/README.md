@@ -1,6 +1,6 @@
 # ConWU Rust 迁移与替换验收
 
-当前开发版为 1.6.3。 [隔离验证](VALIDATION.md)
+当前正式版为 1.6.3。 [隔离验证](VALIDATION.md)
 
 ConWU 自有核心、后台、配置存储、配对、发现、系统管理和更新逻辑已迁至 Rust，继续使用现有 HTML / CSS / JavaScript 界面。日常运行不启动 .NET；`compat/ConWU.DotnetOracle` 只用于开发时的协议对照。
 
