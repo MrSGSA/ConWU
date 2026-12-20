@@ -1,26 +1,6 @@
 use std::io;
 use tokio::sync::oneshot;
 
-pub fn input_stop() -> io::Result<oneshot::Receiver<()>> {
-    let (sender, receiver) = oneshot::channel();
-    std::thread::Builder::new()
-        .name("phantun-stop".into())
-        .spawn(move || {
-            use std::io::Read;
-            // Only the parent holds this inherited pipe's writer. A command or EOF
-            // cancels the runtime, which drops sockets and sends Phantun resets.
-            let mut byte = [0u8; 1];
-            for _ in 0..16 {
-                match io::stdin().read(&mut byte) {
-                    Ok(1) if byte[0] != b'\n' => {}
-                    _ => break,
-                }
-            }
-            let _ = sender.send(());
-        })?;
-    Ok(receiver)
-}
-
 pub fn watch(owner: u32) -> io::Result<oneshot::Receiver<()>> {
     let (sender, receiver) = oneshot::channel();
     #[cfg(target_os = "windows")]

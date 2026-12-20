@@ -118,23 +118,19 @@ fn checksum(mut value: u32) -> u16 {
     !(value as u16)
 }
 pub fn build(
-    local: SocketAddr,
-    remote: SocketAddr,
-    seq: u32,
-    ack: u32,
+    endpoints: (SocketAddr, SocketAddr),
+    numbers: (u32, u32),
     flags: u8,
     window: u16,
     options: &[u8],
     payload: &[u8],
 ) -> Vec<u8> {
-    build_with_ttl(local, remote, seq, ack, flags, window, options, payload, None)
+    build_with_ttl(endpoints, numbers, flags, window, options, payload, None)
 }
 
 pub fn build_with_ttl(
-    local: SocketAddr,
-    remote: SocketAddr,
-    seq: u32,
-    ack: u32,
+    (local, remote): (SocketAddr, SocketAddr),
+    (seq, ack): (u32, u32),
     flags: u8,
     window: u16,
     options: &[u8],
@@ -144,7 +140,7 @@ pub fn build_with_ttl(
     let ip_len = if local.is_ipv6() { 40 } else { 20 };
     let tcp_len = 20 + options.len() + payload.len();
     let total = ip_len + tcp_len;
-    assert!(options.len() <= 40 && options.len() % 4 == 0 && total <= MAX_PACKET_LEN);
+    assert!(options.len() <= 40 && options.len().is_multiple_of(4) && total <= MAX_PACKET_LEN);
     let mut packet = vec![0u8; total];
     let (ip, tcp) = packet.split_at_mut(ip_len);
     let address_sum = match (local, remote) {
@@ -224,7 +220,7 @@ mod tests {
     fn full_packet() {
         let a = "198.18.0.1:41420".parse().unwrap();
         let b = "198.18.0.2:41421".parse().unwrap();
-        let packet = build(a, b, u32::MAX, 4, ACK | PSH, 65535, &[], &[1, 2, 3]);
+        let packet = build((a, b), (u32::MAX, 4), ACK | PSH, 65535, &[], &[1, 2, 3]);
         let parsed = parse(&packet).unwrap();
         assert_eq!(parsed.local, b);
         assert_eq!(parsed.remote, a);
@@ -241,7 +237,7 @@ mod tests {
         let a = "[2001:db8::1]:41420".parse().unwrap();
         let b = "[2001:db8::2]:41421".parse().unwrap();
         let data = [1, 2, 3, 4, 5];
-        let packet = build(a, b, 30, 40, ACK | PSH, 2048, &[], &data);
+        let packet = build((a, b), (30, 40), ACK | PSH, 2048, &[], &data);
         let parsed = parse(&packet).unwrap();
         assert_eq!((parsed.local, parsed.remote), (b, a));
         assert_eq!((parsed.seq, parsed.ack, parsed.window), (30, 40, 2048));
@@ -258,7 +254,7 @@ mod tests {
     fn malformed() {
         let a = "198.18.0.1:41420".parse().unwrap();
         let b = "198.18.0.2:41421".parse().unwrap();
-        let valid = build(a, b, 0, 0, SYN, 65535, &syn_options(a), &[]);
+        let valid = build((a, b), (0, 0), SYN, 65535, &syn_options(a), &[]);
         for n in 0..valid.len() {
             assert!(parse(&valid[..n]).is_none());
         }

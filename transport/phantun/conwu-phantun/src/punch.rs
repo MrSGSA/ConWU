@@ -201,7 +201,7 @@ impl Schedule {
                 let due = last_syn + interval;
                 let now = Instant::now();
                 if due > now {
-                    tokio::time::sleep_until(due.into()).await;
+                    tokio::time::sleep_until(due).await;
                 }
             }
         }

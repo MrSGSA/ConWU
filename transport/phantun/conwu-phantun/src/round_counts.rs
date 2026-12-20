@@ -14,7 +14,7 @@ pub const CANCELLED: u8 = 32;
 pub const PASSIVE_HANDOFF: u8 = 64;
 const EVENTS: [u8; 7] = [SYN, RESPONSE, RESET, TIMEOUT, RESET_SENT, CANCELLED, PASSIVE_HANDOFF];
 
-struct RoundTimes {
+pub(crate) struct RoundTimes {
     start: Instant,
     first_syn_ms: AtomicU64,
     last_event_ms: AtomicU64,
@@ -22,12 +22,15 @@ struct RoundTimes {
 }
 
 #[derive(Clone, Default)]
-pub struct Observations(Option<(Arc<AtomicU8>, Arc<RoundTimes>)>);
+pub(crate) enum Observations {
+    #[default]
+    Untracked,
+    Tracked(Arc<AtomicU8>, Arc<RoundTimes>),
+}
 
 impl Observations {
-    pub fn tracked(&self) -> bool { self.0.is_some() }
     pub fn mark(&self, flags: u8) {
-        if let Some((value, times)) = &self.0 {
+        if let Self::Tracked(value, times) = self {
             let previous = value.fetch_or(flags, Ordering::Relaxed);
             let new = flags & !previous;
             if new == 0 { return; }
@@ -100,11 +103,11 @@ impl RoundCounts {
         if skipped { return Default::default(); }
         if self.per_attempt {
             return if reused { Default::default() } else {
-                Observations(Some((Arc::default(), row.times.clone())))
+                Observations::Tracked(Arc::default(), row.times.clone())
             };
         }
         if row.peers.len() >= 64 && !row.peers.contains_key(&peer) { return Default::default(); }
-        Observations(Some((row.peers.entry(peer).or_default().clone(), row.times.clone())))
+        Observations::Tracked(row.peers.entry(peer).or_default().clone(), row.times.clone())
     }
 
     pub fn flush(&mut self, shutdown: bool) {
