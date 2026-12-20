@@ -4,6 +4,7 @@ artifacts/
 *.log
 .vs/
 **/bin/
+!/rust/crates/conwutun/src/bin/
 **/obj/
 
 *.private.json

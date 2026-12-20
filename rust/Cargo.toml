@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/conwu-core", "crates/conwu"]
+members = ["crates/conwu-core", "crates/conwu", "crates/conwutun", "crates/conwutun-platform"]
 
 [workspace.package]
 version = "1.6.3"

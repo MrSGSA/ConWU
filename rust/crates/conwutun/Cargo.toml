@@ -1,0 +1,37 @@
+[package]
+name = "conwutun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.90"
+publish = false
+description = "ConWU CT-001 authenticated desktop transport"
+
+[[example]]
+name = "regression"
+path = "examples/regression/main.rs"
+test = true
+
+[dependencies]
+conwutun-platform = { path = "../conwutun-platform" }
+anyhow = "1"
+base64 = "=0.22.1"
+httparse = "1"
+url = "=2.5.8"
+socket2 = "0.6.5"
+hex = "0.4"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+snow = { version = "0.10.3", default-features = false, features = ["std", "ring-accelerated", "use-getrandom"] }
+time = "0.3"
+zeroize = "1"
+cpu-time = "1"
+
+[dev-dependencies]
+stats_alloc = "0.1"

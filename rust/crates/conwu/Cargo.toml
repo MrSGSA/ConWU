@@ -10,8 +10,11 @@ default = []
 lab-api = []
 local-install = []
 production = []
+# Preserve the installed GUI entrypoint while providing a native foreground CLI.
+desktop-cli = []
 
 [dependencies]
+conwutun = { path = "../conwutun" }
 conwu-core = { path = "../conwu-core" }
 anyhow.workspace = true
 base64.workspace = true
