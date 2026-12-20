@@ -1,0 +1,17 @@
+{
+  "pathSelection": "conwutun-only",
+  "conwutun": {
+    "role": "client",
+    "profile": "d-fast",
+    "credential": "ct-client.json",
+    "connection": {
+      "mode": "coordinator",
+      "baseUrl": "https://coord.example.invalid:24443/owner/stream",
+      "owner": "REPLACE_WITH_VERIFIED_OWNER_PIN",
+      "tag": "m1-test-01"
+    },
+    "base": 47989,
+    "pathMtu": 1500,
+    "pacingMbps": 60
+  }
+}

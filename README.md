@@ -1,5 +1,7 @@
 # ConWU
 
+> **M1 桌面集成分支**在 1.6.3 基础上增加第四种承载 `conwutun`。使用独立凭据、固定虚拟网卡和可选的自建观测服务。请按 [M1 部署与双机实网验收手册](docs/conwutun-m1-desktop.md)使用本地便携包。下方的发行链接、安装说明与直连码流程适用于原有承载。
+
 1.6.3 改进了 Phantun、Mimic 和纯 TCP 的双机直连、断线恢复与切网。Windows 的 Projection 集成同窗串流、键鼠操作、双向文件互传和文本剪贴板同步。
 
 ConWU 在两台设备间建立直连通道，可通过 Phantun、Mimic 或纯 TCP 承载远程串流。当前正式版为 1.6.3，支持 Windows 和 Linux。

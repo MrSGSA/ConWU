@@ -1,0 +1,16 @@
+{
+  "pathSelection": "conwutun-only",
+  "conwutun": {
+    "role": "server",
+    "profile": "d-fast",
+    "credential": "ct-pair.key",
+    "connection": {
+      "mode": "direct",
+      "local": "192.168.50.1:30400",
+      "peer": "192.168.50.2:30400"
+    },
+    "base": 47989,
+    "pathMtu": 1500,
+    "pacingMbps": 60
+  }
+}

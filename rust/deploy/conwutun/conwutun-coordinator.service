@@ -1,0 +1,32 @@
+[Unit]
+Description=ConWU signed session coordinator and NAT observers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/conwutun-coordinator/owner.env
+LoadCredential=service.json:/etc/conwutun-coordinator/service.json
+ExecStartPre=/usr/local/libexec/conwutun-coordinator check --service %d/service.json --owner $CONWUTUN_OWNER
+ExecStart=/usr/local/libexec/conwutun-coordinator serve --service %d/service.json --owner $CONWUTUN_OWNER
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

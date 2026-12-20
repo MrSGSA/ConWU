@@ -2,6 +2,7 @@
 
 先在[最新版 Release](https://github.com/MrSGSA/ConWU/releases/latest)下载程序。
 
+- [M1 桌面版部署与实网验收](conwutun-m1-desktop.md)涵盖第四种承载、自建协调器与双机串流。[协议设计](rfcs/conwutun-protocol-design.md)列出授权和预算边界。
 - [入口与配置](ConWU-入口与配置.md)：创建、配对、已有入口、PKARR、退出与升级。
 - [Linux 安装与使用](../packaging/linux/README.md)：systemd 安装、CLI、本机及域名管理。
 - [Android 从机测试版](Android使用.md)：安装、直连码、协议范围、更新检测与构建。
