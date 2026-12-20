@@ -327,6 +327,7 @@ impl Reconnect {
         changed
     }
 
+    #[cfg(test)]
     pub(super) fn untried_direct_paths(&self) -> Option<DirectPaths> {
         if self.direct_paths_exhausted { None } else { self.direct_paths() }
     }

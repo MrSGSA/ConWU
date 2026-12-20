@@ -219,7 +219,7 @@ pub fn receive(assembly: &mut Option<Assembly>, frame: &[u8]) -> Result<Option<S
     let index = u32::from_be_bytes(frame[20..24].try_into()?) as usize;
     ensure!(
         (1..=49152).contains(&len)
-            && index < (len + 1199) / 1200
+            && index < len.div_ceil(1200)
             && frame.len() == 24 + 1200.min(len - index * 1200),
         "同步分片范围无效"
     );
@@ -230,7 +230,7 @@ pub fn receive(assembly: &mut Option<Assembly>, frame: &[u8]) -> Result<Option<S
         *assembly = Some(Assembly {
             id,
             data: vec![0; len],
-            seen: vec![false; (len + 1199) / 1200],
+            seen: vec![false; len.div_ceil(1200)],
             created: Instant::now(),
         });
     }

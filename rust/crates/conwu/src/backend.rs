@@ -61,7 +61,7 @@ impl App {
         let tls = TlsIdentity::load(&store)?;
         let pkarr = pkarr::Client::open(store.clone())?;
         let (events, receiver) = mpsc::channel(128);
-        let engine = Engine::new(tls, events, components, memory, pkarr);
+        let engine = Engine::new(tls, events, components, memory, pkarr, store.clone());
         *engine.device_name.write().unwrap() = db.device_name.clone();
         *engine.node_private.write().unwrap() = db.node_private.clone();
         let (commands, queue) = mpsc::channel(64);
@@ -131,16 +131,21 @@ impl App {
             let current = self.db.read().unwrap();
             for network in current.networks.iter().filter(|n| n.projection.allowed) {
                 let previous = network.profile.as_ref().and_then(runtime::remote_member);
-                let retained = next.networks.iter().find(|n| n.id == network.id && n.projection.allowed)
-                    .and_then(|n| n.profile.as_ref()).and_then(runtime::remote_member);
-                if previous.is_some() && previous != retained {
-                    if let Ok(path) = self.store.checked_file(&crate::projection::cover_file_name(&network.id)) {
-                        if let Err(error) = std::fs::remove_file(path) {
-                            if error.kind() != std::io::ErrorKind::NotFound {
-                                tracing::warn!(%error, "无法清理已解除授权的桌面封面");
-                            }
-                        }
-                    }
+                let retained = next
+                    .networks
+                    .iter()
+                    .find(|n| n.id == network.id && n.projection.allowed)
+                    .and_then(|n| n.profile.as_ref())
+                    .and_then(runtime::remote_member);
+                if previous.is_some()
+                    && previous != retained
+                    && let Ok(path) = self
+                        .store
+                        .checked_file(&crate::projection::cover_file_name(&network.id))
+                    && let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error, "无法清理已解除授权的桌面封面");
                 }
             }
         }
@@ -174,10 +179,11 @@ impl App {
             );
         }
         let mut operations = self.operations.lock().unwrap();
-        if let Some(prior) = operations.get(&id) {
+        if let Some(prior) = operations.get(&id).cloned() {
+            drop(operations);
             ensure!(prior["_digest"] == digest, "操作编号已用于其他请求");
             return Ok(
-                json!({"ok":true,"api":1,"operation":public_operation(prior),"status":self.status(body["networkId"].as_str().unwrap_or(""))}),
+                json!({"ok":true,"api":1,"operation":public_operation(&prior),"status":self.status(body["networkId"].as_str().unwrap_or(""))}),
             );
         }
         if operations.len() >= 512 {
@@ -202,6 +208,15 @@ impl App {
             return Err(e.into());
         }
         drop(operations);
+        if body["method"] == "network"
+            && matches!(
+                body["network"]["action"].as_str(),
+                Some("pause-network" | "disconnect")
+            )
+        {
+            self.engine
+                .interrupt_setup(body["networkId"].as_str().unwrap_or(""));
+        }
         Ok(
             json!({"ok":true,"api":1,"operation":public_operation(&op),"status":self.status(body["networkId"].as_str().unwrap_or(""))}),
         )
@@ -246,7 +261,7 @@ impl App {
                 connected += 1;
             }
             for p in s["peers"].as_array().unwrap() {
-                aggregate.push(json!({"networkId":n.id,"deviceId":p["deviceId"],"role":if n.created_here{"从机"}else{"主机"},"peer":p,"connectedSince":p["connectedSince"]}));
+                aggregate.push(json!({"networkId":n.id,"deviceId":p["deviceId"],"role":if s["isOwner"]==true{"从机"}else{"主机"},"peer":p,"connectedSince":p["connectedSince"]}));
             }
             rows.push(json!({"id":n.id,"name":n.name,"enabled":n.enabled,"configurationId":n.configuration_id,"appliedConfigurationRevision":db.configurations.iter().find(|c|c.id==n.configuration_id).map_or(0,|c|c.revision),"status":s}));
         }
@@ -274,10 +289,14 @@ impl App {
         out["networkDefaults"] = serde_json::to_value(Settings::new_network()).unwrap();
         out["deviceSettingsRevision"] = json!(revision(&db.device_settings));
         out["configurations"]=json!(db.configurations.iter().map(|c|json!({"id":c.id,"name":c.name,"revision":c.revision,"settings":c.settings,"networks":db.networks.iter().filter(|n|n.configuration_id==c.id).map(|n|{
-            let applied=!n.enabled||self.engine.current(&n.id).is_some_and(|r|r.config.read().unwrap().settings==n.settings);
+            let applied=!n.enabled||self.engine.desktop_pairs.applied(n)||self.engine.current(&n.id).is_some_and(|r|r.config.read().unwrap().settings==n.settings);
             json!({"id":n.id,"name":n.name,"enabled":n.enabled,"state":if applied{"applied"}else{"pending"},"error":if applied{""}else{"已保存，尚未成功应用；请重试"}})
         }).collect::<Vec<_>>()})).collect::<Vec<_>>());
-        let network_count = db.networks.iter().filter(|n| n.profile.is_some()).count();
+        let network_count = db
+            .networks
+            .iter()
+            .filter(|n| n.profile.is_some() || n.desktop_pair())
+            .count();
         out["aggregate"] = json!({"networkCount":network_count,"connectedNetworks":connected,"connectingNetworks":network_count-connected,"offlineNetworks":0,"totalDevices":aggregate.len(),"sentBytes":sent,"receivedBytes":received,"peers":aggregate});
         out["logs"] = json!([]);
         out["logEntries"] = json!(self.logs.rows());
@@ -324,6 +343,10 @@ impl App {
         out["receivedNetworkSettings"] = n.approved_settings.clone().unwrap_or(Value::Null);
         if revoked {
             out["state"] = json!("主机已撤回本机授权");
+        }
+        if n.desktop_pair() {
+            self.engine.desktop_pairs.status(n, &mut out);
+            return out;
         }
         if let Some(p) = &n.profile {
             let running = self.engine.current(&n.id);
@@ -429,20 +452,33 @@ impl App {
     }
     pub async fn boot(self: &Arc<Self>) {
         let settings = self.db.read().unwrap().device_settings.clone();
-        if settings["coordinator"]["enabled"] == true {
-            if let Err(error) =
+        if settings["coordinator"]["enabled"] == true
+            && let Err(error) =
                 crate::coordinator::configure(self.clone(), settings["coordinator"].clone()).await
-            {
-                self.log("ERROR", &format!("本机协调服务启动失败：{error}"));
-            }
+        {
+            self.log("ERROR", &format!("本机协调服务启动失败：{error}"));
         }
-        let _transaction = self.transaction.lock().await;
-        let networks = self.db.read().unwrap().networks.clone();
-        for n in networks {
-            if n.enabled && n.profile.is_some() {
-                if let Err(e) = self.engine.install(n.clone()).await {
-                    self.log("ERROR", &format!("{} 启动失败：{e}", n.name));
-                }
+        let ids = self
+            .db
+            .read()
+            .unwrap()
+            .networks
+            .iter()
+            .map(|n| n.id.clone())
+            .collect::<Vec<_>>();
+        for id in ids {
+            if self.engine.cancel.is_cancelled() {
+                break;
+            }
+            // Let pending stop requests run between network initializations.
+            let _transaction = self.transaction.lock().await;
+            let Ok(n) = self.find(&id) else { continue };
+            if n.enabled
+                && !n.paused
+                && (n.profile.is_some() || n.desktop_pair())
+                && let Err(e) = self.engine.install(n.clone()).await
+            {
+                self.log("ERROR", &format!("{} 启动失败：{e}", n.name));
             }
         }
     }
@@ -451,15 +487,15 @@ impl App {
         self.engine.tracker.spawn(async move{
             loop{
                 tokio::select!{_=app.engine.cancel.cancelled()=>break,_=tokio::time::sleep(std::time::Duration::from_secs(10))=>{}}
-                let ids=app.db.read().unwrap().networks.iter().filter(|n|n.enabled&&n.profile.is_some()&&app.engine.current(&n.id).is_none_or(|r|r.cancel.is_cancelled())).map(|n|n.id.clone()).collect::<Vec<_>>();
+                let ids=app.db.read().unwrap().networks.iter().filter(|n|n.enabled&&!n.paused&&n.profile.is_some()&&app.engine.current(&n.id).is_none_or(|r|r.cancel.is_cancelled())).map(|n|n.id.clone()).collect::<Vec<_>>();
                 for id in ids{
                     let Ok(_transaction)=app.transaction.try_lock()else{continue};
-                    let network=app.db.read().unwrap().networks.iter().find(|n|n.id==id&&n.enabled&&n.profile.is_some()).cloned();
-                    if let Some(network)=network{if let Err(error)=app.engine.install(network).await{app.log("WARN",&format!("网络启动将在后台重试：{error}"));}}
+                    let network=app.db.read().unwrap().networks.iter().find(|n|n.id==id&&n.enabled&&!n.paused&&n.profile.is_some()).cloned();
+                    if let Some(network)=network&& let Err(error)=app.engine.install(network).await{app.log("WARN",&format!("网络启动将在后台重试：{error}"));}
                 }
                 let Ok(_transaction)=app.transaction.try_lock()else{continue};
                 let settings=app.db.read().unwrap().device_settings["coordinator"].clone();
-                if settings["enabled"]==true&&crate::coordinator::status()["running"]!=true{if let Err(error)=crate::coordinator::configure(app.clone(),settings).await{app.log("WARN",&format!("协调监听将在后台重试：{error}"));}}
+                if settings["enabled"]==true&&crate::coordinator::status()["running"]!=true&& let Err(error)=crate::coordinator::configure(app.clone(),settings).await{app.log("WARN",&format!("协调监听将在后台重试：{error}"));}
             }
         });
     }
@@ -477,7 +513,8 @@ impl App {
                         self.log("WARN", &format!("退出回执保存暂未完成：{e}"));
                     }
                 }
-                Event::Joined {
+                Event::Joined(joined) => {
+                    let crate::runtime::JoinedNetwork {
                     id,
                     profile,
                     settings,
@@ -486,7 +523,7 @@ impl App {
                     bootstrap,
                     installed,
                     reply,
-                } => {
+                    } = *joined;
                     let result = (|| -> Result<Network> {
                         let mut next = self.db.read().unwrap().clone();
                         let n = next
@@ -561,10 +598,10 @@ impl App {
                         .find(|n| n.id == id && n.is_join_request())
                         .map(|n| n.name.clone());
                     let Some(name) = name else { continue };
-                    if state["active"] == false {
-                        if let Some(error) = state["error"].as_str().filter(|s| !s.is_empty()) {
-                            self.log("WARN", &format!("申请加入 {name} 失败：{error}"));
-                        }
+                    if state["active"] == false
+                        && let Some(error) = state["error"].as_str().filter(|s| !s.is_empty())
+                    {
+                        self.log("WARN", &format!("申请加入 {name} 失败：{error}"));
                     }
                     self.engine.guest_states.write().unwrap().insert(id, state);
                 }
@@ -918,6 +955,10 @@ impl App {
                             "已有网络的身份固定连接协议，请新建网络切换协议"
                         );
                     }
+                    ensure!(
+                        n.desktop_pair() == settings.is_ct(),
+                        "请为 Conwutun 创建独立网络"
+                    );
                     n.settings = settings.clone();
                     changed.push(n.clone());
                 }
@@ -944,6 +985,10 @@ impl App {
                 if let Some(p) = &n.profile {
                     ensure!(p.pair.mode == c.settings.mode()?, "协议与网络身份不符");
                 }
+                ensure!(
+                    n.desktop_pair() == c.settings.is_ct(),
+                    "请为 Conwutun 创建独立网络"
+                );
                 n.configuration_id = id.into();
                 n.settings = c.settings;
                 changed.push(n.clone());
@@ -970,6 +1015,9 @@ impl App {
             }
             _ => anyhow::bail!("未知设置操作"),
         };
+        for n in changed.iter().filter(|n| n.enabled && n.desktop_pair()) {
+            self.engine.desktop_pairs.prepare(&self.engine, n).await?;
+        }
         self.commit(next)?;
         for n in changed {
             if n.enabled {
@@ -1055,6 +1103,39 @@ impl App {
                 "请为新网络保存独立设置"
             );
             settings.validate()?;
+            if settings.is_ct() {
+                let n = Network {
+                    projection: Default::default(),
+                    legacy_adapter: None,
+                    creation_operation: action["_operationId"].as_str().unwrap_or("").into(),
+                    creation_digest: action["_digest"].as_str().unwrap_or("").into(),
+                    id: conwu_core::id(),
+                    name: name.into(),
+                    configuration_id: cid.into(),
+                    settings,
+                    profile: None,
+                    enabled: true,
+                    paused: false,
+                    created_here: true,
+                    created_at: unix_seconds(),
+                    approved_settings: None,
+                    peer_name: String::new(),
+                    pkarr_seed: String::new(),
+                    pkarr_sequence: 0,
+                    peer_pkarr: String::new(),
+                    bootstrap: vec![],
+                };
+                let id = n.id.clone();
+                next.selected_network_id = id.clone();
+                next.networks.push(n.clone());
+                validate_bindings(&next)?;
+                self.engine.install(n).await?;
+                if let Err(e) = self.commit(next) {
+                    self.engine.remove(&id).await?;
+                    return Err(e);
+                }
+                return Ok(json!({"networkId":id}));
+            }
             ensure!(settings.discovery_mode != "coordinator" || !settings.service.is_empty(), "请填写 HTTPS 协调服务器地址");
             let requested = action["requestedVirtualIp"]
                 .as_str()
@@ -1111,11 +1192,10 @@ impl App {
                 .configurations
                 .iter_mut()
                 .find(|configuration| configuration.id == cid)
+                && configuration.settings != settings
             {
-                if configuration.settings != settings {
-                    configuration.settings = settings.clone();
-                    configuration.revision += 1;
-                }
+                configuration.settings = settings.clone();
+                configuration.revision += 1;
             }
             let n = Network {
                 projection: Default::default(),
@@ -1142,9 +1222,7 @@ impl App {
             next.selected_network_id = new_id.clone();
             next.networks.push(n.clone());
             let install = async { validate_bindings(&next)?; self.engine.install(n.clone()).await };
-            if let Err(error) = install.await {
-                return Err(error);
-            }
+            install.await?;
             if let Err(error) = self.commit(next) {
                 if let Err(cleanup) = self.engine.remove(&new_id).await {
                     self.log("WARN", &format!("未保存的网络资源仍在释放：{cleanup}"));
@@ -1261,8 +1339,20 @@ impl App {
             let node = next.node_private.clone();
             let retained = next.rejoin_credentials.last().cloned();
             self.commit(next)?;
-            self.engine
-                .start_guest(id, codes, coordinator, coordinated_only, name, node, requested, retained, disable_collision, local_port_range);
+            self.engine.start_guest(
+                id,
+                codes,
+                coordinator,
+                coordinated_only,
+                crate::runtime::GuestEnrollment {
+                    name,
+                    node_private: node,
+                    requested_ip: requested,
+                    retained,
+                    disable_collision,
+                    local_port_range,
+                },
+            );
             return Ok(Value::Null);
         }
         if kind == "resolve-entries" {
@@ -1289,10 +1379,26 @@ impl App {
         let n = self.find(id)?;
         if let Some(expected) = action["expectedNetwork"].as_str().filter(|s| !s.is_empty()) {
             ensure!(
-                n.profile
-                    .as_ref()
-                    .is_some_and(|p| p.pair.network == expected),
+                (n.desktop_pair() && n.id == expected)
+                    || n.profile
+                        .as_ref()
+                        .is_some_and(|p| p.pair.network == expected),
                 "操作目标网络已变化"
+            );
+        }
+        if n.desktop_pair() {
+            ensure!(
+                matches!(
+                    kind,
+                    "rename-network"
+                        | "disconnect"
+                        | "pause-network"
+                        | "reconnect"
+                        | "leave"
+                        | "forget-network"
+                        | "remove-network"
+                ),
+                "Conwutun 使用独立凭据，不接受旧版配对或成员变更"
             );
         }
         match kind {
@@ -1466,7 +1572,10 @@ impl App {
                 self.engine.rooms.lock().unwrap().remove(id);
             }
             "disconnect" | "pause-network" | "reconnect" => {
-                ensure!(n.profile.is_some(), "当前记录没有可用的网络授权");
+                ensure!(
+                    n.profile.is_some() || n.desktop_pair(),
+                    "当前记录没有可用的网络授权"
+                );
                 let cold = kind == "pause-network" && action["cold"] == true;
                 let mut next = self.db.read().unwrap().clone();
                 let n = next.networks.iter_mut().find(|n| n.id == id).unwrap();
@@ -1474,12 +1583,18 @@ impl App {
                 n.paused = kind != "reconnect";
                 n.enabled = !cold;
                 let n = n.clone();
+                if n.desktop_pair() && !n.paused {
+                    self.engine.desktop_pairs.prepare(&self.engine, &n).await?;
+                }
                 self.commit(next)?;
                 if cold {
                     self.engine.remove(id).await?;
-                } else {
+                } else if !n.paused
+                    || self.engine.current(id).is_some()
+                    || self.engine.desktop_pairs.active(id)
+                {
                     self.engine.install(n).await?;
-                    if retry_running {
+                    if retry_running && !self.engine.desktop_pairs.active(id) {
                         self.engine.refresh_discovery(id)?;
                     }
                 }
@@ -1823,12 +1938,34 @@ fn validate_bindings(db: &Database) -> Result<()> {
     for network in &db.networks {
         network.projection.validate(&network.settings)?;
     }
+    let mut addresses = std::collections::HashSet::new();
+    let mut ports = std::collections::HashSet::new();
+    for n in db.networks.iter().filter(|n| n.enabled && n.desktop_pair()) {
+        let config = n.settings.ct_config()?;
+        for port in config.direct_ports() {
+            ensure!(ports.insert(port), "Conwutun 直连端口冲突");
+        }
+        for ip in config.pair() {
+            ensure!(addresses.insert(ip), "Conwutun 虚拟地址冲突");
+        }
+    }
     let active = db
         .networks
         .iter()
         .filter(|n| n.enabled && n.profile.is_some())
         .collect::<Vec<_>>();
     for (i, a) in active.iter().enumerate() {
+        ensure!(
+            !ports.contains(&a.settings.listen_port) && !ports.contains(&a.settings.source_port),
+            "与 Conwutun 直连端口冲突"
+        );
+        let local = a.profile.as_ref().unwrap().local_ip()?;
+        ensure!(
+            addresses
+                .iter()
+                .all(|ip| ip.octets()[..3] != local.octets()[..3]),
+            "与现有虚拟网段冲突"
+        );
         for b in active.iter().skip(i + 1) {
             ensure!(
                 a.settings.source_port != b.settings.source_port

@@ -273,7 +273,7 @@ fn uniform_port_noise_abandons_prediction_after_ten_pairs() {
         (27600, 12658),
     ];
     for (index, (p1, p2)) in samples.into_iter().enumerate() {
-        let observation = paired([1, 17, 23][index % 3], p1, i32::from(p2) - i32::from(p1));
+        let observation = paired([1, 17, 23][index % 3], p1, p2 - i32::from(p1));
         estimator.observe(observation);
         if index + 1 < samples.len() {
             assert_eq!(estimator.regime(), None);

@@ -20,6 +20,13 @@ use tokio_util::sync::CancellationToken;
 
 mod port_prediction;
 pub(crate) mod ipv6_open;
+pub(crate) struct MemberPoll {
+    pub(crate) wait: bool,
+    pub(crate) prediction: bool,
+    pub(crate) finished: Option<uuid::Uuid>,
+    pub(crate) collision: bool,
+}
+
 pub(crate) const TRICKLE: &str = "TrickleCandidates";
 
 #[derive(Debug)]
@@ -2980,10 +2987,7 @@ impl Client {
         p: &Profile,
         boot: uuid::Uuid,
         endpoint: SocketAddr,
-        wait: bool,
-        prediction: bool,
-        finished: Option<uuid::Uuid>,
-        collision: bool,
+        MemberPoll { wait, prediction, finished, collision }: MemberPoll,
     ) -> Result<(Value, Duration)> {
         let query = if wait { "?wait=1" } else { "" };
         let path = format!("v3/mesh/{}/tcp-assist{query}", p.pair.network);

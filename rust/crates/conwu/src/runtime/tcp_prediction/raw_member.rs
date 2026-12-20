@@ -5,6 +5,12 @@ use crate::{
 };
 use std::collections::VecDeque;
 
+struct MemberRound {
+    index: usize,
+    id: Uuid,
+    sprayer: bool,
+}
+
 const REPORT_MAX_AGE: Duration = Duration::from_secs(40);
 const RECENT_PORTS: usize = 32;
 
@@ -119,7 +125,7 @@ impl Drop for AttemptLog<'_> {
     fn drop(&mut self) {
         let start = self.trace.started_unix_ms();
         self.control.visit_handshakes(self.peer, self.since, |peer, stage, at, injected| {
-            self.trace.at(self.attempt, self.control.source, peer, stage, at - start, None, injected);
+            self.trace.at(self.attempt, (self.control.source, peer), stage, at - start, None, injected);
         });
     }
 }
@@ -149,14 +155,13 @@ fn verified_bridge(running: &Running, control: &Control, peer_ip: Option<Ipv4Add
 
 impl Session<'_> {
     pub(super) async fn reconnect_raw(
-        &self, engine: &Arc<Engine>, running: &Arc<Running>, network: &crate::model::Network,
-        entry: &CachedEgress, isolated: Option<&MemberReceiver>, collision_deadline: Option<time::Instant>,
+        &self, MemberPath { engine, running, network, entry }: MemberPath<'_>, isolated: Option<&MemberReceiver>, collision_deadline: Option<time::Instant>,
         supports_port_hints: bool,
     ) -> Result<bool> {
         let regular_prediction = |hint: Option<PortHint>| async move {
             self.trace.stage("warmup");
             let estimate = entry.estimate(self.path, self.stop, Some(&self.trace), &network.settings.tcp_stun, Some(self.target)).await?;
-            self.clone().enable_dual(estimate.as_ref()).run_raw(engine, running, network, entry,
+            self.clone().enable_dual(estimate.as_ref()).run_raw(MemberPath { engine, running, network, entry },
                 estimate.as_ref(), isolated, hint.as_ref()).await
         };
         let Some(deadline) = collision_deadline else {
@@ -195,7 +200,7 @@ impl Session<'_> {
         if !plan.directed {
             self.trace.stage("collision_fallback_after_prediction");
         }
-        let outcome = self.run_member_collision(engine, running, network, entry, isolated, channel, &plan,
+        let outcome = self.run_member_collision(MemberPath { engine, running, network, entry }, isolated, channel, &plan,
             peer_hint.as_ref(), deadline).await;
         let reason = if self.stop.is_cancelled() {
             Some(Reason::Cancelled)
@@ -231,8 +236,7 @@ impl Session<'_> {
     }
 
     async fn run_member_collision(
-        &self, engine: &Arc<Engine>, running: &Arc<Running>, network: &crate::model::Network,
-        entry: &CachedEgress, isolated: Option<&MemberReceiver>, channel: MemberChannel<'_>, plan: &Plan,
+        &self, MemberPath { engine, running, network, entry }: MemberPath<'_>, isolated: Option<&MemberReceiver>, channel: MemberChannel<'_>, plan: &Plan,
         peer_hint: Option<&PortHint>, deadline: time::Instant,
     ) -> Result<bool> {
         let mode = network.settings.mode()?;
@@ -284,7 +288,7 @@ impl Session<'_> {
                 if sprayer { time::sleep_until(start.spray_at()).await; }
                 let id = start.id;
                 let hairpin_tail = index > 0 && self.path.mapped.ip() == self.target.ip() && feedback.zero_response();
-                self.queue_member_collision(&control, index, id, sprayer, &feedback, peer_hint, plan.pressure, start.opening_ttl()).await?;
+                self.queue_member_collision(&control, MemberRound { index, id, sprayer }, &feedback, peer_hint, plan.pressure, start.opening_ttl()).await?;
                 let window = if hairpin_tail { Duration::from_secs(5) } else { raw_collision::ACTIVE_WINDOW };
                 self.await_member_collision_bridge(running, channel.profile, &control,
                     (start.at + window + raw_collision::AUTH_GRACE).min(deadline)).await?;
@@ -344,7 +348,7 @@ impl Session<'_> {
     }
 
     async fn queue_member_collision(
-        &self, control: &Control, index: usize, id: Uuid, sprayer: bool,
+        &self, control: &Control, MemberRound { index, id, sprayer }: MemberRound,
         feedback: &crate::collision_feedback::Round, hint: Option<&PortHint>, pressure: bool, opening_ttl: Option<u8>,
     ) -> Result<()> {
         self.trace.collision_budget(index, crate::collision_feedback::budget(feedback.level, false, pressure));
@@ -375,9 +379,7 @@ impl Session<'_> {
 impl Engine {
     pub(in crate::runtime) async fn predict_private_raw_member(
         self: &Arc<Self>, running: &Arc<Running>, client: &Client, prepared: RawMemberObservation,
-        mode: &str, target: SocketAddr, trace: &Trace, prediction: bool, state: &Value,
-        collision_deadline: Option<time::Instant>, request: &CancellationToken,
-        prewarm_after: Option<std::time::Instant>,
+        mode: &str, MemberPrediction { target, trace, prediction, state, collision_deadline, request, prewarm_after }: MemberPrediction<'_>,
     ) -> Result<bool> {
         let mut log = RoundLog::new(trace.clone(), &self.events);
         let network = running.config.read().unwrap().clone();
@@ -473,7 +475,7 @@ impl Engine {
             };
             let result = tokio::select! {
                 _ = entry.retired.cancelled() => return Err(ExitChanged.into()),
-                result = session.reconnect_raw(self, running, &network, &entry, Some(receiver), collision_deadline,
+                result = session.reconnect_raw(MemberPath { engine: self, running, network: &network, entry: &entry }, Some(receiver), collision_deadline,
                     state[raw_collision::PORT_HINT_CAPABILITY] == 1) => result,
             };
             if prepared.prewarm.is_none() && result.as_ref().is_err_and(|error: &anyhow::Error| error.is::<ExitChanged>()) {
@@ -738,7 +740,7 @@ mod tests {
         let (left, right) = (config(&a), config(&b));
         let (mut ar, mut br) = (RawMemberReconnect::default(), RawMemberReconnect::default());
         let (mut ac, mut bc) = (None, None);
-        let waiting = host.engine.coordinate_member(&a, &left, &owner, &[], None, &mut ac, &mut ar).await;
+        let waiting = host.engine.coordinate_member(&a, &left, &owner, (&[], None), &mut ac, &mut ar).await;
         assert!(waiting);
         assert_eq!(a.member_readiness.lock().unwrap().as_deref(), Some("peer_report_missing"));
         assert!(!crate::runtime::standalone_candidates_allowed("mimic", waiting));
@@ -747,8 +749,8 @@ mod tests {
         assert!(crate::runtime::standalone_candidates_allowed("tcp", waiting));
         assert!(a.dialing.try_lock().is_ok());
         let (a_ready, b_ready) = tokio::join!(
-            host.engine.coordinate_member(&a, &left, &owner, &[], None, &mut ac, &mut ar),
-            guest.engine.coordinate_member(&b, &right, &member, &[], None, &mut bc, &mut br),
+            host.engine.coordinate_member(&a, &left, &owner, (&[], None), &mut ac, &mut ar),
+            guest.engine.coordinate_member(&b, &right, &member, (&[], None), &mut bc, &mut br),
         );
         assert!(a_ready && b_ready);
         for running in [&a, &b] {
@@ -825,8 +827,7 @@ mod tests {
         let request = CancellationToken::new();
         running.cancel.cancel();
         assert!(!app.engine.predict_private_raw_member(&running, &client, reconnect.take().unwrap(),
-            "phantun", observer, &trace, true, &Value::Null, Some(time::Instant::now() + Duration::from_secs(60)),
-            &request, Some(std::time::Instant::now())).await?);
+            "phantun", MemberPrediction { target: observer, trace: &trace, prediction: true, state: &Value::Null, collision_deadline: Some(time::Instant::now() + Duration::from_secs(60)), request: &request, prewarm_after: Some(std::time::Instant::now()) }).await?);
         assert!(!request.is_cancelled());
         assert_eq!(trace.snapshot()["close_reason"], "network_stopped");
         stop.cancel();
@@ -864,8 +865,8 @@ mod tests {
         let a_channel = MemberChannel { profile: &owner, boot: a.boot, endpoint: a_path.mapped.into() };
         let b_channel = MemberChannel { profile: &guest, boot: b.boot, endpoint: b_path.mapped.into() };
         let ((a_state, a_rtt), (b_state, b_rtt)) = tokio::try_join!(
-            client.member(&owner, a.boot, a_channel.endpoint, true, true, None, true),
-            client.member(&guest, b.boot, b_channel.endpoint, true, true, None, true),
+            client.member(&owner, a.boot, a_channel.endpoint, crate::assistance::MemberPoll { wait: true, prediction: true, finished: None, collision: true }),
+            client.member(&guest, b.boot, b_channel.endpoint, crate::assistance::MemberPoll { wait: true, prediction: true, finished: None, collision: true }),
         )?;
         let round: Uuid = a_state["Round"].as_str().unwrap().parse()?;
         assert_eq!(b_state["Round"], round.to_string());
@@ -924,8 +925,8 @@ mod tests {
         assert!(a_start.max(b_start) - a_start.min(b_start) < Duration::from_millis(300));
         let (a_feedback, b_feedback) = (a.collision_backoff.begin(), b.collision_backoff.begin());
         tokio::try_join!(
-            a_session.queue_member_collision(&a_rx.control, 0, subround, true, &a_feedback, a_hint.as_ref(), a_plan.pressure, None),
-            b_session.queue_member_collision(&b_rx.control, 0, subround, false, &b_feedback, None, b_plan.pressure, None),
+            a_session.queue_member_collision(&a_rx.control, MemberRound { index: 0, id: subround, sprayer: true }, &a_feedback, a_hint.as_ref(), a_plan.pressure, None),
+            b_session.queue_member_collision(&b_rx.control, MemberRound { index: 0, id: subround, sprayer: false }, &b_feedback, None, b_plan.pressure, None),
         )?;
         for (commands, count, opener) in [
             (&mut spray, 512, false),

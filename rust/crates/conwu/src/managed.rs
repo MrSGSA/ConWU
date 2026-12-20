@@ -60,10 +60,8 @@ async fn snapshot(
             !reply.server_epoch.is_nil()
                 && reply.cursor >= 0
                 && reply.changes.len() <= 128
-                && (reply.server_epoch != watch.epoch
-                    || reply.cursor >= watch.cursor
-                    || reply.reset)
-                && (reply.server_epoch == watch.epoch || reply.reset),
+                && (reply.reset
+                    || (reply.server_epoch == watch.epoch && reply.cursor >= watch.cursor)),
             "协调等待游标无效"
         );
         watch.epoch = reply.server_epoch;
@@ -116,14 +114,13 @@ pub async fn run(engine: Arc<Engine>, running: Arc<Running>) {
             }
             Ok(())
         }.await;
-        if let Err(error) = result {
-            if next_error <= Instant::now() {
+        if let Err(error) = result
+            && next_error <= Instant::now() {
                 let _ = engine.events.try_send(crate::runtime::Event::Log {
                     level: "WARN".into(),
                     text: format!("网络 {} 受管打洞暂未完成：{error}", n.name),
                 });
                 next_error = Instant::now() + Duration::from_secs(30);
             }
-        }
     }
 }

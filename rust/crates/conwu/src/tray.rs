@@ -190,11 +190,10 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
         if let Some(work) = work {
             file_replies.clear();
             bundled_path = work["moonlightExecutable"].as_str().map(PathBuf::from);
-            if let Some(url) = work["desktopUrl"].as_str() {
-                if let Err(error) = crate::platform::open_projection_desktop(url) {
+            if let Some(url) = work["desktopUrl"].as_str()
+                && let Err(error) = crate::platform::open_projection_desktop(url) {
                     tracing::warn!(%error, "无法打开 ConWU 桌面窗口");
                 }
-            }
             if let Some(program) = work["sunshineExecutable"].as_str() {
                 delay = Duration::from_millis(400);
                 if let Ok(bindings) = serde_json::from_value(work["bindings"].clone()) {
@@ -242,11 +241,10 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
                 let path = work["desktopExecutable"].as_str()?;
                 projection_window(path, work["panelOrigin"].as_str()?)
             };
-            if let Ok(job) = serde_json::from_value::<companion::Job>(work["sendFile"].clone()) {
-                if let Err(error) = files.start(job.clone(), companion::FileSource::Picker(panel_window()), &routes) {
+            if let Ok(job) = serde_json::from_value::<companion::Job>(work["sendFile"].clone())
+                && let Err(error) = files.start(job.clone(), companion::FileSource::Picker(panel_window()), &routes) {
                     files.failed(job, error);
                 }
-            }
             let playing = external.as_ref().filter(|session| {
                 !session.stop.is_cancelled() && matches!(*session.progress.borrow(), moonlight::Stage::Playing)
             });
@@ -300,7 +298,7 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
                     let companion = routes.iter().find(|route| route.binding.record == target.record
                         && route.binding.local == target.local && route.binding.remote == target.remote
                         && route.port != 0).cloned().context("对端 Projection 自动连接组件尚未就绪")?;
-                    let task = tokio::spawn(moonlight::play(program, directory, target.clone(), video, surface, progress, stop.clone(), companion, file_drop.clone()));
+                    let task = tokio::spawn(moonlight::play(program, directory, target.clone(), video, surface, crate::projection::moonlight::PlayerSession { progress, stop: stop.clone(), companion, drops: file_drop.clone() }));
                     Ok(Moonlight { target, progress: observer, surface, stop, task, valid_until: Instant::now() + Duration::from_secs(2) })
                 };
                 match start() {
@@ -372,11 +370,10 @@ mod windows {
                     let _ = crate::platform::open_panel(&panel.link());
                 }
                 Self::Service { data, runtime } => {
-                    if let Ok(response) = runtime.block_on(super::service_link(data)) {
-                        if let Some(url) = response["url"].as_str() {
+                    if let Ok(response) = runtime.block_on(super::service_link(data))
+                        && let Some(url) = response["url"].as_str() {
                             let _ = crate::platform::open_panel(url);
                         }
-                    }
                 }
             }
         }

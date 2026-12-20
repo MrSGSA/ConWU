@@ -1,20 +1,24 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(feature = "desktop-cli")),
+    windows_subsystem = "windows"
+)]
 mod adapter;
 mod assistance;
 mod backend;
 #[cfg(windows)]
 mod capture;
 mod cli;
+mod collision_feedback;
 mod control;
-#[cfg(windows)]
-mod desktop;
 mod coordination_store;
 mod coordinator;
+mod ct_desktop;
+#[cfg(windows)]
+mod desktop;
 mod discovery;
 mod dns;
 mod flow;
 mod gateway;
-mod collision_feedback;
 #[cfg(windows)]
 mod installer;
 mod instance;
@@ -27,8 +31,8 @@ mod managed;
 mod migration;
 mod model;
 mod pkarr;
-mod projection;
 mod platform;
+mod projection;
 mod raw;
 mod recovery;
 mod remote_admin;
@@ -54,6 +58,30 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// 启动 Conwutun 桌面承载、读取独立配置或生成直连密钥
+    #[command(disable_help_flag = true)]
+    Conwutun {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// 只读 NAT 体检。--json 只输出脱敏 JSON
+    #[command(disable_help_flag = true)]
+    NatProbe {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// 使用自建协调器和双签计划建立 Conwutun 会话
+    #[command(disable_help_flag = true)]
+    NatConnect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// 离线签发两端和协调器的独立角色凭据
+    #[command(disable_help_flag = true)]
+    NatIssue {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     #[cfg(all(windows, feature = "lab-api"))]
     #[command(hide = true)]
     LabWintun {
@@ -125,6 +153,9 @@ enum Command {
     BuildInfo,
     Stop {
         network: Option<String>,
+        /// 停止指定网络并释放适配器。省略时暂停会话并保留网卡
+        #[arg(long, requires = "network")]
+        cold: bool,
         #[arg(long,default_value_os_t=cli::default_data())]
         data: PathBuf,
     },
@@ -174,6 +205,9 @@ fn environment_command() -> Result<Command> {
                     service: true,
                 };
             }
+            if cfg!(feature = "desktop-cli") {
+                return Command::Manage(vec!["help".into()]);
+            }
             Command::Tray {
                 data: cli::default_data(),
                 no_open: false,
@@ -211,6 +245,7 @@ async fn run(command: Command) -> Result<()> {
                 &components,
                 &tokio_util::sync::CancellationToken::new(),
                 Some(&legacy),
+                &tokio::sync::mpsc::channel(1).0,
             )
         })
         .await??;
@@ -253,6 +288,12 @@ async fn run(command: Command) -> Result<()> {
             let store = store::Store::open(&data)?;
             store.write("ui-user.sid", sid.as_bytes(), false)?;
         }
+        Command::Conwutun { args } => return crate::ct_desktop::command(None, args),
+        Command::NatProbe { args } => return crate::ct_desktop::command(Some("nat-probe"), args),
+        Command::NatConnect { args } => {
+            return crate::ct_desktop::command(Some("nat-connect"), args);
+        }
+        Command::NatIssue { args } => return crate::ct_desktop::command(Some("nat-issue"), args),
         Command::Manage(args) => cli::execute(args).await?,
         Command::ApplyUpdate {
             data,
@@ -280,7 +321,7 @@ async fn run(command: Command) -> Result<()> {
         ),
         Command::BuildInfo => println!(
             "{}",
-            serde_json::json!({"version":model::DISPLAY_VERSION,"product":instance::product(),"production":cfg!(feature="production"),"localInstall":cfg!(feature="local-install"),"labApi":cfg!(feature="lab-api"),"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH})
+            serde_json::json!({"version":model::DISPLAY_VERSION,"product":instance::product(),"production":cfg!(feature="production"),"localInstall":cfg!(feature="local-install"),"labApi":cfg!(feature="lab-api"),"desktopCli":cfg!(feature="desktop-cli"),"conwutun":true,"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH})
         ),
         Command::Panel { data } => {
             #[cfg(windows)]
@@ -321,23 +362,42 @@ async fn run(command: Command) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("后台未返回面板票据"))?,
             )?;
         }
-        Command::Stop { data, network } => {
+        Command::Stop {
+            data,
+            network,
+            cold,
+        } => {
             if let Some(network) = network {
-                return cli::execute(vec![
+                let mut args = vec![
                     "stop".into(),
                     network,
                     "--data".into(),
                     data.to_str()
                         .ok_or_else(|| anyhow::anyhow!("数据路径无效"))?
                         .into(),
-                ])
-                .await;
+                ];
+                if cold {
+                    args.push("--cold".into());
+                }
+                return cli::execute(args).await;
             }
             let file: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(data.join("panel.private.json")).await?)?;
             let origin = file["origin"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("面板地址缺失"))?;
+            #[cfg(windows)]
+            if let Ok(reply) = control::call(
+                &data,
+                &serde_json::json!({
+                    "method": "stop", "secret": file["secret"]
+                }),
+            )
+            .await
+            {
+                anyhow::ensure!(reply["ok"] == true, "后台拒绝停止请求");
+                return Ok(());
+            }
             let parsed = url::Url::parse(origin)?;
             anyhow::ensure!(
                 parsed.scheme() == "http"
@@ -399,6 +459,19 @@ async fn run(command: Command) -> Result<()> {
                     "ConWU Rust 实验后台已启动；使用独立数据目录"
                 },
             );
+            // SCM stop and Ctrl+C must be observed even during slow boot or
+            // while the previous PnP identity is finishing its removal.
+            let stop = app.engine.cancel.clone();
+            app.engine.tracker.spawn(async move {
+                tokio::select! {
+                    _=stop.cancelled()=>return,
+                    _=platform::service_cancel().cancelled_owned()=>{},
+                    result=platform::shutdown_signal()=>if let Err(e)=result{
+                        tracing::error!(%e,"无法注册退出信号");
+                    }
+                }
+                stop.cancel();
+            });
             app.boot().await;
             app.supervise();
             app.start_departures();
@@ -416,7 +489,7 @@ async fn run(command: Command) -> Result<()> {
             if !no_open && !service {
                 platform::open_panel(&url)?;
             }
-            tokio::select! {r=platform::shutdown_signal()=>r?,_=app.engine.cancel.cancelled()=>{},_=platform::service_cancel().cancelled_owned()=>{}}
+            app.engine.cancel.cancelled().await;
             app.engine.shutdown().await?;
             #[cfg(windows)]
             if let Some(tray) = tray {

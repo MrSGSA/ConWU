@@ -451,13 +451,12 @@ impl Trace {
         stage: &'static str,
         err: Option<&io::Error>,
     ) {
-        self.at(n, local, remote, stage, self.elapsed(), err, None)
+        self.at(n, (local, remote), stage, self.elapsed(), err, None)
     }
     pub(crate) fn at(
         &self,
         n: usize,
-        local: SocketAddr,
-        remote: SocketAddr,
+        (local, remote): (SocketAddr, SocketAddr),
         stage: &'static str,
         ms: i64,
         err: Option<&io::Error>,
@@ -612,7 +611,7 @@ impl Drop for RoundLog {
             let start = t.inner.lock().unwrap().start_unix_ms;
             control.visit_handshakes(target.ip(), start, |peer, stage, at, injected| {
                 if *include_prepared || peer == *target {
-                    t.at(0, control.source, peer, stage, at - start, None, injected);
+                    t.at(0, (control.source, peer), stage, at - start, None, injected);
                     if stage == "ticket_queued" && !include_prepared {
                         t.stage("ticket_queued");
                         t.close("ticket_handoff");
@@ -701,7 +700,7 @@ mod tests {
         let log = RoundLog::new(trace.clone(), &sender);
         trace.begin_network_capture();
         trace.capture_opened(true, true);
-        trace.at(0, local, known, "tx_syn", 1, None, Some(48));
+        trace.at(0, (local, known), "tx_syn", 1, None, Some(48));
         trace.observe_packet(local, other_port, "rx_syn", Some(7), true);
         trace.observe_packet(local, other_ip, "rx_syn", Some(7), false);
         trace.observe_packet(local, known, "tx_syn", Some(7), true);

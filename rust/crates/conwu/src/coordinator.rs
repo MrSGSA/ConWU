@@ -488,8 +488,8 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
     });
     {
         let mut running = running().lock().unwrap();
-        if let Some(prior) = running.as_mut() {
-            if !prior.cancel.is_cancelled()
+        if let Some(prior) = running.as_mut()
+            && !prior.cancel.is_cancelled()
                 && !prior.finished.is_cancelled()
                 && listener_settings(&prior.settings) == listener_settings(&settings)
             {
@@ -504,7 +504,6 @@ pub async fn configure(app: Arc<App>, settings: Value) -> Result<()> {
                 }
                 return Ok(());
             }
-        }
     }
     let prior = running().lock().unwrap().take();
     if let Some(prior) = prior {
@@ -729,7 +728,7 @@ fn authenticate(registry: &Registry, request: &Request, network: &str) -> Result
 }
 async fn body<T: serde::de::DeserializeOwned>(request: Request) -> Result<T> {
     let bytes = axum::body::to_bytes(request.into_body(), 65536).await?;
-    Ok(conwu_core::parse_rest(&bytes)?)
+    conwu_core::parse_rest(&bytes)
 }
 async fn directory(
     State(r): State<Arc<Registry>>,
@@ -1064,8 +1063,8 @@ async fn member_assist(
 }
 fn client_source(trust: bool, request: &Request, remote: SocketAddr) -> std::net::IpAddr {
     let remote = remote.ip().to_canonical();
-    if trust && remote.is_loopback() {
-        if let Some(ip) = request
+    if trust && remote.is_loopback()
+        && let Some(ip) = request
             .headers()
             .get("CF-Connecting-IP")
             .and_then(|value| value.to_str().ok())
@@ -1074,7 +1073,6 @@ fn client_source(trust: bool, request: &Request, remote: SocketAddr) -> std::net
         {
             return ip.to_canonical();
         }
-    }
     remote
 }
 #[test]
@@ -1167,7 +1165,7 @@ async fn stun_server(
             request[..2] == [0, 1]
                 && request[4..8] == [0x21, 0x12, 0xa4, 0x42]
                 && size <= 4096
-                && size % 4 == 0,
+                && size.is_multiple_of(4),
             "STUN 请求无效"
         );
         if size > 0 {
@@ -1422,7 +1420,7 @@ mod tests {
         });
         let boot = uuid::Uuid::new_v4();
         let endpoint = "127.0.0.1:44000".parse()?;
-        let (member, _) = client.member(&profile, boot, endpoint, false, false, None, true).await?;
+        let (member, _) = client.member(&profile, boot, endpoint, crate::assistance::MemberPoll { wait: false, prediction: false, finished: None, collision: true }).await?;
         assert!(member.get("DualTcpStun").is_none() && member.get("TcpStunObservers").is_none());
         let member_input = crate::assistance::MemberRequest::create(&profile, boot, endpoint)?;
         let legacy_member: Value = crate::transport::pinned_http(pin)?

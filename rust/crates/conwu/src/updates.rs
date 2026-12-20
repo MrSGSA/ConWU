@@ -66,13 +66,11 @@ pub fn status(app: &App) -> Value {
     // or overwriting a new download/ready task with an older result.
     if !busy && (current.is_null()
         || matches!(current["state"].as_str(), Some("Installing" | "Installed" | "Error"))
-            && current["receiptId"].is_string()) {
-        if let Ok(result) = read_result(&app.store) {
-            if !result.is_null() && (current.is_null() || result["version"] == current["version"]) {
+            && current["receiptId"].is_string())
+        && let Ok(result) = read_result(&app.store)
+            && !result.is_null() && (current.is_null() || result["version"] == current["version"]) {
                 *current = result;
             }
-        }
-    }
     let mut value = current.clone();
     if value.is_object() { value["busy"] = json!(busy); }
     value
@@ -305,34 +303,6 @@ fn official_download(url: &url::Url) -> bool {
         _ => false,
     }
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn official_update_sources_and_versions_reject_downgrades_and_foreign_assets() -> Result<()> {
-        assert!(version_key("1.10.0")?.0 > version_key("1.9.9")?.0);
-        assert!(version_key("1.4.5")?.0 < version_key("1.5.0")?.0);
-        assert!(!version_key("1.5.0-rc.1")?.1);
-        assert!(version_key("1.05.0").is_err());
-        for url in [
-            "https://github.com/MrSGSA/ConWU/releases/download/v1.5.0/ConWU-1.5.0-x64.msi",
-            "https://gitee.com/space4sgsa/ConWU/releases/download/v1.5.0/ConWU-1.5.0-x64.msi",
-            "https://gitee.com/api/v5/repos/space4sgsa/ConWU/releases/17/attach_files/42/download",
-        ] {
-            assert!(official_download(&url::Url::parse(url)?));
-        }
-        for url in [
-            "https://gitee.com/api/v5/repos/other/ConWU/releases/17/attach_files/42/download",
-            "https://gitee.com/api/v5/repos/space4sgsa/ConWU/releases/0/attach_files/42/download",
-            "https://gitee.com/space4sgsa/ConWU/releases/download/file?token=untrusted",
-            "https://github.com:8443/MrSGSA/ConWU/releases/download/file",
-            "https://gitee.com.evil.example/space4sgsa/ConWU/releases/download/file",
-        ] {
-            assert!(!official_download(&url::Url::parse(url)?));
-        }
-        Ok(())
-    }
-}
 pub async fn command(app: &App, action: Value) -> Result<Value> {
     use std::sync::atomic::Ordering;
     ensure!(
@@ -460,4 +430,32 @@ pub async fn command(app: &App, action: Value) -> Result<Value> {
     app.store.write_secret("update-ready.private.json",&serde_json::to_vec(&json!({"package":final_path,"sha256":digest,"version":release["latestVersion"],"ticket":ticket}))?,false)?;
     *app.local_update.write().unwrap() = json!({"supported":true,"state":"Ready","message":if cfg!(feature="local-install"){"Rust 安装包已校验，等待确认"}else{"Rust 安装包已校验；当前实验构建不执行安装"},"downloadedBytes":size,"totalBytes":size,"canInstall":cfg!(feature="local-install"),"ticket":ticket,"version":release["latestVersion"]});
     Ok(Value::Null)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn official_update_sources_and_versions_reject_downgrades_and_foreign_assets() -> Result<()> {
+        assert!(version_key("1.10.0")?.0 > version_key("1.9.9")?.0);
+        assert!(version_key("1.4.5")?.0 < version_key("1.5.0")?.0);
+        assert!(!version_key("1.5.0-rc.1")?.1);
+        assert!(version_key("1.05.0").is_err());
+        for url in [
+            "https://github.com/MrSGSA/ConWU/releases/download/v1.5.0/ConWU-1.5.0-x64.msi",
+            "https://gitee.com/space4sgsa/ConWU/releases/download/v1.5.0/ConWU-1.5.0-x64.msi",
+            "https://gitee.com/api/v5/repos/space4sgsa/ConWU/releases/17/attach_files/42/download",
+        ] {
+            assert!(official_download(&url::Url::parse(url)?));
+        }
+        for url in [
+            "https://gitee.com/api/v5/repos/other/ConWU/releases/17/attach_files/42/download",
+            "https://gitee.com/api/v5/repos/space4sgsa/ConWU/releases/0/attach_files/42/download",
+            "https://gitee.com/space4sgsa/ConWU/releases/download/file?token=untrusted",
+            "https://github.com:8443/MrSGSA/ConWU/releases/download/file",
+            "https://gitee.com.evil.example/space4sgsa/ConWU/releases/download/file",
+        ] {
+            assert!(!official_download(&url::Url::parse(url)?));
+        }
+        Ok(())
+    }
 }

@@ -40,6 +40,58 @@ use tokio::{net::TcpStream, time};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub(in crate::runtime) struct PairRound<'a> {
+    pub(in crate::runtime) client: &'a Client,
+    pub(in crate::runtime) state: &'a Value,
+    pub(in crate::runtime) round: Uuid,
+    pub(in crate::runtime) peer: SocketAddr,
+    pub(in crate::runtime) stun_servers: &'a [String],
+    pub(in crate::runtime) stop: &'a CancellationToken,
+}
+
+struct MemberPath<'a> {
+    engine: &'a Arc<Engine>,
+    running: &'a Arc<Running>,
+    network: &'a crate::model::Network,
+    entry: &'a CachedEgress,
+}
+
+pub(in crate::runtime) struct MemberPrediction<'a> {
+    pub(in crate::runtime) target: SocketAddr,
+    pub(in crate::runtime) trace: &'a Trace,
+    pub(in crate::runtime) prediction: bool,
+    pub(in crate::runtime) state: &'a Value,
+    pub(in crate::runtime) collision_deadline: Option<time::Instant>,
+    pub(in crate::runtime) request: &'a CancellationToken,
+    pub(in crate::runtime) prewarm_after: Option<std::time::Instant>,
+}
+
+struct MemberDial {
+    attempt: usize,
+    ports: Vec<u16>,
+    round_deadline: time::Instant,
+    mesh_wait: Duration,
+}
+
+pub(in crate::runtime) struct RoomPath<'a> {
+    pub(in crate::runtime) owner: bool,
+    pub(in crate::runtime) path: ObservedPath,
+    pub(in crate::runtime) observation: &'a tokio::sync::Mutex<Option<TcpObservation>>,
+    pub(in crate::runtime) target: SocketAddr,
+    pub(in crate::runtime) round: Uuid,
+    pub(in crate::runtime) stun_servers: &'a [String],
+}
+
+pub(in crate::runtime) struct RemotePath<'a> {
+    pub(in crate::runtime) target: SocketAddr,
+    pub(in crate::runtime) trace: &'a Trace,
+    pub(in crate::runtime) state: &'a Value,
+    pub(in crate::runtime) collision_deadline: Option<time::Instant>,
+    pub(in crate::runtime) request: &'a CancellationToken,
+    pub(in crate::runtime) warmup: Option<&'a raw_member::RawMemberObservation>,
+    pub(in crate::runtime) prewarm_after: Option<std::time::Instant>,
+}
+
 const MAX_WARMUP_ROUNDS: usize = 10;
 const STABLE_WARMUP_PAIRS: usize = 6;
 const WARMUP_WAIT: Duration = Duration::from_secs(12);
@@ -331,11 +383,13 @@ struct CachedEgress {
     retired: CancellationToken,
 }
 
+type PoolSample = (time::Instant, [(u16, u16); 2]);
+
 #[derive(Default)]
 struct Observations {
     profile: tokio::sync::Mutex<Option<Estimate>>,
     raw_anchor_ports: Mutex<HashMap<u16, time::Instant>>,
-    raw_pool_samples: Mutex<VecDeque<(time::Instant, [(u16, u16); 2])>>,
+    raw_pool_samples: Mutex<VecDeque<PoolSample>>,
     target_pools: tokio::sync::Mutex<Option<TargetPools>>,
     dual_ip: tokio::sync::Mutex<Option<CachedDualIp>>,
     symmetric_ports: tokio::sync::Mutex<Option<CachedPortHint>>,
@@ -1461,14 +1515,14 @@ impl Session<'_> {
         for (attempt, &sender) in plan.senders.iter().enumerate() {
             let sending = sender == plan.local_slot;
             self.trace.attempt(attempt, if sending { "burst" } else { "dial" });
-            let synchronized = if self.synchronized_forecast(&plan) {
-                Some(self.prepare_dual(&plan, sending, attempt).await?)
+            let synchronized = if self.synchronized_forecast(plan) {
+                Some(self.prepare_dual(plan, sending, attempt).await?)
             } else { None };
             let next = time::Instant::now() + attempt_window;
             let operation = async {
                 let dual = match synchronized {
                     Some(result) => result,
-                    None => self.prepare_dual(&plan, sending, attempt).await?,
+                    None => self.prepare_dual(plan, sending, attempt).await?,
                 };
                 if matches!(&dual, DualAttempt::Deferred) {
                     deferred += 1;
@@ -1520,8 +1574,7 @@ impl Session<'_> {
         Ok(None)
     }
 
-    async fn run_raw(&self, engine: &Arc<Engine>, running: &Arc<Running>, n: &crate::model::Network,
-        entry: &CachedEgress, estimate: Option<&Estimate>, isolated: Option<&crate::raw::MemberReceiver>,
+    async fn run_raw(&self, MemberPath { engine, running, network: n, entry }: MemberPath<'_>, estimate: Option<&Estimate>, isolated: Option<&crate::raw::MemberReceiver>,
         hint: Option<&PortHint>,
     ) -> Result<bool> {
         let mode = n.settings.mode()?;
@@ -1658,7 +1711,7 @@ impl Session<'_> {
                         }
                         self.trace.ports(attempt, &ports);
                         self.trace.stage("candidate_connect");
-                        self.dial_raw(engine, running, n, attempt, ports, next, timing.mesh, isolated, attempt + 1 == attempts).await
+                        self.dial_raw(engine, running, n, MemberDial { attempt, ports, round_deadline: next, mesh_wait: timing.mesh }, isolated, attempt + 1 == attempts).await
                     }).await
             }};
             let outcome = tokio::select! {
@@ -1743,7 +1796,7 @@ impl Session<'_> {
     }
 
     async fn dial_raw(&self, engine: &Arc<Engine>, running: &Arc<Running>, network: &crate::model::Network,
-        attempt: usize, ports: Vec<u16>, round_deadline: time::Instant, mesh_wait: Duration,
+        MemberDial { attempt, ports, round_deadline, mesh_wait }: MemberDial,
         isolated: Option<&crate::raw::MemberReceiver>, final_attempt: bool,
     ) -> Result<bool> {
         use futures_util::StreamExt;
@@ -2035,8 +2088,7 @@ impl Engine {
         self: &Arc<Self>,
         id: &str,
         peer: SocketAddr,
-        client: &Client,
-        state: &serde_json::Value,
+        (client, state): (&Client, &serde_json::Value),
         round: Uuid,
         observation: Option<discovery::TcpAddresses>,
         stop: &CancellationToken,
@@ -2063,7 +2115,7 @@ impl Engine {
                 anyhow::bail!("主机同源端点漂移，已请求刷新观测并重新协调");
             };
             let observation = &running.tcp_observation;
-            self.raw_first_pair_host(id, mode, path, observation, client, state, round, peer, &n.settings.tcp_stun, stop).await?;
+            self.raw_first_pair_host(id, mode, path, observation, PairRound { client, state, round, peer, stun_servers: &n.settings.tcp_stun, stop }).await?;
             return Ok(());
         }
         if agreed.is_some() && path.is_none() {
@@ -2268,12 +2320,7 @@ impl Engine {
         id: &str,
         client: &Client,
         state: &serde_json::Value,
-        owner: bool,
-        path: ObservedPath,
-        observation: &tokio::sync::Mutex<Option<TcpObservation>>,
-        target: SocketAddr,
-        round: Uuid,
-        stun_servers: &[String],
+        RoomPath { owner, path, observation, target, round, stun_servers }: RoomPath<'_>,
         stop: &CancellationToken,
     ) -> Result<Option<native_collision::StreamMatch>> {
         let SocketAddr::V4(target) = target else { return Ok(None) };
@@ -2327,12 +2374,11 @@ impl Engine {
         if result.as_ref().is_err_and(|error| error.is::<ExitChanged>()) {
             self.tcp_prediction.retire(&entry);
         }
-        result.map(|stream| {
+        result.inspect(|stream| {
             if stream.is_some() {
                 trace.stage("tcp_established");
                 trace.close("socket_handoff");
             }
-            stream
         }).inspect_err(|error| {
             trace.error(error);
             trace.close(if error.is::<StunLeaseLost>() {
@@ -2348,13 +2394,7 @@ impl Engine {
         running: &Arc<Running>,
         client: &Client,
         path: ObservedPath,
-        target: SocketAddr,
-        trace: &Trace,
-        state: &Value,
-        collision_deadline: Option<time::Instant>,
-        request: &CancellationToken,
-        warmup: Option<&raw_member::RawMemberObservation>,
-        prewarm_after: Option<std::time::Instant>,
+        RemotePath { target, trace, state, collision_deadline, request, warmup, prewarm_after }: RemotePath<'_>,
     ) -> Result<bool> {
         let network = running.config.read().unwrap().clone();
         let round = trace.round();
@@ -2403,7 +2443,7 @@ impl Engine {
         };
         let operation = async {
             if conwu_core::code::raw_tcp_mode(mode) {
-                let connected = session.reconnect_raw(self, running, &network, &entry, None, collision_deadline,
+                let connected = session.reconnect_raw(MemberPath { engine: self, running, network: &network, entry: &entry }, None, collision_deadline,
                     state[crate::assistance::raw_collision::PORT_HINT_CAPABILITY] == 1).await?;
                 if connected {
                     trace.outer_path(authenticated_outer_path(running));
@@ -2508,7 +2548,7 @@ impl Engine {
             offer_flow_lanes: current.profile.as_ref().is_some_and(|profile| profile.member.slot < peer.slot),
         };
         if let Some(l) = &log { l.trace.stage("mesh_handoff"); l.trace.close("closed_before_mesh_auth"); }
-        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, Some(outbound), None, log, None, None).await });
+        self.tracker.spawn(async move { engine.serve_inner(pipe, mode, endpoint, crate::runtime::IncomingPath { outbound: Some(outbound), nomination: None, punch_log: log, collision: None, raw_bridge: None }).await });
         Ok(())
     }
 }

@@ -20,6 +20,20 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+struct HelperRoute {
+    server: bool,
+    source: SocketAddr,
+    remote: SocketAddr,
+}
+
+struct ListenerContext<'a> {
+    peer_addresses: Option<&'a Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>>,
+    stop: &'a CancellationToken,
+    tracker: &'a TaskTracker,
+    collision: Option<&'a Arc<CollisionListener>>,
+    member: Option<&'a str>,
+}
+
 const BRIDGE_QUEUE: usize = 128;
 const MAX_DATAGRAM: usize = 2048;
 const BRIDGE_RECEIVE_BUFFER: usize = 256 * 1024;
@@ -76,6 +90,7 @@ async fn wait_for_helper(child: &mut Option<Helper>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn round_summary(carrier: &str, data: &Value) -> Option<crate::runtime::Event> {
     round_summary_log(carrier, data).map(|(_, text)| crate::runtime::Event::Log { level: "INFO".into(), text })
 }
@@ -134,15 +149,18 @@ impl PhantunPunchOptions {
     }
 }
 
+type PendingCommands = HashMap<String, oneshot::Sender<io::Result<Option<u64>>>>;
+type HandshakeStages = HashMap<(SocketAddr, &'static str), (i64, Option<u32>)>;
+
 #[derive(Clone)]
 pub struct Control {
     commands: mpsc::Sender<Value>,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<io::Result<Option<u64>>>>>>,
+    pending: Arc<Mutex<PendingCommands>>,
     peers: Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>,
     peer_opened: Arc<tokio::sync::Notify>,
     bridge_socket: std::sync::Weak<UdpSocket>,
     collision_batches: Arc<Mutex<HashMap<uuid::Uuid, CollisionBatch>>>,
-    handshake_stages: Arc<Mutex<HashMap<(SocketAddr, &'static str), (i64, Option<u32>)>>>,
+    handshake_stages: Arc<Mutex<HandshakeStages>>,
     pub source: SocketAddr,
     pub confirms_syn: bool,
     round_summary: bool,
@@ -425,9 +443,7 @@ impl Capture {
 async fn spawn(
     engine: &Engine,
     mode: &str,
-    server: bool,
-    source: SocketAddr,
-    remote: SocketAddr,
+    HelperRoute { server, source, remote }: HelperRoute,
     stun: &[String],
     capture: Capture,
     purpose: &'static str,
@@ -520,8 +536,8 @@ async fn spawn(
     let ready = tokio::time::timeout(startup_timeout, async {
         while let Some(line) = lines.next_line().await? {
             ensure!(line.len() <= 4096, "组件消息过长");
-            if let Some((_, json)) = line.split_once(' ') {
-                if let Ok(v) = serde_json::from_str::<Value>(json) {
+            if let Some((_, json)) = line.split_once(' ')
+                && let Ok(v) = serde_json::from_str::<Value>(json) {
                     if v["event"] == "failed" || v["event"] == "peer-failed" {
                         anyhow::bail!(
                             "承载组件启动失败：{}",
@@ -546,7 +562,6 @@ async fn spawn(
                         return Ok(v);
                     }
                 }
-            }
         }
         anyhow::bail!("组件未报告就绪")
     });
@@ -611,8 +626,8 @@ async fn spawn(
             if line.len() > 4096 {
                 break;
             }
-            if let Some((_, body)) = line.split_once(' ') {
-                if let Ok(v) = serde_json::from_str::<Value>(body) {
+            if let Some((_, body)) = line.split_once(' ')
+                && let Ok(v) = serde_json::from_str::<Value>(body) {
                     if v["event"] == "round-summary" {
                         if let Some((subround, text)) = round_summary_log(&carrier, &v) {
                             let batch = batches.lock().unwrap().remove(&subround);
@@ -671,9 +686,9 @@ async fn spawn(
                             },
                         });
                     }
-                    if matches!(v["event"].as_str(), Some("protected" | "syn-sent" | "probe-rejected" | "pair-probe-discarded")) {
-                        if let Some(id) = v["id"].as_str() {
-                            if let Some(reply) = replies.lock().unwrap().remove(id) {
+                    if matches!(v["event"].as_str(), Some("protected" | "syn-sent" | "probe-rejected" | "pair-probe-discarded"))
+                        && let Some(id) = v["id"].as_str()
+                            && let Some(reply) = replies.lock().unwrap().remove(id) {
                                 let result = if v["event"] == "probe-rejected" {
                                     Err(v["errno"].as_i64().and_then(|code| i32::try_from(code).ok())
                                         .map(io::Error::from_raw_os_error)
@@ -681,8 +696,6 @@ async fn spawn(
                                 } else { Ok(v["submittedUs"].as_u64()) };
                                 let _ = reply.send(result);
                             }
-                        }
-                    }
                     if let Some(udp) = v["udp"]
                         .as_str()
                         .and_then(|s| s.parse::<SocketAddr>().ok())
@@ -692,8 +705,8 @@ async fn spawn(
                         if v["event"] == "peer-closed" {
                             peers.remove(&udp);
                         }
-                        if v["event"] == "peer-opened" && peers.len() < 128 {
-                            if let Some(peer) = v["peer"]
+                        if v["event"] == "peer-opened" && peers.len() < 128
+                            && let Some(peer) = v["peer"]
                                 .as_str()
                                 .and_then(|s| s.parse::<SocketAddr>().ok())
                                 .filter(conwu_core::code::valid_endpoint)
@@ -706,10 +719,8 @@ async fn spawn(
                                     stages.insert((peer, "bridge_opened"), (at, None));
                                 }
                             }
-                        }
                     }
                 }
-            }
         }
     });
     let control = server.then(|| Control {
@@ -813,7 +824,7 @@ async fn connect_from(
         source.set_port(port);
     }
     let guard = Firewall::open(mode, false, source, remote)?;
-    let (child, bridge, _) = spawn(engine, mode, false, source, remote, &[], Capture::Exact, purpose, parent).await?;
+    let (child, bridge, _) = spawn(engine, mode, HelperRoute { server: false, source, remote }, &[], Capture::Exact, purpose, parent).await?;
     let socket = match async {
         let socket = bind_bridge().await?;
         socket.connect(bridge).await?;
@@ -857,7 +868,7 @@ impl Ipv6Listener {
         reservation.bind(&source.into())?;
         let firewall = Firewall::open(mode, true, source, target)?;
         let (child, _, control) = spawn(
-            engine, mode, true, source, target, &[], Capture::Exact, "IPv6 网络接收", stop,
+            engine, mode, HelperRoute { server: true, source, remote: target }, &[], Capture::Exact, "IPv6 网络接收", stop,
         ).await?;
         let control = control.context("IPv6 承载组件未提供会话状态")?;
         Ok(Self { socket, child, control, _firewall: firewall, _reservation: reservation })
@@ -870,8 +881,7 @@ impl Ipv6Listener {
     pub(crate) async fn serve(self, engine: &Arc<Engine>, mode: &str, stop: &CancellationToken) {
         let Self { socket, child, control, _firewall, _reservation } = self;
         let mut child = Some(child);
-        serve_listener(engine, mode, socket, &mut child, Some(&control.peers), stop,
-            &engine.tracker, None, None).await;
+        serve_listener(engine, mode, socket, &mut child, ListenerContext { peer_addresses: Some(&control.peers), stop, tracker: &engine.tracker, collision: None, member: None }).await;
         stop.cancel();
         if let Some(child) = child {
             child.finish().await;
@@ -1034,8 +1044,7 @@ impl CandidateReceiver {
             let _finished = worker_finished.drop_guard();
             let _firewall = firewall;
             let bridges = TaskTracker::new();
-            let listen = serve_listener(&server, &mode, socket, &mut child, Some(&peers), &worker_stop,
-                &bridges, collision_listener.as_ref(), member.as_deref());
+            let listen = serve_listener(&server, &mode, socket, &mut child, ListenerContext { peer_addresses: Some(&peers), stop: &worker_stop, tracker: &bridges, collision: collision_listener.as_ref(), member: member.as_deref() });
             let winner_closed = async {
                 if let Some(collision) = &collision_listener {
                     collision.claimed().await.cancelled().await;
@@ -1083,7 +1092,7 @@ impl ClientObservation {
         ensure!(crate::discovery::local_route(peer)? == self.local.ip(), "主机与 TCP STUN 使用不同的本机出口");
         let socket = bind_bridge().await?;
         let (child, _, control) = spawn(
-            engine, "mimic", true, self.local, socket.local_addr()?, &[self.observer.to_string()],
+            engine, "mimic", HelperRoute { server: true, source: self.local, remote: socket.local_addr()? }, &[self.observer.to_string()],
             Capture::Peer(ip), "首次配对多候选", &engine.cancel,
         ).await?;
         let control = control.context("Mimic 多候选控制不可用")?;
@@ -1146,7 +1155,7 @@ impl ClientObservation {
         let peer_scope = capture.peer_scope();
         let guard = Firewall::open_for_scope(mode, true, self.local, peer, peer_scope, capture.peer_port())?;
         if capture.peer_port().is_none() { guard.protect(self.local, self.observer)?; }
-        let (child, _, control) = spawn(engine, mode, true, self.local, socket.local_addr()?,
+        let (child, _, control) = spawn(engine, mode, HelperRoute { server: true, source: self.local, remote: socket.local_addr()? },
             &[self.observer.to_string()], capture, "同源配对接收器", &engine.cancel).await?;
         Ok(CandidateReceiver { socket, control: control.context("同源接收器缺少控制句柄")?,
             peer_scope, child: Some(child), guard: Some(guard) })
@@ -1230,7 +1239,7 @@ impl ClientObservation {
         parent: &CancellationToken,
     ) -> Result<Pipe> {
         let (child, bridge, _) = spawn(
-            engine, mode, false, self.local, remote, &[self.observer.to_string()],
+            engine, mode, HelperRoute { server: false, source: self.local, remote }, &[self.observer.to_string()],
             capture, "首次配对", parent,
         ).await?;
         let socket = bind_bridge().await?;
@@ -1248,6 +1257,7 @@ pub(crate) async fn bind_bridge() -> Result<Arc<UdpSocket>> {
     Ok(Arc::new(socket))
 }
 
+#[cfg(test)]
 pub(crate) fn udp_pipe(
     socket: Arc<UdpSocket>,
     parent: &CancellationToken,
@@ -1374,7 +1384,7 @@ pub async fn listen(
     };
     let guard = Firewall::open(mode, true, source, target)?;
     let (helper, _, control) = spawn(
-        engine, mode, true, source, target, if autonomous { stun } else { &[] },
+        engine, mode, HelperRoute { server: true, source, remote: target }, if autonomous { stun } else { &[] },
         Capture::Exact, "网络接收", &stop,
     ).await?;
     let mut child = Some(helper);
@@ -1398,8 +1408,7 @@ pub async fn listen(
     tracker.spawn(async move {
         let _finished = finished.drop_guard();
         let guard = guard;
-        serve_listener(&engine, &key.0, socket, &mut child, peer_addresses.as_ref(), &stop,
-            &engine.tracker, None, None).await;
+        serve_listener(&engine, &key.0, socket, &mut child, ListenerContext { peer_addresses: peer_addresses.as_ref(), stop: &stop, tracker: &engine.tracker, collision: None, member: None }).await;
         stop.cancel();
         if let Some(child) = child {
             child.finish().await;
@@ -1421,11 +1430,7 @@ async fn serve_listener(
     mode: &str,
     socket: Arc<UdpSocket>,
     child: &mut Option<Helper>,
-    peer_addresses: Option<&Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>>,
-    stop: &CancellationToken,
-    tracker: &TaskTracker,
-    collision: Option<&Arc<CollisionListener>>,
-    member: Option<&str>,
+    ListenerContext { peer_addresses, stop, tracker, collision, member }: ListenerContext<'_>,
 ) {
     let mut peers = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
     let mut buffer = [0; MAX_DATAGRAM + 1];
@@ -1519,7 +1524,7 @@ pub(crate) async fn open_collision_opener(
     let capture = Capture::RemoteEndpoint(peer);
     let guard = Firewall::open_for_scope(mode, true, local, peer.into(), capture.peer_scope(), capture.peer_port())?;
     let (child, _, control) = spawn(
-        engine, mode, true, local, socket.local_addr()?, &[observer.to_string()],
+        engine, mode, HelperRoute { server: true, source: local, remote: socket.local_addr()? }, &[observer.to_string()],
         capture, "一维碰撞开洞接收器", &engine.cancel,
     ).await?;
     Ok(CandidateReceiver {
@@ -1665,7 +1670,7 @@ impl Firewall {
             }
             rule.push("drop".into());
             run("nft", &rule.iter().map(String::as_str).collect::<Vec<_>>())?;
-            return Ok(firewall);
+            Ok(firewall)
         }
         #[cfg(windows)]
         {

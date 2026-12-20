@@ -328,8 +328,7 @@ async fn ready() -> Result<()> {
     loop {
         if let Ok(reply) =
             crate::control::call(&cli::default_data(), &json!({"method":"status"})).await
-        {
-            if (reply["status"]["deviceSettings"]["coordinator"]["enabled"] != true
+            && (reply["status"]["deviceSettings"]["coordinator"]["enabled"] != true
                 || reply["status"]["coordinator"]["running"] == true)
                 && reply["status"]["networks"].as_array().is_some_and(|rows| {
                     rows.iter().all(|n| {
@@ -341,7 +340,6 @@ async fn ready() -> Result<()> {
             {
                 return Ok(());
             }
-        }
         ensure!(
             Instant::now() < deadline,
             "安装后的后台或虚拟网卡未就绪，触发MSI回退"

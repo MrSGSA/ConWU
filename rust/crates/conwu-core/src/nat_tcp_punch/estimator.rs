@@ -659,7 +659,7 @@ pub fn discontinuous_bracket(domain: PortDomain, observation: MappingObservation
     // phase agreement (including learned residuals) and a bounded tick span.
     domain.short_arc_diff(tail, observation.p1).abs() > limit
         && anchor_gap(domain, observation, beta, tail).abs() > limit
-        && !bracket_stride_span(domain, observation, regime).is_some_and(|ticks| ticks <= HISTORY_SIZE)
+        && bracket_stride_span(domain, observation, regime).is_none_or(|ticks| ticks > HISTORY_SIZE)
 }
 
 fn bracket_candidates(

@@ -9,6 +9,24 @@ use conwu_core::{code::raw_tcp_mode, pairing::{Request, Ticket}};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+struct CollisionAttempt<'a> {
+    plan: &'a raw_collision::Plan,
+    peer_hint: Option<&'a PortHint>,
+    entry: &'a CachedEgress,
+    backoff: &'a Arc<crate::collision_feedback::Backoff>,
+    lease: &'a CollisionLease,
+    round_deadline: time::Instant,
+}
+
+struct SenderAttempt<'a> {
+    entry: &'a CachedEgress,
+    estimate: Option<&'a Estimate>,
+    plan: &'a SenderPlan,
+    burst: bool,
+    dual: bool,
+    attempt: usize,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Participant<'a> {
     Host(&'a str),
@@ -61,28 +79,25 @@ fn collision_capable(mode: &str, state: &Value, locally_disabled: bool) -> bool 
 impl Engine {
     pub(super) async fn raw_first_pair_host(
         self: &Arc<Self>, id: &str, mode: &str, path: ObservedPath,
-        observation: &tokio::sync::Mutex<Option<TcpObservation>>, client: &Client,
-        state: &Value, round: Uuid, peer: SocketAddr, stun_servers: &[String], stop: &CancellationToken,
+        observation: &tokio::sync::Mutex<Option<TcpObservation>>, PairRound { client, state, round, peer, stun_servers, stop }: PairRound<'_>,
     ) -> Result<()> {
-        self.raw_first_pair(Participant::Host(id), mode, path, observation, client, state, round, peer, stun_servers, stop).await?;
+        self.raw_first_pair(Participant::Host(id), mode, path, observation, PairRound { client, state, round, peer, stun_servers, stop }).await?;
         Ok(())
     }
 
     pub(in crate::runtime) async fn raw_first_pair_guest(
-        self: &Arc<Self>, id: &str, observed: &ClientObservation, request: &Request, client: &Client,
-        state: &Value, round: Uuid, peer: SocketAddr, stun_servers: &[String], stop: &CancellationToken,
+        self: &Arc<Self>, id: &str, observed: &ClientObservation, request: &Request, PairRound { client, state, round, peer, stun_servers, stop }: PairRound<'_>,
     ) -> Result<Selected> {
         let mode = state["Mode"].as_str().context("配对承载缺失")?;
         let path = ObservedPath::new(observed.local, observed.mapped, observed.observer)
             .context("原始承载首配缺少 IPv4 同源观察")?;
         self.raw_first_pair(Participant::Guest(id, observed, request), mode, path, observed.tcp_observation(),
-            client, state, round, peer, stun_servers, stop).await?.context(FirstContact::NoReply { mode: mode.into(), prediction: true })
+            PairRound { client, state, round, peer, stun_servers, stop }).await?.context(FirstContact::NoReply { mode: mode.into(), prediction: true })
     }
 
     async fn raw_first_pair(
         self: &Arc<Self>, side: Participant<'_>, mode: &str, path: ObservedPath,
-        observation: &tokio::sync::Mutex<Option<TcpObservation>>, client: &Client,
-        state: &Value, round: Uuid, peer: SocketAddr, stun_servers: &[String], stop: &CancellationToken,
+        observation: &tokio::sync::Mutex<Option<TcpObservation>>, PairRound { client, state, round, peer, stun_servers, stop }: PairRound<'_>,
     ) -> Result<Option<Selected>> {
         let guest = matches!(side, Participant::Guest(..));
         let (local_key, peer_key) = if guest { ("GuestEndpoint", "HostEndpoint") } else { ("HostEndpoint", "GuestEndpoint") };
@@ -195,8 +210,7 @@ impl Engine {
                     };
                     if plan.directed {
                         trace.stage("collision_direct_eim_edm");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), &plan,
-                            peer_hint.as_ref(), &entry, &backoff, &collision_lease, round_deadline).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), CollisionAttempt { plan: &plan, peer_hint: peer_hint.as_ref(), entry: &entry, backoff: &backoff, lease: &collision_lease, round_deadline }).await;
                     }
                     if plan.dual_edm {
                         trace.stage("collision_dual_edm_fallback");
@@ -213,11 +227,9 @@ impl Engine {
                     let registered = async { match (side, receiver.as_mut()) {
                         (Participant::Host(id), _) => self.punch_unpaired_round(id, peer, None, round).await.map(|()| None),
                         (Participant::Guest(_, _, request), Some(prepared)) => {
-                            self.join_receiver_candidates(prepared, &trace, &mut None, state,
-                                peer, request, stop, 0, true, async { Ok(vec![peer]) }).await.map(Some)
+                            self.join_receiver_candidates(prepared, &trace, &mut None, crate::runtime::ReceiverRequest { state, registered: peer, request, stop }, (0, true), async { Ok(vec![peer]) }).await.map(Some)
                         }
-                        (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, state, peer,
-                            vec![peer], request, stop, &trace, 0).await.map(Some),
+                        (Participant::Guest(_, observed, request), None) => self.join_raw_candidates(observed, mode, crate::runtime::ReceiverRequest {state, registered:peer, request, stop}, vec![peer], (&trace, 0)).await.map(Some),
                     }};
                     let registered = time::timeout_at(prediction_deadline, registered).await
                         .unwrap_or_else(|_| Err(RawRoundExpired.into()));
@@ -225,8 +237,7 @@ impl Engine {
                     let fallback = registered.is_err() || collision_sync && matches!(&registered, Ok(None));
                     if fallback && let Some(plan) = &collision_plan && !stop.is_cancelled() {
                         trace.stage("collision_fallback_after_registered");
-                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan,
-                            peer_hint.as_ref(), &entry, &backoff, &collision_lease, round_deadline).await;
+                        return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), CollisionAttempt { plan, peer_hint: peer_hint.as_ref(), entry: &entry, backoff: &backoff, lease: &collision_lease, round_deadline }).await;
                     }
                     if registered.is_err() && trace.random_rechecked() && !stop.is_cancelled() {
                         trace.stage("ipv4_no_reliable_model");
@@ -261,9 +272,7 @@ impl Engine {
                         let scoped = if let DualAttempt::Burst(target) = &dual {
                             Some(Session { target: *target, ..session.clone() })
                         } else { None };
-                        scoped.as_ref().unwrap_or(&session).first_pair_attempt(self, side, state, mode, &entry,
-                            estimate.as_ref(), &plan, burst, !matches!(&dual, DualAttempt::Normal),
-                            attempt, receiver.as_mut()).await
+                        scoped.as_ref().unwrap_or(&session).first_pair_attempt(self, side, state, mode, SenderAttempt { entry: &entry, estimate: estimate.as_ref(), plan: &plan, burst, dual: !matches!(&dual, DualAttempt::Normal), attempt }, receiver.as_mut()).await
                     };
                     match time::timeout_at(deadline, step).await {
                         Ok(Ok(Some(joined))) => return Ok(Some((joined, None))),
@@ -278,8 +287,7 @@ impl Engine {
                 }
                 if let Some(plan) = &collision_plan && !stop.is_cancelled() {
                     trace.stage("collision_fallback_after_prediction");
-                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), plan,
-                        peer_hint.as_ref(), &entry, &backoff, &collision_lease, round_deadline).await;
+                    return self.run_raw_first_pair_collision(side, mode, &session, receiver.as_mut(), CollisionAttempt { plan, peer_hint: peer_hint.as_ref(), entry: &entry, backoff: &backoff, lease: &collision_lease, round_deadline }).await;
                 }
                 if deferred != 0 && deferred == plan.senders.len() {
                     trace.stop_dual_prediction();
@@ -334,18 +342,13 @@ impl Engine {
         mode: &str,
         session: &Session<'_>,
         mut receiver: Option<&mut CandidateReceiver>,
-        plan: &raw_collision::Plan,
-        peer_hint: Option<&PortHint>,
-        entry: &CachedEgress,
-        backoff: &Arc<crate::collision_feedback::Backoff>,
-        lease: &CollisionLease,
-        round_deadline: time::Instant,
+        CollisionAttempt { plan, peer_hint, entry, backoff, lease, round_deadline }: CollisionAttempt<'_>,
     ) -> Result<Option<Selected>> {
         use raw_collision::{Completion, OpeningRole, Reason, Settlement, StartTime};
 
         enum Carrier {
             Sprayer(crate::raw::Control),
-            Opener(CandidateReceiver),
+            Opener(Box<CandidateReceiver>),
         }
         let Signal::Room { state, slot, .. } = session.signal else {
             anyhow::bail!("首配碰撞需要协调房间");
@@ -377,7 +380,7 @@ impl Engine {
             } else {
                 let opener = crate::raw::open_collision_opener(self, mode, path.local.into(), target, path.observer.into()).await?;
                 ensure!(opener.control.supports_multi_source_port(), "{mode} 承载组件不支持多源口碰撞");
-                Carrier::Opener(opener)
+                Carrier::Opener(Box::new(opener))
             };
             let start = if synchronized {
                 trace.stage("collision_wait_peer");
@@ -435,7 +438,7 @@ impl Engine {
                     Participant::Guest(_, _, request) => {
                         let prepared = receiver.as_deref_mut().context("从机缺少同源碰撞接收器")?;
                         let deadline = subround_end();
-                        if let Some(joined) = self.await_collision_guest_bridge(prepared, *target.ip(), state, request, &mut tried_bridges, deadline, stop).await? {
+                        if let Some(joined) = self.await_collision_guest_bridge(prepared, *target.ip(), state, request, &mut tried_bridges, (deadline, stop)).await? {
                             feedback.connected();
                             trace.stage("collision_ticket_handoff");
                             trace.close("ticket_handoff");
@@ -470,7 +473,7 @@ impl Engine {
                         trace.collision_worker(idx, sub_round, false, queued);
                         let deadline = subround_end();
                         let mut opener_tried = std::collections::HashSet::new();
-                        let found = self.await_collision_guest_bridge(&mut opener, *target.ip(), state, request, &mut opener_tried, deadline, stop).await?;
+                        let found = self.await_collision_guest_bridge(&mut opener, *target.ip(), state, request, &mut opener_tried, (deadline, stop)).await?;
                         if let Some(joined) = found {
                             feedback.connected();
                             trace.stage("collision_ticket_handoff");
@@ -530,8 +533,7 @@ impl Engine {
         state: &Value,
         request: &Request,
         tried: &mut std::collections::HashSet<SocketAddr>,
-        deadline: time::Instant,
-        stop: &CancellationToken,
+        (deadline, stop): (time::Instant, &CancellationToken),
     ) -> Result<Option<Joined>> {
         loop {
             if let Some((bridge, peer_addr)) = receiver.bridges().into_iter().find_map(|bridge| {
@@ -655,7 +657,7 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
         });
         let deadline = time::Instant::now() + raw_collision::ACTIVE_WINDOW;
         let (pipe, ticket, peer) = guest.engine.await_collision_guest_bridge(&mut sprayer, Ipv4Addr::new(198, 51, 100, 1),
-            &state, &request, &mut Default::default(), deadline, &probe_stop).await?.context("碰撞未交接票据")?;
+            &state, &request, &mut Default::default(), (deadline, &probe_stop)).await?.context("碰撞未交接票据")?;
         assert_eq!(peer, host_endpoint);
         let winner = listener.claimed().await;
         // The host coordinator probe can end as soon as the ticket is in place.
@@ -684,7 +686,8 @@ async fn second_collision_bridge_delivers_approval_after_ten_seconds_and_lost_po
         let install = async {
             loop {
                 let Some(event) = events.recv().await else { anyhow::bail!("加入端未交付网络配置"); };
-                let Event::Joined { id, profile, settings, installed, reply, .. } = event else { continue; };
+                let Event::Joined(joined) = event else { continue };
+                let crate::runtime::JoinedNetwork { id, profile, settings, installed, reply, .. } = *joined;
                 assert_eq!(id, guest_id);
                 assert_eq!(profile.pair.mode, mode);
                 assert_eq!(settings.path_selection, format!("{mode}-only"));
@@ -743,7 +746,7 @@ impl Session<'_> {
 
     async fn first_pair_attempt(
         &self, engine: &Arc<Engine>, side: Participant<'_>, state: &Value, mode: &str,
-        entry: &CachedEgress, estimate: Option<&Estimate>, plan: &SenderPlan, burst: bool, dual: bool, attempt: usize,
+        SenderAttempt { entry, estimate, plan, burst, dual, attempt }: SenderAttempt<'_>,
         receiver: Option<&mut CandidateReceiver>,
     ) -> Result<Option<Joined>> {
         let peer = SocketAddr::V4(self.target);
@@ -800,11 +803,11 @@ impl Session<'_> {
             Participant::Guest(_, observed, request) => {
                 let selected = if let Some(prepared) = receiver {
                     let mut lease = None; // The enclosing StunLease::during owns the observation.
-                    engine.join_receiver_candidates(prepared, trace, &mut lease, state, peer, request, self.stop,
-                        attempt, punch_targets, async { Ok(targets) }).await?
+                    engine.join_receiver_candidates(prepared, trace, &mut lease, crate::runtime::ReceiverRequest { state, registered: peer, request, stop: self.stop },
+                        (attempt, punch_targets), async { Ok(targets) }).await?
                 } else {
-                    engine.join_raw_candidates(observed, mode, state, peer, targets, request, self.stop,
-                        trace, attempt).await?
+                    engine.join_raw_candidates(observed, mode, crate::runtime::ReceiverRequest {state, registered:peer, request, stop:self.stop}, targets,
+                        (trace, attempt)).await?
                 };
                 trace.outer_path(OuterPath::read(selected.2));
                 trace.close("ticket_handoff");

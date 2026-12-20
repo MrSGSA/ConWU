@@ -553,14 +553,13 @@ pub async fn refresh_or_observe_tcp(
     {
         return Ok(observed);
     }
-    if let Some(mut old) = previous.filter(|o| o.local.port() == port) {
-        if let Ok(Ok(mapped)) =
+    if let Some(mut old) = previous.filter(|o| o.local.port() == port)
+        && let Ok(Ok(mapped)) =
             tokio::time::timeout(stun_lease::BINDING_TIMEOUT, stun_tcp(&mut old.stream)).await
         {
             old.mapped = mapped;
             return Ok(old);
         }
-    }
     observe_tcp(port, servers, engine, mode).await
 }
 
@@ -670,6 +669,7 @@ async fn observe_tcp_bound(
 }
 
 /// Capture and its firewall exception are bound to this exact pair of endpoints.
+#[cfg(test)]
 pub(crate) async fn renew_native_observation(
     lease: &mut Option<TcpObservation>,
     local: SocketAddr,
@@ -1071,7 +1071,7 @@ pub async fn stun_tcp(stream: &mut TcpStream) -> Result<SocketAddr> {
     let mut header = [0; 20];
     stream.read_exact(&mut header).await?;
     let size = u16::from_be_bytes(header[2..4].try_into()?) as usize;
-    ensure!(size <= 4096 && size % 4 == 0, "invalid STUN framing");
+    ensure!(size <= 4096 && size.is_multiple_of(4), "invalid STUN framing");
     let mut bytes = header.to_vec();
     bytes.resize(20 + size, 0);
     stream.read_exact(&mut bytes[20..]).await?;
@@ -1086,7 +1086,7 @@ pub fn parse_stun(reply: &[u8], request: &[u8]) -> Result<SocketAddr> {
     while at + 4 <= reply.len() {
         let kind = u16::from_be_bytes(reply[at..at + 2].try_into()?);
         let size = u16::from_be_bytes(reply[at + 2..at + 4].try_into()?) as usize;
-        let next = at + 4 + (size + 3) / 4 * 4;
+        let next = at + 4 + size.div_ceil(4) * 4;
         ensure!(next <= reply.len(), "truncated STUN attribute");
         let data = &reply[at + 4..at + 4 + size];
         if matches!(kind, 1 | 0x20)

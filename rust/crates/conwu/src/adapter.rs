@@ -24,16 +24,21 @@ pub trait Adapter: Send + Sync {
     }
 }
 pub struct Memory {
+    #[cfg(test)]
+    pub(crate) fail_next_read: std::sync::atomic::AtomicBool,
     outgoing: Mutex<VecDeque<Vec<u8>>>,
     incoming: Mutex<VecDeque<Vec<u8>>>,
 }
 impl Memory {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            fail_next_read: Default::default(),
             outgoing: Mutex::new(VecDeque::new()),
             incoming: Mutex::new(VecDeque::new()),
         })
     }
+    #[cfg(any(test, feature = "lab-api"))]
     pub fn inject(&self, packet: Vec<u8>) -> Result<()> {
         ensure!(packet.len() <= 1280, "lab packet exceeds MTU");
         let mut q = self.outgoing.lock().unwrap();
@@ -41,6 +46,7 @@ impl Memory {
         q.push_back(packet);
         Ok(())
     }
+    #[cfg(any(test, feature = "lab-api"))]
     pub fn drain(&self) -> Vec<Vec<u8>> {
         let mut q = self.incoming.lock().unwrap();
         let count = q.len().min(100);
@@ -49,6 +55,13 @@ impl Memory {
 }
 impl Adapter for Memory {
     fn read(&self) -> Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        if self
+            .fail_next_read
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            anyhow::bail!("simulated network interface transition");
+        }
         Ok(self.outgoing.lock().unwrap().pop_front())
     }
     fn write(&self, p: &[u8]) -> Result<bool> {
@@ -74,13 +87,13 @@ pub fn open(
     #[cfg(target_os = "linux")]
     {
         let _ = (components, cancel, legacy, events);
-        return Ok(Arc::new(linux::Tun::open(network, ip)?));
+        Ok(Arc::new(linux::Tun::open(network, ip)?))
     }
     #[cfg(windows)]
     {
-        return Ok(Arc::new(windows::Wintun::open(
+        Ok(Arc::new(windows::Wintun::open(
             network, ip, components, cancel, legacy, events,
-        )?));
+        )?))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     anyhow::bail!("this experimental desktop backend supports Windows and Linux")
@@ -179,12 +192,25 @@ mod windows {
     }
     #[link(name = "iphlpapi")]
     unsafe extern "system" {
+        fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToAlias(luid: *const u64, alias: *mut u16, length: usize) -> u32;
         fn ConvertInterfaceLuidToGuid(luid: *const u64, guid: *mut AdapterGuid) -> u32;
         fn ConvertInterfaceGuidToLuid(guid: *const AdapterGuid, luid: *mut u64) -> u32;
     }
     #[link(name = "cfgmgr32")]
     unsafe extern "system" {
         fn CM_Locate_DevNodeW(dev_inst: *mut u32, id: *const u16, flags: u32) -> u32;
+    }
+    // Prefer the already verified journal identity, including pre-M1 names.
+    // New networks have a stable ID even if first creation needs a retry.
+    fn adapter_identity(network: &str, saved: Option<uuid::Uuid>) -> uuid::Uuid {
+        saved.unwrap_or_else(|| {
+            let digest = conwu_core::crypto::hash(format!("ConWU-Wintun/v1/{network}").as_bytes());
+            let mut bytes: [u8; 16] = digest[..16].try_into().unwrap();
+            bytes[6] = (bytes[6] & 0x0f) | 0x80;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            uuid::Uuid::from_bytes(bytes)
+        })
     }
     fn device_present(id: uuid::Uuid) -> Result<bool> {
         const CM_LOCATE_DEVNODE_NORMAL: u32 = 0;
@@ -388,8 +414,10 @@ mod windows {
             if unsafe { ConvertInterfaceGuidToLuid(&guid, &mut luid) } != 0 {
                 continue;
             }
-            let mut row = MIB_IF_ROW2::default();
-            row.InterfaceLuid = NET_LUID_LH { Value: luid };
+            let mut row = MIB_IF_ROW2 {
+                InterfaceLuid: NET_LUID_LH { Value: luid },
+                ..Default::default()
+            };
             ensure!(
                 unsafe { GetIfEntry2(&mut row) } == 0,
                 "无法复核本网络已关闭的接口"
@@ -488,6 +516,7 @@ mod windows {
                 }
                 let journal = owner.checked_file("generation.json")?;
                 let mut history = Vec::new();
+                let mut saved = None;
                 if journal.is_file() {
                     ensure!(
                         std::fs::metadata(&journal)?.len() <= 65536,
@@ -498,6 +527,8 @@ mod windows {
                     let id = uuid::Uuid::parse_str(
                         previous["id"].as_str().context("虚拟网卡代次记录无效")?,
                     )?;
+                    ensure!(!id.is_nil(), "虚拟网卡标识无效");
+                    saved = Some(id);
                     if let Some(prior) = previous.get("history") {
                         history = serde_json::from_value::<Vec<uuid::Uuid>>(prior.clone())?;
                         ensure!(
@@ -533,18 +564,22 @@ mod windows {
                 }
                 let (ignored, retained, legacy_retained) =
                     verified_orphans(network, &history, legacy.as_ref())?;
-                if let Some(legacy) = legacy.as_ref() {
-                    if !ignored.is_empty() || legacy.failed_create() {
-                        settle_legacy(legacy.closed_at(), cancel)?;
-                    }
+                if let Some(legacy) = legacy.as_ref()
+                    && (!ignored.is_empty() || legacy.failed_create())
+                {
+                    settle_legacy(legacy.closed_at(), cancel)?;
                 }
                 let warnings = crate::routes::inspect(ip, &ignored)?;
                 history = retained;
-                // A removed GUID can remain cached as Up in IP Helper. Follow
-                // the original generation journal and never recreate that GUID.
-                // The old PnP instances have been checked and any stale IP
-                // Helper rows have been attributed by GUID, LUID and alias.
-                // Retry only when the driver reports a device-class transition.
+                // A stale IP Helper row must still pass attribution above.
+                // Never work around a busy device by minting another suffix.
+                let id = adapter_identity(network, saved);
+                history.retain(|g| *g != id);
+                ensure!(!device_present(id)?, "同标识虚拟网卡仍存在，未接管该设备");
+                let name = legacy
+                    .as_ref()
+                    .map(|l| l.name(id))
+                    .unwrap_or_else(|| format!("ConWU-{}-{}", &network[..8], id.simple()));
                 let mut retries = 0;
                 let log_create = |level: &str, result: &str, retries, detail: String| {
                     let _ = events.try_send(crate::runtime::Event::Log {
@@ -554,7 +589,14 @@ mod windows {
                 };
                 let (adapter, expected, generation) = loop {
                     ensure!(!cancel.is_cancelled(), "虚拟网卡准备已取消");
-                    let id = uuid::Uuid::new_v4();
+                    // Wintun may silently append a numeric suffix to a busy
+                    // alias. Reject it before creation, and verify it again
+                    // after the call to cover a concurrent alias change.
+                    let mut existing = 0;
+                    ensure!(
+                        ConvertInterfaceAliasToLuid(wide(&name).as_ptr(), &mut existing) != 0,
+                        "固定网卡名称仍被占用，未创建带后缀的适配器"
+                    );
                     let (data1, data2, data3, data4) = id.as_fields();
                     let expected = AdapterGuid {
                         data1,
@@ -562,10 +604,6 @@ mod windows {
                         data3,
                         data4: *data4,
                     };
-                    let name = legacy
-                        .as_ref()
-                        .map(|l| l.name(id))
-                        .unwrap_or_else(|| format!("ConWU-{}-{}", &network[..8], id.simple()));
                     let mut generation = serde_json::json!({"network":network,"id":id,"name":name,"closed":false,"closedAt":0,"failedCreate":false,"history":history});
                     owner.write("generation.json", &serde_json::to_vec(&generation)?, true)?;
                     if let Some(legacy) = legacy.as_mut() {
@@ -610,9 +648,6 @@ mod windows {
                         return Err(error);
                     }
                     retries += 1;
-                    if !history.contains(&id) {
-                        history.push(id);
-                    }
                 };
                 let mut luid = 0u64;
                 get_luid(adapter, &mut luid);
@@ -622,7 +657,13 @@ mod windows {
                     data3: 0,
                     data4: [0; 8],
                 };
-                if ConvertInterfaceLuidToGuid(&luid, &mut actual) != 0 || actual != expected {
+                let mut alias = [0u16; 257];
+                if luid == 0
+                    || ConvertInterfaceLuidToGuid(&luid, &mut actual) != 0
+                    || actual != expected
+                    || ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) != 0
+                    || !alias.starts_with(&wide(&name))
+                {
                     close(adapter);
                     anyhow::bail!("同名虚拟网卡不属于本网络，未接管该设备");
                 }
@@ -735,11 +776,24 @@ mod windows {
             if let Ok(bytes) = serde_json::to_vec(&self.generation) {
                 let _ = self.owner.write("generation.json", &bytes, false);
             }
-            if let Some(legacy) = self.legacy.as_mut() {
-                if let Err(error) = legacy.closed(false) {
-                    tracing::warn!("保存兼容网卡关闭记录失败：{error}");
-                }
+            if let Some(legacy) = self.legacy.as_mut()
+                && let Err(error) = legacy.closed(false)
+            {
+                tracing::warn!("保存兼容网卡关闭记录失败：{error}");
             }
+        }
+    }
+
+    #[test]
+    fn adapter_identity_survives_retries_and_preserves_existing_journal() {
+        let a = "11".repeat(16);
+        let b = "12".repeat(16);
+        let first = adapter_identity(&a, None);
+        assert_ne!(first, adapter_identity(&b, None));
+        let old = uuid::Uuid::new_v4();
+        for _ in 0..1024 {
+            assert_eq!(first, adapter_identity(&a, None));
+            assert_eq!(old, adapter_identity(&a, Some(old)));
         }
     }
 

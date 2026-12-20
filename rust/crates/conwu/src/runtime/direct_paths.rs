@@ -133,10 +133,8 @@ impl Engine {
     pub(super) async fn pair_direct_paths(
         &self,
         mode: &str,
-        state: &Value,
-        paths: &DirectPaths,
-        tiers: DialTiers,
-        public: Vec<(SocketAddr, SocketAddr)>,
+        (state, paths): (&Value, &DirectPaths),
+        (tiers, public): (DialTiers, Vec<(SocketAddr, SocketAddr)>),
         request: &Request,
         stop: &CancellationToken,
         attempted: &[std::sync::atomic::AtomicUsize; 3],

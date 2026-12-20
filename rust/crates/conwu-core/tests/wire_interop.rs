@@ -130,7 +130,7 @@ fn legacy_crypto_and_wire_compatibility() {
     guest.validate().unwrap();
     let shared = owner.shared_key(&guest.member).unwrap();
     assert_eq!(
-        hex::encode_upper(&*shared),
+        hex::encode_upper(*shared),
         fixture["shared"].as_str().unwrap()
     );
     let mut native = Profile::create("tcp").unwrap();
@@ -197,7 +197,7 @@ fn legacy_crypto_and_wire_compatibility() {
     let validated = o.call(json!({"op":"identity-validate","profile":native}));
     assert_eq!(
         validated["shared"].as_str().unwrap(),
-        hex::encode_upper(&*native_guest.shared_key(&native.member).unwrap())
+        hex::encode_upper(*native_guest.shared_key(&native.member).unwrap())
     );
     let room = conwu_core::id();
     let candidate = conwu_core::id();
@@ -214,7 +214,7 @@ fn legacy_crypto_and_wire_compatibility() {
         .unwrap();
     let result=o.call(json!({"op":"pair-derive","publicKey":key.public,"commitment":key.commitment,"room":room,"candidate":candidate,"owner":true}));
     assert_eq!(
-        hex::encode_upper(&*pair_shared),
+        hex::encode_upper(*pair_shared),
         result["shared"].as_str().unwrap()
     );
     assert_eq!(
@@ -232,9 +232,9 @@ fn legacy_crypto_and_wire_compatibility() {
         "oracle approval"
     );
     let cipher = KeyExchange::encrypt(&pair_shared, "Rust approval", &room, &candidate).unwrap();
-    assert_eq!(o.call(json!({"op":"pair-decrypt","shared":hex::encode(&*pair_shared),"cipher":cipher,"room":room,"candidate":candidate}))["text"],"Rust approval");
+    assert_eq!(o.call(json!({"op":"pair-decrypt","shared":hex::encode(*pair_shared),"cipher":cipher,"room":room,"candidate":candidate}))["text"],"Rust approval");
     for round in 0..3 {
-        o.call(json!({"op":"link-new","local":1,"remote":2,"shared":hex::encode(&*shared)}));
+        o.call(json!({"op":"link-new","local":1,"remote":2,"shared":hex::encode(*shared)}));
         let mut rust = Link::new(2, 1, *shared).unwrap();
         let a = o.call(json!({"op":"receive","frame":c::b64(rust.hello().unwrap())}));
         assert!(a["authenticated"].as_bool().unwrap());

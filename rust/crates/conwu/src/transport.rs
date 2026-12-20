@@ -98,6 +98,7 @@ impl Drop for Pipe {
 #[derive(Clone)]
 pub struct TlsIdentity {
     pub server: Arc<ServerConfig>,
+    #[cfg(test)]
     pub pin: String,
     pub certificate_pin: String,
 }
@@ -108,12 +109,12 @@ impl TlsIdentity {
         let cert = rcgen::CertificateParams::new(vec!["projection.conwu".into()])?
             .self_signed(&key)?;
         let der = cert.der().clone();
-        let pin = certificate_pin(&der)?;
+        let _pin = certificate_pin(&der)?;
         let certificate_pin = hex::encode_upper(c::hash(&der));
         let server = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![der], PrivatePkcs8KeyDer::from(key.serialize_der()).into())?;
-        Ok(Self { server: Arc::new(server), pin, certificate_pin })
+        Ok(Self { server: Arc::new(server), #[cfg(test)] pin: _pin, certificate_pin })
     }
 
     pub fn load(store: &crate::store::Store) -> Result<Self> {
@@ -160,7 +161,7 @@ impl TlsIdentity {
             store.write("stream-certificate.der", &der, false)?;
             der
         };
-        let pin = certificate_pin(der.as_ref())?;
+        let _pin = certificate_pin(der.as_ref())?;
         let whole_pin = hex::encode_upper(c::hash(&der));
         let config = ServerConfig::builder()
             .with_no_client_auth()
@@ -170,7 +171,8 @@ impl TlsIdentity {
             )?;
         Ok(Self {
             server: Arc::new(config),
-            pin,
+            #[cfg(test)]
+            pin: _pin,
             certificate_pin: whole_pin,
         })
     }
@@ -401,15 +403,15 @@ pub(crate) fn listener_on(address: SocketAddr) -> Result<TcpListener> {
     socket.listen(80)?;
     Ok(TcpListener::from_std(socket.into())?)
 }
-fn channels(
-    parent: &CancellationToken,
-) -> (
+type PipeChannels = (
     mpsc::Sender<Vec<u8>>,
     mpsc::Receiver<Vec<u8>>,
     mpsc::Sender<Vec<u8>>,
     mpsc::Receiver<Vec<u8>>,
     CancellationToken,
-) {
+);
+
+fn channels(parent: &CancellationToken) -> PipeChannels {
     let (tx, outgoing) = mpsc::channel(128);
     let (incoming, rx) = mpsc::channel(128);
     (tx, outgoing, incoming, rx, parent.child_token())

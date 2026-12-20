@@ -509,12 +509,11 @@ impl Schedule {
             start + remaining <= end,
             Reason::RoundBudgetInsufficient.expired()
         );
-        if request.ack == Some(id) {
-            if row.ack_leads[slot].is_none() {
+        if request.ack == Some(id)
+            && row.ack_leads[slot].is_none() {
                 ensure!(now + arm_lead <= start, Reason::AckDeadline.expired());
                 row.ack_leads[slot] = Some(ack_lead_ms(start, now));
             }
-        }
         let armed = row.armed();
         ensure!(
             now < start || armed && extended && now <= start + response_grace,

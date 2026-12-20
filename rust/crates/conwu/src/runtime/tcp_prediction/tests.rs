@@ -259,8 +259,7 @@ async fn first_pair_burst_guest_keeps_the_bridge_that_returned_the_bound_ticket(
     let request = Request { method: "join".into(), ..Default::default() };
     let stop = CancellationToken::new();
     let mut lease = None;
-    let receive = app.engine.join_receiver_candidates(&mut prepared, &trace, &mut lease, &state, peer,
-        &request, &stop, 0, false, async { Ok(vec![peer]) });
+    let receive = app.engine.join_receiver_candidates(&mut prepared, &trace, &mut lease, crate::runtime::ReceiverRequest { state: &state, registered: peer, request: &request, stop: &stop }, (0, false), async { Ok(vec![peer]) });
     let host = async {
         let mut packet = [0; 2049];
         let (size, remote) = bridge.recv_from(&mut packet).await?;
@@ -318,8 +317,7 @@ async fn first_pair_learns_current_ticket(mode: &str) -> Result<()> {
     let stop = CancellationToken::new();
     let mut lease = None;
     let (release_offer, offer) = oneshot::channel();
-    let receive = app.engine.join_receiver_candidates(&mut prepared, &trace, &mut lease, &state, registered,
-        &request, &stop, 0, false, async { Ok(offer.await?) });
+    let receive = app.engine.join_receiver_candidates(&mut prepared, &trace, &mut lease, crate::runtime::ReceiverRequest { state: &state, registered, request: &request, stop: &stop }, (0, false), async { Ok(offer.await?) });
     let current_candidate = conwu_core::id();
 
     let host = async {
@@ -629,11 +627,13 @@ async fn install_peer(
 pub(in crate::runtime) async fn install_peer_with_listener(
     app: &Arc<crate::backend::App>, profile: Profile, owner: bool, listener_mode: &str,
 ) -> Result<Arc<Running>> {
-    let mut settings = Settings::default();
-    settings.path_selection = format!("{listener_mode}-only");
-    settings.discovery_mode = "direct".into();
-    settings.listen_port = socket_port()?;
-    settings.source_port = socket_port()?;
+    let mut settings = Settings {
+        path_selection: format!("{listener_mode}-only"),
+        discovery_mode: "direct".into(),
+        listen_port: socket_port()?,
+        source_port: socket_port()?,
+        ..Default::default()
+    };
     while settings.source_port == settings.listen_port {
         settings.source_port = socket_port()?;
     }
@@ -1156,8 +1156,8 @@ async fn verify_later_stream_candidate(mode: &str) -> Result<()> {
     };
 
     let (x, y) = tokio::try_join!(
-        client.member(&owner, a.boot, a_path.mapped.into(), true, true, None, true),
-        client.member(&guest, b.boot, b_path.mapped.into(), true, true, None, true),
+        client.member(&owner, a.boot, a_path.mapped.into(), crate::assistance::MemberPoll { wait: true, prediction: true, finished: None, collision: true }),
+        client.member(&guest, b.boot, b_path.mapped.into(), crate::assistance::MemberPoll { wait: true, prediction: true, finished: None, collision: true }),
     )?;
     let (
         crate::assistance::Schedule::Ready(round, delay),
@@ -1346,7 +1346,7 @@ async fn egress_changes_isolate_and_reuse_the_cached_nat_profile() -> Result<()>
         public: Ipv4Addr::new(203, 0, 113, 11),
         interface: 1, gateway: None,
     };
-    let original = cache.entry(first.clone());
+    let original = cache.entry(first);
     *original.profile.lock().await = Some(Estimate {
         preserves_ports: false,
         pools: None,
@@ -1357,10 +1357,10 @@ async fn egress_changes_isolate_and_reuse_the_cached_nat_profile() -> Result<()>
         alternate_domain: None,
         regime: NatRegime::Random,
     });
-    assert!(Arc::ptr_eq(&original, &cache.entry(first.clone())));
+    assert!(Arc::ptr_eq(&original, &cache.entry(first)));
     let moved = cache.entry(Egress {
         interface: 2,
-        ..first.clone()
+        ..first
     });
     assert!(original.retired.is_cancelled());
     assert!(moved.profile.lock().await.is_none());

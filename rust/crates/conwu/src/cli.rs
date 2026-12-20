@@ -37,10 +37,12 @@ pub fn normalize_args(
     args
 }
 pub struct Client {
+    #[cfg(windows)]
     root: PathBuf,
     origin: String,
     secret: Value,
     http: reqwest::Client,
+    #[cfg(windows)]
     ipc: bool,
 }
 impl Client {
@@ -84,10 +86,12 @@ impl Client {
             "非法后台地址"
         );
         Ok(Self {
+            #[cfg(windows)]
             root: root.into(),
             origin,
             secret: info["secret"].clone(),
             http: crate::discovery::http_client()?,
+            #[cfg(windows)]
             ipc: false,
         })
     }
@@ -190,7 +194,7 @@ pub async fn execute(mut args: Vec<String>) -> Result<()> {
         .is_none_or(|s| matches!(s.as_str(), "help" | "--help"))
     {
         println!(
-            "ConWU Windows / Linux\n  run [--data 目录] [--no-open]   运行后台\n  status | web                  查询状态或获取面板地址\n  diagnostics [--round <编号>]    导出打洞诊断 JSON\n  diagnostics --tcp-nat <IPv4:端口> [对照端点 ...]   测量 TCP 映射\n      [--filter <诊断监听端点> <对照回连来源> ...]   测量 TCP 入站过滤\n      [--ecmp]   对两个观测 IP 交替采样\n  config show|apply <JSON>       本机设置\n  profiles                      连接配置列表\n  profile show|export|create|update|copy|assign|apply|delete\n  network list|status|create|join|invite|approve|reject|cancel|leave|withdraw|close|resume|rename|remove\n  network join <配对码> [--coordinator <HTTPS地址>] [--coordinated-only] [--name <名称>]\n  network join-file <文件> [--coordinator <HTTPS地址>] [--coordinated-only]\n  start|stop|retry <网络ID>       启动、暂停或重连\n  update check                  检查官方更新\n  coordinator status|backup|inspect|restore <文件.slcoord> [--confirm-rollback]\n所有管理命令支持 --data 目录。密码通过标准输入提供。"
+            "ConWU Windows / Linux\n  run [--data 目录] [--no-open]   运行后台\n  status | web                  查询状态或获取面板地址\n  conwutun --config <文件>        启动桌面承载\n  nat-probe --help                查询签名 NAT 体检参数\n  nat-connect --help              查询自建协调器组网参数\n  diagnostics [--round <编号>]    导出打洞诊断 JSON\n  diagnostics --tcp-nat <IPv4:端口> [对照端点 ...]   测量 TCP 映射\n      [--filter <诊断监听端点> <对照回连来源> ...]   测量 TCP 入站过滤\n      [--ecmp]   对两个观测 IP 交替采样\n  config show|apply <JSON>       本机设置\n  profiles                      连接配置列表\n  profile show|export|create|update|copy|assign|apply|delete\n  network list|status|create|join|invite|approve|reject|cancel|leave|withdraw|close|resume|rename|remove\n  network join <配对码> [--coordinator <HTTPS地址>] [--coordinated-only] [--name <名称>]\n  network join-file <文件> [--coordinator <HTTPS地址>] [--coordinated-only]\n  start|stop|retry <网络ID>       启动、暂停或重连，stop 可加 --cold 释放网卡\n  update check                  检查官方更新\n  coordinator status|backup|inspect|restore <文件.slcoord> [--confirm-rollback]\n所有管理命令支持 --data 目录。密码通过标准输入提供。"
         );
         return Ok(());
     }
@@ -203,7 +207,7 @@ pub async fn execute(mut args: Vec<String>) -> Result<()> {
     {
         return print(&crate::discovery::tcp_nat::diagnose(observers).await?);
     }
-    if args.get(0).map(String::as_str) == Some("coordinator")
+    if args.first().map(String::as_str) == Some("coordinator")
         && args.get(1).map(String::as_str) == Some("inspect")
     {
         return print(&crate::coordination_store::inspect(Path::new(
@@ -428,10 +432,22 @@ async fn local_mutation_reuses_the_operation_after_partial_responses() -> Result
     let stop = CancellationToken::new();
     let check = async {
         let _shutdown = stop.clone().drop_guard();
-        let client = Client { root: PathBuf::new(), origin: format!("http://{endpoint}"),
-            secret: json!("test"), http: crate::discovery::http_client()?, ipc: false };
-        assert_eq!(client.call_with_retry(json!({"method":"status"})).await?["ok"], true);
-        let result = client.mutate(json!({"method":"network","networkId":"test","network":{"action":"reconnect"}})).await?;
+        let client = Client {
+            #[cfg(windows)]
+            root: PathBuf::new(),
+            origin: format!("http://{endpoint}"),
+            secret: json!("test"),
+            http: crate::discovery::http_client()?,
+            #[cfg(windows)]
+            ipc: false,
+        };
+        assert_eq!(
+            client.call_with_retry(json!({"method":"status"})).await?["ok"],
+            true
+        );
+        let result = client
+            .mutate(json!({"method":"network","networkId":"test","network":{"action":"reconnect"}}))
+            .await?;
         assert_eq!(result["operation"]["completed"], true);
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 6);

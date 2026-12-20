@@ -638,8 +638,8 @@ async fn soap(
     let status = response.status();
     let body = bounded(response).await?;
     if !status.is_success() {
-        if let Ok(doc) = roxmltree::Document::parse(&body) {
-            if let Some(code) = doc
+        if let Ok(doc) = roxmltree::Document::parse(&body)
+            && let Some(code) = doc
                 .descendants()
                 .find(|n| n.tag_name().name() == "UPnPError")
                 .and_then(|n| n.children().find(|c| c.tag_name().name() == "errorCode"))
@@ -648,7 +648,6 @@ async fn soap(
             {
                 return Err(UpnpFault(code).into());
             }
-        }
         anyhow::bail!("UPnP {action} 返回 {status}");
     }
     Ok(body)
@@ -707,11 +706,10 @@ async fn upnp(local: Ipv4Addr, gateway: Ipv4Addr) -> Result<UpnpGateway> {
                 continue;
             }
             for line in std::str::from_utf8(&bytes[..n])?.lines() {
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.eq_ignore_ascii_case("location") {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("location") {
                         return gateway_url(v.trim(), gateway);
                     }
-                }
             }
         }
     })

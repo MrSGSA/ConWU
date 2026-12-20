@@ -133,30 +133,28 @@ pub fn inspect(ip: Ipv4Addr, _: &[u64]) -> Result<Vec<Value>> {
                     if let (Some(address), Some(bits)) = (
                         value["local"].as_str().and_then(|s| s.parse().ok()),
                         value["prefixlen"].as_u64().filter(|b| *b <= 32),
+                    ) && let Some(c) = evaluate(
+                        ip,
+                        address,
+                        bits as u8,
+                        true,
+                        row["ifname"].as_str().unwrap_or("").into(),
                     ) {
-                        if let Some(c) = evaluate(
-                            ip,
-                            address,
-                            bits as u8,
-                            true,
-                            row["ifname"].as_str().unwrap_or("").into(),
-                        ) {
-                            result.push(c);
-                        }
+                        result.push(c);
                     }
                 }
             } else if let Some(dst) = row["dst"].as_str().filter(|s| *s != "default") {
                 let (address, bits) = dst.split_once('/').unwrap_or((dst, "32"));
-                if let (Ok(address), Ok(bits)) = (address.parse(), bits.parse()) {
-                    if let Some(c) = evaluate(
+                if let (Ok(address), Ok(bits)) = (address.parse(), bits.parse())
+                    && let Some(c) = evaluate(
                         ip,
                         address,
                         bits,
                         false,
                         row["dev"].as_str().unwrap_or("").into(),
-                    ) {
-                        result.push(c);
-                    }
+                    )
+                {
+                    result.push(c);
                 }
             }
         }

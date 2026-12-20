@@ -247,16 +247,20 @@ async fn connect_first_time(
     Ok(())
 }
 
+pub(crate) struct PlayerSession {
+    pub(crate) progress: watch::Sender<Stage>,
+    pub(crate) stop: CancellationToken,
+    pub(crate) companion: companion::Route,
+    pub(crate) drops: mpsc::Sender<(Target, companion::DroppedFiles)>,
+}
+
 pub(crate) async fn play(
     program: PathBuf,
     directory: PathBuf,
     target: Target,
     video: ProjectionVideo,
     surface: usize,
-    progress: watch::Sender<Stage>,
-    stop: CancellationToken,
-    companion: companion::Route,
-    drops: mpsc::Sender<(Target, companion::DroppedFiles)>,
+    PlayerSession { progress, stop, companion, drops }: PlayerSession,
 ) -> Result<()> {
     ensure!(program.file_name().is_some_and(|name| name == DESKTOP_PLAYER), "当前安装缺少支持同窗播放的 Projection 组件");
     ensure!(surface_open(surface), "ConWU 桌面播放区已关闭");

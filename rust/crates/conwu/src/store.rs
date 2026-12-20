@@ -164,7 +164,7 @@ impl Store {
             let protected = dpapi(data, true, &[])?;
             let mut bytes = b"CWD1".to_vec();
             bytes.extend_from_slice(&protected);
-            return self.write(name, &bytes, backup);
+            self.write(name, &bytes, backup)
         }
         #[cfg(not(windows))]
         self.write(name, data, backup)

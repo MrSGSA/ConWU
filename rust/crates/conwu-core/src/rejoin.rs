@@ -121,8 +121,8 @@ impl Proof {
             .iter()
             .find(|m| m.slot == self.slot && m.device == self.device);
         let mut current = signing;
-        if current.is_none() {
-            if let Some(h) = history.iter().rev().find(|h| {
+        if current.is_none()
+            && let Some(h) = history.iter().rev().find(|h| {
                 h.network == self.network
                     && h.former.slot == self.slot
                     && h.former.device == self.device
@@ -133,7 +133,6 @@ impl Proof {
                     .find(|m| m.slot == h.current_slot && m.slot != owner.member.slot);
                 signing = Some(&h.former);
             }
-        }
         let Some(current) = current else {
             return Ok(None);
         };

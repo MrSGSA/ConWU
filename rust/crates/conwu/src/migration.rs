@@ -169,8 +169,10 @@ pub fn import(from: &Path, to: &Store) -> Result<Value> {
     let device = read(&profile_file(&from), b"StreamLink-profile-v2")?;
     let mut pkarr_checkpoints = std::collections::BTreeMap::new();
     checkpoints(&from, &mut pkarr_checkpoints)?;
-    let mut db = Database::default();
-    db.device_name = device["DeviceName"].as_str().unwrap_or("ConWU").into();
+    let mut db = Database {
+        device_name: device["DeviceName"].as_str().unwrap_or("ConWU").into(),
+        ..Default::default()
+    };
     c::check_name(&db.device_name)?;
     if let Some(node) = device["NodeSigningPrivate"]
         .as_str()

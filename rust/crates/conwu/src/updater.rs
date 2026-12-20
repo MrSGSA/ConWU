@@ -268,8 +268,8 @@ async fn healthy(root: &Path, version: Option<&str>, service: bool) -> Result<()
                 "更新后的后台服务启动失败"
             );
         }
-        if let Ok(client) = crate::cli::Client::open(root) {
-            if let Ok(reply) = client.call(serde_json::json!({"method":"status"})).await {
+        if let Ok(client) = crate::cli::Client::open(root)
+            && let Ok(reply) = client.call(serde_json::json!({"method":"status"})).await {
                 let status = &reply["status"];
                 if status["serviceReady"] == true
                     && version.is_none_or(|v| status["version"] == v)
@@ -286,7 +286,6 @@ async fn healthy(root: &Path, version: Option<&str>, service: bool) -> Result<()
                     return Ok(());
                 }
             }
-        }
         ensure!(
             tokio::time::Instant::now() < deadline,
             "更新后的后台或虚拟网卡未就绪"

@@ -82,11 +82,16 @@ async fn configuration_capacity_is_recoverable_and_reserves_pending_joins() -> R
     assert_eq!(app.status(id)["selectedNetworkId"], "");
 
     let copied = cmd(&app, copy).await?;
-    let db = app.db.read().unwrap();
-    let saved = db.configurations.iter().find(|c| copied["configurationId"] == c.id).unwrap();
-    assert!(saved.settings == older.configurations[0].settings);
-    assert_eq!(db.configurations.len(), 64);
-    drop(db);
+    {
+        let db = app.db.read().unwrap();
+        let saved = db
+            .configurations
+            .iter()
+            .find(|c| copied["configurationId"] == c.id)
+            .unwrap();
+        assert!(saved.settings == older.configurations[0].settings);
+        assert_eq!(db.configurations.len(), 64);
+    }
     app.engine.shutdown().await?;
     Ok(())
 }
@@ -571,13 +576,15 @@ async fn create_with_entry(
     let listen = listen_reservation.local_addr()?.port();
     let source = port();
     drop(listen_reservation);
-    let mut settings = model::Settings::default();
-    settings.path_selection = format!("{mode}-only");
-    settings.stream_flow_lanes = flows;
-    settings.connection_source = "existing".into();
-    settings.discovery_mode = "existing".into();
-    settings.listen_port = listen;
-    settings.source_port = source;
+    let mut settings = model::Settings {
+        path_selection: format!("{mode}-only"),
+        stream_flow_lanes: flows,
+        connection_source: "existing".into(),
+        discovery_mode: "existing".into(),
+        listen_port: listen,
+        source_port: source,
+        ..Default::default()
+    };
     settings.existing_entries = vec![model::Entry {
         peer_slot: 0,
         source: entry.unwrap_or(SocketAddr::new(local_ip()?, listen)).to_string(),
@@ -1113,8 +1120,10 @@ fn legacy_import_is_read_only_and_does_not_start_networks() -> Result<()> {
     }
     let node = conwu_core::crypto::new_private()?;
     let p = conwu_core::identity::Profile::create_for_device("tcp", &node, None)?;
-    let mut settings = model::Settings::default();
-    settings.path_selection = "tcp-only".into();
+    let mut settings = model::Settings {
+        path_selection: "tcp-only".into(),
+        ..Default::default()
+    };
     ensure!(settings.tcp_stun.len() > 80, "应包含原版完整默认STUN列表");
     settings.existing_entries = vec![model::Entry {
         peer_slot: 0,
@@ -1239,10 +1248,12 @@ async fn removal_cancels_pending_discovery_commit_before_reusing_port() -> Resul
     // transaction while waiting for the network it is removing to stop.
     let (app, mut events) = backend::App::open(store, root.join("components"), true)?;
     let listen = port();
-    let mut settings = model::Settings::default();
-    settings.path_selection = "tcp-only".into();
-    settings.listen_port = listen;
-    settings.source_port = port();
+    let mut settings = model::Settings {
+        path_selection: "tcp-only".into(),
+        listen_port: listen,
+        source_port: port(),
+        ..Default::default()
+    };
     settings.tcp_stun.clear();
     settings.pkarr_gateways.clear();
     settings
@@ -1526,4 +1537,162 @@ fn update_cleanup_cannot_escape_the_owned_directory() -> Result<()> {
     }
     ensure!(std::fs::read(sentinel)? == b"keep", "边界外文件须原样保留");
     Ok(())
+}
+
+#[test]
+fn desktop_transport_preserves_legacy_settings_and_pairing_boundary() -> Result<()> {
+    for mode in ["tcp", "phantun", "mimic"] {
+        let input = json!({"pathSelection":format!("{mode}-only"),"listenPort":43001,
+            "sourcePort":43002,"extraLegacyField":12});
+        let cfg: model::Settings = serde_json::from_value(input)?;
+        cfg.validate()?;
+        assert_eq!(cfg.mode()?, mode);
+        assert!(!cfg.is_ct() && cfg.conwutun.is_none());
+        let saved = json!(cfg);
+        assert_eq!(saved["extraLegacyField"], 12);
+        assert!(saved.get("conwutun").is_none());
+        assert!(cfg == serde_json::from_value(saved)?);
+    }
+    let old: model::Settings = serde_json::from_value(json!({}))?;
+    assert_eq!(old.mode()?, "phantun");
+    assert!(!conwu_core::code::valid_mode("conwutun"));
+    Ok(())
+}
+
+fn desktop_settings() -> Value {
+    json!({"pathSelection":"conwutun-only","conwutun":{
+        "role":"server","probe":true,"credential":"ct-pair.key",
+        "connection":{"mode":"direct","local":"192.0.2.2:30400","peer":"192.0.2.1:30400"}
+    }})
+}
+
+#[test]
+fn desktop_transport_is_typed_and_rejects_unsafe_endpoints() -> Result<()> {
+    let value = desktop_settings();
+    let default: model::Settings = serde_json::from_value(value.clone())?;
+    default.validate()?;
+    assert_eq!(default.mode()?, "conwutun");
+    assert_eq!(json!(default)["conwutun"]["profile"], "d-fast");
+    let check = |v| {
+        serde_json::from_value::<model::Settings>(v)
+            .ok()
+            .is_some_and(|s| s.validate().is_ok())
+    };
+    for mode in ["d-fast", "d-stealth", "t-dual", "udp"] {
+        let mut v = value.clone();
+        v["conwutun"]["profile"] = json!(mode);
+        assert!(check(v));
+    }
+    for (key, bad) in [
+        ("credential", "../ct-pair.key"),
+        ("credential", r"d:\ct-peer.key"),
+        ("profile", "tcp"),
+        ("role", "owner"),
+        ("candidateAuthority", "true"),
+    ] {
+        let mut v = value.clone();
+        v["conwutun"][key] = json!(bad);
+        assert!(!check(v), "{key}={bad}");
+    }
+    for peer in [
+        "1.1.1.1:30400",
+        "192.0.2.1:22",
+        "192.0.2.1:3389",
+        "127.0.0.1:30400",
+        "192.0.2.255:30400",
+        "169.254.169.254:30400",
+        "224.0.0.1:30400",
+        "255.255.255.255:30400",
+        "[::1]:30400",
+        "[fe80::1]:30400",
+        "[fd00:ec2::254]:30400",
+        "[ff02::1]:30400",
+    ] {
+        let mut v = value.clone();
+        let conn = &mut v["conwutun"]["connection"];
+        if peer.starts_with('[') {
+            conn["local"] = json!("[2001:db8:1::1]:30400");
+        }
+        conn["peer"] = json!(peer);
+        assert!(!check(v), "{peer}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_job_lifecycle_validates_edits_before_committing() -> Result<()> {
+    let app = app().await?;
+    let _shutdown = app.engine.cancel.clone().drop_guard();
+    let key = conwutun::direct_auth::Invitation::generate().export_once();
+    app.store.write("ct-pair.key", key.as_bytes(), false)?;
+    let mut spec = desktop_settings();
+    let save = |id: &str, revision: u64, value: &Value| {
+        json!({"method":"configuration","configuration":{
+        "action":"save","name":"独立串流","id":id,"expectedRevision":revision,"settings":value}})
+    };
+    let r = cmd(&app, save("", 0, &spec)).await?;
+    let cid = r["configurationId"].as_str().unwrap();
+    let result = cmd(
+        &app,
+        json!({"method":"network","network":{"action":"create-direct",
+        "configurationId":cid,"name":"独立串流"}}),
+    )
+    .await?;
+    let id = result["status"]["selectedNetworkId"].as_str().unwrap();
+    let action = |kind: &str, cold: bool| {
+        json!({"method":"network","networkId":id,
+        "network":{"action":kind,"cold":cold,"expectedNetwork":id,"confirmReplace":true}})
+    };
+    assert!(app.engine.desktop_pairs.active(id));
+    assert!(app.engine.current(id).is_none());
+    let status = app.status(id);
+    assert_eq!(status["isOwner"], true);
+    assert_eq!(status["totalPeers"], 1);
+    assert_eq!(status["peers"][0]["actualTransport"], "conwutun");
+    assert_eq!(status["peers"][0]["sentBytes"], 0);
+    assert_eq!(status["adapter"]["ready"], false);
+    assert_eq!(
+        status["configurations"][0]["networks"][0]["state"],
+        "applied"
+    );
+    assert!(!status.to_string().contains(key.as_str()));
+    for (field, value) in [("role", "client"), ("credential", "ct-absent.key")] {
+        let mut forged = spec.clone();
+        forged["conwutun"][field] = json!(value);
+        assert!(cmd(&app, save(cid, 1, &forged)).await.is_err());
+        assert_eq!(app.status(id)["configurations"][0]["revision"], 1);
+    }
+    spec["conwutun"]["profile"] = json!("t-dual");
+    cmd(&app, save(cid, 1, &spec)).await?;
+    assert_eq!(app.status(id)["peers"][0]["profile"], "t-dual");
+    assert!(cmd(&app, action("invite", false)).await.is_err());
+    cmd(&app, action("pause-network", false)).await?;
+    assert!(app.engine.desktop_pairs.active(id));
+    assert_eq!(app.status(id)["networkPaused"], true);
+    cmd(&app, action("reconnect", false)).await?;
+    cmd(&app, action("pause-network", true)).await?;
+    assert!(!app.engine.desktop_pairs.active(id));
+    cmd(&app, action("reconnect", false)).await?;
+    cmd(&app, action("forget-network", false)).await?;
+    assert!(!app.engine.desktop_pairs.active(id));
+    assert!(app.db.read().unwrap().networks.is_empty());
+    app.engine.shutdown().await?;
+    std::fs::remove_file(app.store.checked_file("ct-pair.key")?)?;
+    Ok(())
+}
+
+#[test]
+fn cold_stop_requires_a_network_and_never_shuts_down_the_service() {
+    use clap::Parser;
+    assert!(Cli::try_parse_from(["conwu", "stop", "--cold"]).is_err());
+    for (options, release) in [
+        (vec!["stop", "net"], false),
+        (vec!["stop", "net", "--cold"], true),
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("conwu").chain(options)).unwrap();
+        assert!(
+            matches!(cli.command, Some(Command::Stop { network: Some(id), cold,.. })
+            if id=="net" && cold==release)
+        );
+    }
 }

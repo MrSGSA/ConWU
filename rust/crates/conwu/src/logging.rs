@@ -20,15 +20,14 @@ impl Journal {
         store.checked_file("conwu.log.jsonl.previous")?;
         if path.is_file() && std::fs::metadata(&path)?.len() <= 4 * 1024 * 1024 {
             for line in std::fs::read_to_string(&path)?.lines() {
-                if let Ok(mut row) = serde_json::from_str::<Value>(line) {
-                    if let Some(text) = row["text"].as_str() {
+                if let Ok(mut row) = serde_json::from_str::<Value>(line)
+                    && let Some(text) = row["text"].as_str() {
                         row["text"] = json!(redact(text));
                         entries.push_back(row);
                         if entries.len() > 250 {
                             entries.pop_front();
                         }
                     }
-                }
             }
         }
         let file = open(&path)?;
@@ -129,13 +128,12 @@ impl Journal {
             }
             inner.1 = open(&self.path).ok();
         }
-        if let Some(file) = inner.1.as_mut() {
-            if let Ok(mut bytes) = serde_json::to_vec(&row) {
+        if let Some(file) = inner.1.as_mut()
+            && let Ok(mut bytes) = serde_json::to_vec(&row) {
                 bytes.push(b'\n');
                 let _ = file.write_all(&bytes);
                 let _ = file.flush();
             }
-        }
     }
 }
 fn open(path: &std::path::Path) -> Result<File> {

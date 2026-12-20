@@ -127,10 +127,12 @@ impl CollisionListener {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn for_socket(&self, socket: std::net::SocketAddr) -> Self {
         Self { network: self.network.clone(), path: self.path, winner: self.winner.clone(), socket: Some(socket) }
     }
 
+    #[cfg(test)]
     pub(crate) fn selected(&self) -> bool {
         self.winner.borrow().as_ref().is_some_and(|winner| winner.socket == self.socket)
     }

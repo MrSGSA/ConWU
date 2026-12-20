@@ -246,11 +246,10 @@ impl Client {
         }
         let mut records = vec![];
         while let Some(result) = tasks.next().await {
-            if let Ok(r) = result {
-                if r.announcement.mode == mode {
+            if let Ok(r) = result
+                && r.announcement.mode == mode {
                     records.push(r);
                 }
-            }
         }
         records.sort_by_key(|r| r.sequence);
         if let Some(best) = records.last() {

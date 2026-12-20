@@ -66,6 +66,8 @@ pub struct Settings {
     pub certificate_pin: String,
     pub manual_endpoint: String,
     pub path_selection: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conwutun: Option<Box<crate::ct_desktop::Config>>,
     pub listen_port: u16,
     pub source_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,6 +101,7 @@ impl Default for Settings {
             certificate_pin: String::new(),
             manual_endpoint: String::new(),
             path_selection: "phantun-only".into(),
+            conwutun: None,
             listen_port: 44680,
             source_port: 44691,
             local_port_range: None,
@@ -128,15 +131,30 @@ impl Settings {
         Self { discovery_mode: "coordinator".into(), direct_mode: false, pkarr_publish: false, ..Self::default() }
     }
 
+    pub fn is_ct(&self) -> bool {
+        self.path_selection == "conwutun-only"
+    }
+    pub(crate) fn ct_config(&self) -> Result<&crate::ct_desktop::Config> {
+        ensure!(self.is_ct(), "请选择 conwutun-only");
+        self.conwutun
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("缺少 conwutun 配置"))
+    }
     pub fn mode(&self) -> Result<&str> {
+        if self.is_ct() {
+            return Ok("conwutun");
+        }
         let m = self.path_selection.strip_suffix("-only").unwrap_or("");
         ensure!(
             conwu_core::code::valid_mode(m),
-            "请选择 Phantun、Mimic 或 TCP"
+            "请选择 Phantun、Mimic、TCP 或 Conwutun"
         );
         Ok(m)
     }
     pub fn validate(&self) -> Result<()> {
+        if self.is_ct() {
+            return self.ct_config()?.validate();
+        }
         self.mode()?;
         ensure!(
             self.listen_port >= 1024
@@ -389,8 +407,13 @@ pub enum ProjectionBitrate {
 
 impl ProjectionVideo {
     pub fn validate(self) -> Result<()> {
-        ensure!((640..=7680).contains(&self.width) && (360..=4320).contains(&self.height)
-            && self.width % 2 == 0 && self.height % 2 == 0, "分辨率宽高须为偶数，支持 640×360 至 7680×4320");
+        ensure!(
+            (640..=7680).contains(&self.width)
+                && (360..=4320).contains(&self.height)
+                && self.width.is_multiple_of(2)
+                && self.height.is_multiple_of(2),
+            "分辨率宽高须为偶数，支持 640×360 至 7680×4320"
+        );
         ensure!((15..=240).contains(&self.fps), "帧率须为 15–240 FPS");
         ensure!((5..=200).contains(&self.bitrate_mbps), "码率须为 5–200 Mb/s");
         ensure!([50, 75, 100].contains(&self.scale_percent), "播放缩放支持 50%、75% 和 100%");
@@ -486,6 +509,9 @@ pub struct Network {
     pub bootstrap: Vec<String>,
 }
 impl Network {
+    pub(crate) fn desktop_pair(&self) -> bool {
+        self.created_here && self.profile.is_none() && self.settings.is_ct()
+    }
     pub fn is_join_request(&self) -> bool {
         !self.created_here && self.profile.is_none() && self.enabled
     }

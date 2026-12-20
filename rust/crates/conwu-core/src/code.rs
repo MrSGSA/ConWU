@@ -36,12 +36,11 @@ pub fn valid_endpoint(e: &SocketAddr) -> bool {
         }
         IpAddr::V6(ip) => {
             let b = ip.octets();
-            !ip.is_unspecified()
-                && !ip.is_loopback()
+            // The first 96 bits also exclude :: and ::1.
+            b[..12] != [0; 12]
                 && !ip.is_multicast()
-                && b[..12] != [0; 12]
                 && ip.to_ipv4_mapped().is_none()
-                && !(b[0] == 0xfe && b[1] & 0x80 != 0)
+                && (b[0] != 0xfe || b[1] & 0x80 == 0)
                 && matches!(e,SocketAddr::V6(e)if e.scope_id()==0)
         }
     }
@@ -194,7 +193,7 @@ impl DirectCode {
             ensure!(take(&value, &mut at, 4) == 4, "unsupported IPv6 carrier");
             (
                 "tcp",
-                IpAddr::V6((take(&value, &mut at, 128) as u128).into()),
+                IpAddr::V6(take(&value, &mut at, 128).into()),
                 false,
                 false,
             )

@@ -113,7 +113,8 @@ pub async fn configure_startup(app: &App, enabled: bool) -> Result<()> {
         service_registered(),
         "请先注册独立的 Rust 实验后台服务，再设置开机启动"
     );
-    let result = tokio::task::spawn_blocking(move || -> Result<()> {
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
         #[cfg(windows)]
         configure_windows_startup(enabled)?;
         #[cfg(target_os = "linux")]
@@ -128,8 +129,7 @@ pub async fn configure_startup(app: &App, enabled: bool) -> Result<()> {
         }
         Ok(())
     })
-    .await?;
-    result
+    .await?
 }
 #[cfg(windows)]
 pub(crate) fn windows_launcher(exe: std::path::PathBuf) -> std::path::PathBuf {

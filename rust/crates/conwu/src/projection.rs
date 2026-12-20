@@ -159,14 +159,18 @@ pub fn parse(frame: &[u8]) -> Option<Endpoint> {
 }
 
 pub struct Advertisement {
+    #[cfg(windows)]
     port: u16,
     epoch: [u8; 16],
     sequence: u64,
+    #[cfg(windows)]
     seen: Instant,
 }
 
 impl Advertisement {
     pub fn receive(previous: &mut Option<Self>, port: u16, header: &[u8]) {
+        #[cfg(not(windows))]
+        let _=port;
         // The caller has authenticated the SLM4 frame for the live peer.
         let epoch = header[8..24].try_into().unwrap();
         let sequence = u64::from_be_bytes(header[40..48].try_into().unwrap());
@@ -175,9 +179,11 @@ impl Advertisement {
             .is_none_or(|old| old.epoch != epoch || old.sequence < sequence)
         {
             *previous = Some(Self {
+                #[cfg(windows)]
                 port,
                 epoch,
                 sequence,
+                #[cfg(windows)]
                 seen: Instant::now(),
             });
         }
@@ -643,7 +649,7 @@ mod desktop {
                     p.revision = 0;
                     p.next = Some(Instant::now());
                 }
-                if playing == Some(id) || !p.next.is_some_and(|next| next <= Instant::now()) { continue; }
+                if playing == Some(id) || p.next.is_none_or(|next| next > Instant::now()) { continue; }
                 p.next = None;
                 let (app, id, device, generation) = (self.clone(), id.clone(), device.clone(), p.generation.clone());
                 tokio::spawn(async move {

@@ -379,7 +379,7 @@ impl Host {
                 ensure!(
                     self.state.approved
                         && r.offset < self.state.ciphertext.len()
-                        && r.offset % 800 == 0,
+                        && r.offset.is_multiple_of(800),
                     "invalid enrollment chunk"
                 );
                 return Ok(Reply {

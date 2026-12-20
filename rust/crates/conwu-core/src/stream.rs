@@ -77,8 +77,7 @@ impl Identity {
         kind: u8,
         lane: u8,
         from_server: bool,
-        client_nonce: &[u8; 16],
-        server_nonce: &[u8; 16],
+        (client_nonce, server_nonce): (&[u8; 16], &[u8; 16]),
         issued: i64,
     ) -> bool {
         is_control(f)
@@ -133,10 +132,10 @@ mod tests {
         let client = c::random();
         let server = c::random();
         let f = a.frame(4, 0, true, &client, &server, 123);
-        assert!(b.valid(&f, 4, 0, true, &client, &server, 123));
-        assert!(!b.valid(&f, 4, 0, false, &client, &server, 123));
+        assert!(b.valid(&f, 4, 0, true, (&client, &server), 123));
+        assert!(!b.valid(&f, 4, 0, false, (&client, &server), 123));
         let mut tamper = f;
         tamper[25] ^= 1;
-        assert!(!b.valid(&tamper, 4, 0, true, &client, &server, 123));
+        assert!(!b.valid(&tamper, 4, 0, true, (&client, &server), 123));
     }
 }

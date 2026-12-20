@@ -64,7 +64,7 @@ mod windows {
             ServerOptions::new()
                 .first_pipe_instance(first)
                 .reject_remote_clients(true)
-                .max_instances(16)
+                .max_instances(64)
                 .create_with_security_attributes_raw(
                     name,
                     (&attributes as *const SECURITY_ATTRIBUTES)
@@ -84,77 +84,155 @@ mod windows {
             crate::store::current_sid()?
         };
         let pipe_name = name(&panel.app.store.root)?;
-        let mut listener = server(&pipe_name, &sid, true)?;
-        let tracker = panel.app.engine.tracker.clone();
-        let tasks = tracker.clone();
-        let cancel = panel.app.engine.cancel.clone();
-        tracker.spawn(async move {
-            let gate = Arc::new(tokio::sync::Semaphore::new(8));
-            loop {
-                if tokio::select! {_=cancel.cancelled()=>false,r=listener.connect()=>r.is_ok()}
-                    == false
-                {
-                    break;
-                }
-                let next = match server(&pipe_name, &sid, false) {
-                    Ok(n) => n,
-                    Err(_) => break,
-                };
-                let mut io = std::mem::replace(&mut listener, next);
-                let panel = panel.clone();
-                let gate = gate.clone();
-                tasks.spawn(async move {
-                    let Ok(_permit) = gate.try_acquire_owned() else {
-                        return;
+        // A pool remains posted even during a burst of slow status reads.
+        // Reserve additional instances for replacement before processing I/O.
+        let listeners = (0..4)
+            .map(|i| server(&pipe_name, &sid, i == 0))
+            .collect::<Result<Vec<_>>>()?;
+        let gate = Arc::new(tokio::sync::Semaphore::new(32));
+        for mut listener in listeners {
+            let panel = panel.clone();
+            let gate = gate.clone();
+            let tracker = panel.app.engine.tracker.clone();
+            let tasks = tracker.clone();
+            let cancel = panel.app.engine.cancel.clone();
+            let pipe_name = pipe_name.clone();
+            let sid = sid.clone();
+            tracker.spawn(async move {
+                loop {
+                    let connected=tokio::select!{
+                        biased;
+                        _=cancel.cancelled()=>return,
+                        r=listener.connect()=>r.is_ok()
                     };
-                    let task = async {
-                        let size = io.read_u32_le().await? as usize;
-                        ensure!(size <= 262144, "本机命令过大");
-                        let mut bytes = vec![0; size];
-                        io.read_exact(&mut bytes).await?;
-                        let input: Value = serde_json::from_slice(&bytes)?;
-                        let result = if input["method"] == "projection-desktop" {
-                            panel.app.projection_local(&input).map(|mut reply| {
-                                reply["panelOrigin"] = json!(panel.origin);
-                                if reply["openDesktop"] == true {
-                                    reply["desktopUrl"] = json!(panel.link());
+                    let mut delay=5;
+                    let next=loop {
+                        match server(&pipe_name,&sid,false) {
+                            Ok(next)=>break next,
+                            Err(error)=>{
+                                tracing::warn!(%error,"本地控制管道正在补充实例");
+                                tokio::select!{
+                                    _=cancel.cancelled()=>return,
+                                    _=tokio::time::sleep(std::time::Duration::from_millis(delay))=>{}
                                 }
-                                reply
-                            })
-                        } else if matches!(input["method"].as_str(), Some("projection-access" | "projection-listeners")) {
-                            panel.app.projection_local(&input)
-                        } else if input["method"] == "panel-origin" {
-                            Ok(json!({"origin":panel.origin}))
-                        } else if input["method"] == "open" {
-                            Ok(json!({"ok":true,"url":panel.link()}))
-                        } else if input["method"] == "status" {
-                            Ok(panel.app.reply(
-                                input["networkId"].as_str().unwrap_or(""),
-                                input["operationId"].as_str(),
-                            ))
-                        } else if input["method"] == "punch-diagnostics" {
-                            panel.app.punch_diagnostics(input["round"].as_str())
-                        } else {
-                            panel.app.submit(input)
-                        };
-                        let result =
-                            result.unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
-                        let reply = serde_json::to_vec(&result)?;
-                        io.write_u32_le(reply.len() as u32).await?;
-                        io.write_all(&reply).await?;
-                        Ok::<_, anyhow::Error>(())
+                                delay=(delay*2).min(250);
+                            }
+                        }
                     };
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-                });
-            }
-        });
+                    let io=std::mem::replace(&mut listener,next);
+                    if !connected {continue;}
+                    let panel=panel.clone();
+                    let gate=gate.clone();
+                    let stop=cancel.clone();
+                    tasks.spawn(async move {
+                        let timeout=std::time::Duration::from_secs(5);
+                        tokio::select!{
+                            _=stop.cancelled()=>{},
+                            _=tokio::time::timeout(timeout,handle(io,panel,gate))=>{}
+                        }
+                    });
+                }
+            });
+        }
         Ok(())
     }
+
+    fn dispatch(panel: &crate::web::Panel, input: Value) -> Result<Value> {
+        if input["method"] == "projection-desktop" {
+            panel.app.projection_local(&input).map(|mut reply| {
+                reply["panelOrigin"] = json!(panel.origin);
+                if reply["openDesktop"] == true {
+                    reply["desktopUrl"] = json!(panel.link());
+                }
+                reply
+            })
+        } else if matches!(
+            input["method"].as_str(),
+            Some("projection-access" | "projection-listeners")
+        ) {
+            panel.app.projection_local(&input)
+        } else if input["method"] == "panel-origin" {
+            Ok(json!({"origin":panel.origin}))
+        } else if input["method"] == "open" {
+            Ok(json!({"ok":true,"url":panel.link()}))
+        } else if input["method"] == "status" {
+            Ok(panel.app.reply(
+                input["networkId"].as_str().unwrap_or(""),
+                input["operationId"].as_str(),
+            ))
+        } else if input["method"] == "punch-diagnostics" {
+            panel.app.punch_diagnostics(input["round"].as_str())
+        } else {
+            panel.app.submit(input)
+        }
+    }
+    async fn handle(
+        mut io: NamedPipeServer,
+        panel: Arc<crate::web::Panel>,
+        gate: Arc<tokio::sync::Semaphore>,
+    ) -> Result<()> {
+        // Never let idle connections occupy the pool for longer than the
+        // client's busy-pipe retry window. Local requests fit in 256 KiB.
+        let bytes = tokio::time::timeout(std::time::Duration::from_millis(900), async {
+            let size = io.read_u32_le().await? as usize;
+            ensure!(size <= 262144, "本机命令过大");
+            let mut bytes = vec![0; size];
+            io.read_exact(&mut bytes).await?;
+            Ok::<_, anyhow::Error>(bytes)
+        })
+        .await??;
+        let input: Value = serde_json::from_slice(&bytes)?;
+        let stop = input["method"] == "stop";
+        let reply = if stop {
+            // Same bootstrap authorization as /api/stop. No DB, listener,
+            // adapter lock or operation queue on the process stop path.
+            let valid = conwu_core::crypto::eq(
+                input["secret"].as_str().unwrap_or("").as_bytes(),
+                panel.bootstrap.as_bytes(),
+            );
+            let reply = serde_json::to_vec(&json!({"ok":valid}))?;
+            io.write_u32_le(reply.len() as u32).await?;
+            io.write_all(&reply).await?;
+            if valid {
+                panel.app.engine.cancel.cancel();
+            }
+            return Ok(());
+        } else {
+            let permit = gate.acquire_owned().await?;
+            // Status reads may touch native service state and synchronous
+            // locks. Bound concurrent work even if the client disappears.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let result = dispatch(&panel, input)
+                    .unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
+                serde_json::to_vec(&result)
+            })
+            .await??
+        };
+        ensure!(reply.len() <= 8 * 1024 * 1024, "后台回复过大");
+        io.write_u32_le(reply.len() as u32).await?;
+        io.write_all(&reply).await?;
+        Ok(())
+    }
+
+    async fn connect(pipe_name: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut delay = 5;
+        loop {
+            match ClientOptions::new().open(pipe_name) {
+                Ok(client) => return Ok(client),
+                Err(e) if e.raw_os_error() == Some(231) && tokio::time::Instant::now() < until => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    delay = (delay * 2).min(80);
+                }
+                Err(e) => return Err(e).context("未找到本机 ConWU 服务控制通道"),
+            }
+        }
+    }
+
     pub async fn call(data: &Path, request: &Value) -> Result<Value> {
         let pipe_name = name(data)?;
-        let mut io = ClientOptions::new()
-            .open(&pipe_name)
-            .context("未找到本机 ConWU 服务控制通道")?;
+        let mut io = connect(&pipe_name).await?;
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetNamedPipeServerProcessId(pipe: *mut std::ffi::c_void, pid: *mut u32) -> i32;
@@ -169,9 +247,14 @@ mod windows {
             service_manager::{ServiceManager, ServiceManagerAccess},
         };
         {
-            let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-            let service = manager.open_service(crate::instance::service_name(), ServiceAccess::QUERY_STATUS)?;
-            ensure!(service.query_status()?.process_id == Some(actual), "控制管道不属于已安装的 ConWU 服务");
+            let manager =
+                ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+            let service = manager
+                .open_service(crate::instance::service_name(), ServiceAccess::QUERY_STATUS)?;
+            ensure!(
+                service.query_status()?.process_id == Some(actual),
+                "控制管道不属于已安装的 ConWU 服务"
+            );
         }
         let task = async {
             let bytes = serde_json::to_vec(request)?;

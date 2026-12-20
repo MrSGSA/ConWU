@@ -25,6 +25,13 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+struct FlowOffer {
+    client: bool,
+    client_nonce: [u8; 16],
+    issued: i64,
+    stage: u8,
+}
+
 struct State {
     server_nonce: [u8; 16],
     stage: u8,
@@ -116,10 +123,7 @@ impl Group {
             route,
             pipe,
             remote,
-            true,
-            c::random(),
-            unix_seconds(),
-            1,
+            FlowOffer { client: true, client_nonce: c::random(), issued: unix_seconds(), stage: 1 },
         );
         group.control(1, 0);
         Ok(group)
@@ -148,11 +152,11 @@ impl Group {
         let identity = Identity::new(p, frame[24], p.member.slot)?;
         let nonce = frame[28..44].try_into()?;
         ensure!(
-            identity.valid(frame, 1, 0, false, &nonce, &[0; 16], issued),
+            identity.valid(frame, 1, 0, false, (&nonce, &[0; 16]), issued),
             "stream offer MAC mismatch"
         );
         let group = Self::create(
-            engine, identity, route, pipe, remote, false, nonce, issued, 2,
+            engine, identity, route, pipe, remote, FlowOffer { client: false, client_nonce: nonce, issued, stage: 2 },
         );
         group.lock_state().server_nonce = c::random();
         group.control(2, 0);
@@ -164,10 +168,7 @@ impl Group {
         route: &str,
         pipe: &Pipe,
         remote: SocketAddr,
-        client: bool,
-        client_nonce: [u8; 16],
-        issued: i64,
-        stage: u8,
+        FlowOffer { client, client_nonce, issued, stage }: FlowOffer,
     ) -> Arc<Self> {
         let (tx, mut incoming) = mpsc::channel(96);
         let group = Arc::new(Self {
@@ -223,8 +224,7 @@ impl Group {
             kind,
             lane,
             self.client,
-            &self.client_nonce,
-            &s.server_nonce,
+            (&self.client_nonce, &s.server_nonce),
             self.issued,
         )
     }
@@ -296,7 +296,7 @@ impl Group {
                 let nonce: [u8; 16] = frame[44..60].try_into().unwrap();
                 if self
                     .identity
-                    .valid(frame, 2, 0, true, &self.client_nonce, &nonce, self.issued)
+                    .valid(frame, 2, 0, true, (&self.client_nonce, &nonce), self.issued)
                 {
                     s.server_nonce = nonce;
                     s.stage = 3;
@@ -345,8 +345,8 @@ impl Group {
                 }
             }
         }
-        if open {
-            if let Some(engine) = self.engine.upgrade() {
+        if open
+            && let Some(engine) = self.engine.upgrade() {
                 for lane in [2, 3] {
                     let group = self.clone();
                     engine.tracker.spawn(async move {
@@ -357,7 +357,6 @@ impl Group {
                 let group = self.clone();
                 engine.tracker.spawn(async move{tokio::select!{_=group.cancel.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(8))=>{let mut s=group.lock_state();if !s.fence{for lane in [2,3]{s.retired[lane]=true;s.fallback[lane]=true;if let Some(token)=s.tokens[lane].take(){token.cancel();}s.lanes[lane]=None;}group.flush(&mut s);}else if s.holding{group.cancel.cancel();}}}});
             }
-        }
         true
     }
     async fn open_aux(self: &Arc<Self>, lane: usize) -> Result<()> {

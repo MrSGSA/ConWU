@@ -246,7 +246,7 @@ impl Session<'_> {
         }
         let Some(plan) = plan else { return Ok(None) };
         self.trace.stage(if plan.directed { "collision_direct_eim_edm" } else { "collision_fallback_after_prediction" });
-        let stream = self.run_stream_collision(Channel::Room(state), slot, &plan, peer_hint.as_ref(), backoff, deadline, None).await?;
+        let stream = self.run_stream_collision((Channel::Room(state), slot), &plan, peer_hint.as_ref(), backoff, deadline, None).await?;
         Ok(stream.map(|(stream, path)| (stream, Some(path))))
     }
 
@@ -279,13 +279,13 @@ impl Session<'_> {
         }
         let Some(plan) = plan else { return Ok(None) };
         if !plan.directed { self.trace.stage("collision_fallback_after_prediction"); }
-        let stream = self.run_stream_collision(Channel::Member(channel), profile.member.slot, &plan,
+        let stream = self.run_stream_collision((Channel::Member(channel), profile.member.slot), &plan,
             hint.as_ref(), &running.collision_backoff, deadline, Some(running)).await?;
         Ok(stream.map(|(stream, _)| stream))
     }
 
     async fn run_stream_collision(
-        &self, channel: Channel<'_>, slot: u8, plan: &Plan, hint: Option<&PortHint>,
+        &self, (channel, slot): (Channel<'_>, u8), plan: &Plan, hint: Option<&PortHint>,
         backoff: &Arc<Backoff>, deadline: time::Instant, running: Option<&Running>,
     ) -> Result<Option<(TcpStream, CollisionPath)>> {
         let feedback = backoff.begin();
@@ -311,7 +311,7 @@ impl Session<'_> {
                     let level = feedback.native_level();
                     self.trace.collision_backoff(level);
                     let end = (start.at + window).min(deadline);
-                    let (stream, counts) = self.stream_batch(path, sprayer, hint, &feedback, level, end, &mut opener_ports).await;
+                    let (stream, counts) = self.stream_batch(path, sprayer, hint, (&feedback, level), end, &mut opener_ports).await;
                     let pressured = counts.pressure().is_some();
                     if pressured { opener_ports.clear(); }
                     previous_no_reply = counts.commands > 0 && counts.response == 0 && !pressured;
@@ -370,8 +370,7 @@ impl Session<'_> {
     }
 
     async fn stream_batch(
-        &self, path: CollisionPath, sprayer: bool, hint: Option<&PortHint>, feedback: &Round,
-        level: Level, deadline: time::Instant, openers: &mut Vec<u16>,
+        &self, path: CollisionPath, sprayer: bool, hint: Option<&PortHint>, (feedback, level): (&Round, Level), deadline: time::Instant, openers: &mut Vec<u16>,
     ) -> (Option<TcpStream>, KernelCounts) {
         let began = time::Instant::now();
         let size = BatchSize::new(level);
@@ -392,8 +391,7 @@ impl Session<'_> {
         let mut preferred = std::mem::take(openers).into_iter().map(|port| (port, true))
             .chain(self.local_port_range.into_iter().flat_map(|range| range.ports(0)).map(|port| (port, false)));
         let mut used = HashSet::from([self.path.local.port()]);
-        let mut destinations = sprayer.then(|| feedback.spray_ports(path.round, path.index, size.spray, hint))
-            .unwrap_or_default().into_iter();
+        let mut destinations = if sprayer { feedback.spray_ports(path.round, path.index, size.spray, hint) } else { Default::default() }.into_iter();
         let (quota, limit) = if sprayer { (destinations.len(), size.spray_pending) } else { (size.open, size.open) };
         let mut pending = FuturesUnordered::new();
         let mut next = time::Instant::now();
@@ -475,8 +473,8 @@ async fn denied_and_busy_opener_ports_are_replaced_without_losing_slots() -> Res
             #[cfg(windows)]
             {
                 use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEADDRINUSE};
-                return Err(io::Error::from_raw_os_error(if kind == io::ErrorKind::PermissionDenied { WSAEACCES }
-                    else { WSAEADDRINUSE }));
+                Err(io::Error::from_raw_os_error(if kind == io::ErrorKind::PermissionDenied { WSAEACCES }
+                    else { WSAEADDRINUSE }))
             }
             #[cfg(not(windows))]
             Err(kind.into())
@@ -752,7 +750,8 @@ async fn split_tcp_collision_carries_approval_and_authenticates_after_cold_stop(
         };
         let install = async {
             while let Some(event) = events.recv().await {
-                let Event::Joined { id, profile, mut settings, installed, reply, .. } = event else { continue };
+                let Event::Joined(joined) = event else { continue };
+                let crate::runtime::JoinedNetwork { id, profile, mut settings, installed, reply, .. } = *joined;
                 assert_eq!(id, guest_id);
                 assert!(settings.stream_flow_lanes);
                 settings.listen_port = crate::raw::free_tcp()?;

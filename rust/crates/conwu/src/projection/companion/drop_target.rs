@@ -136,13 +136,12 @@ fn screen_point(drop: DropPoint) -> Result<POINT> {
                 ..Default::default()
             };
             if !monitor.is_null() && unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-                if let Some(target) = drop.on_monitor(info.rcMonitor) {
-                    if single_monitor
-                        || (target.x.abs_diff(cursor.x) <= 3 && target.y.abs_diff(cursor.y) <= 3)
+                if let Some(target) = drop.on_monitor(info.rcMonitor)
+                    && (single_monitor
+                        || (target.x.abs_diff(cursor.x) <= 3 && target.y.abs_diff(cursor.y) <= 3))
                     {
                         return Ok(target);
                     }
-                }
                 if single_monitor {
                     break;
                 }
