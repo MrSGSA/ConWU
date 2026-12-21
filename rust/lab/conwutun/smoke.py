@@ -295,7 +295,26 @@ def probe(g, home, pin, exe, out):
             timeout=9,
         )
         require(p.returncode == 0, "nat-probe failed: " + p.stderr)
-        require((not p.stderr if i else "NAT " in p.stderr), "human or JSON output")
+        data = json.loads(p.stdout)
+        if i:
+            require(not p.stderr, "unexpected text in JSON-only mode")
+        else:
+            # M1 printed NAT for the sole TCP flight. M2 identifies the
+            # protocol and reports the independent UDP witness separately.
+            name = "NAT"
+            if "tcp_available" in data:
+                name = "TCP" if data["tcp_available"] else "UDP"
+            require(
+                p.stderr.startswith(f"{name} {data['mapping']['kind']}，六点观测 ")
+                and "双向签名调度未启动。" in p.stderr,
+                "human probe report and mapping disagree",
+            )
+            if "udp" in data:
+                udp = data["udp"]
+                require(
+                    f"UDP {udp['mapping']}，过滤 {udp['filtering']}，" in p.stderr,
+                    "missing UDP witness in human report",
+                )
         require(
             not any(
                 s in p.stdout + p.stderr
@@ -311,7 +330,6 @@ def probe(g, home, pin, exe, out):
             ),
             "probe exposed identity",
         )
-        data = json.loads(p.stdout)
         require(
             data["authenticated"]
             and not data["candidate_authority"]

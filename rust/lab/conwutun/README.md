@@ -23,11 +23,21 @@ WSL 的 DrvFS 挂载可能把文件权限显示为 `0777`。远程管理测试�
 export TMPDIR="$M2/linux-tmp/posix"
 mkdir -p "$TMPDIR"
 unshare --net --mount --propagation private -- /bin/bash -seu <<'TEST'
+test "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)"
+test "$(ip -o link show | wc -l)" -eq 1
 ip link set dev lo up
+ip link add m2lab type veth peer name m2end
+ip link set dev m2end up
+ip link set dev m2lab up
+ip addr add 10.254.233.10/24 dev m2lab
+ip route add 192.0.2.1/32 dev m2lab src 10.254.233.10
+test -z "$(ip route show default)"
 mount -t tmpfs -o size=768m,mode=0700,nodev,nosuid tmpfs "$TMPDIR"
 cargo test --manifest-path rust/Cargo.toml --workspace --locked --offline -j1 -- --test-threads=1
 TEST
 ```
+
+旧组网用例的 local_ip() 通过对文档地址 192.0.2.1 的 UDP connect 选择源地址，同时要求该地址属于可用的非回环接口。只配置 lo 会得到 ENETUNREACH，给 lo 增加别名也不能提供配对所需的接口。上面两端 veth 均在同一匿名命名空间内，无默认路由、无通往宿主的链路。空间退出后一起回收。
 
 第二次在 `cargo test` 后加 `--release`。不要修改凭据权限检查，也无需改动 WSL 全局配置。
 
