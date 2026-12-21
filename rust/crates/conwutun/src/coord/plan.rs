@@ -198,7 +198,7 @@ impl Offer {
                 policy
                     .fixed
                     .is_some_and(|p| p.datagram() && policy.profiles == p.bit())
-                    && !o.capabilities.udp
+                    && o.capabilities.udp == n.udp.is_some()
                     && o.capabilities.sim_open
                     && o.spec.lane == 0
                     && version == 1
@@ -340,7 +340,25 @@ pub(super) fn timing(offers: &[Offer; 2]) -> Result<(u64, u64)> {
         false
     };
     let floor = if short { 125000 } else { 200000 };
-    Ok(((4 * rtt + 2 * err + 50000).max(floor), err))
+    // The lead covers polling the proposal, submitting READY, collecting
+    // both signatures, a final WATCH and local proof/driver setup. It is
+    // not an estimate of propagation between the peers. Retain the hard
+    // 125 ms late-start rejection rather than allowing catch-up traffic.
+    let (exchanges, setup) = if offers.iter().all(|o| {
+        o.nat
+            .as_ref()
+            .is_some_and(|e| e.udp.is_some() || e.ipv6_receipt.is_some())
+    }) {
+        (6, 190_000)
+    } else if offers
+        .iter()
+        .all(|o| o.nat.as_ref().is_some_and(|e| e.candidate_authority))
+    {
+        (5, 120_000)
+    } else {
+        (4, 50_000)
+    };
+    Ok(((exchanges * rtt + 2 * err + setup).max(floor), err))
 }
 pub(super) fn last_ms(offers: &[Offer; 2], dir: &Directory) -> Result<u64> {
     let mut end = dec(&dir.expires_ms)?;
@@ -393,11 +411,17 @@ pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Res
     let spec = &a.spec;
     let lane = if spec.lane == 0 { Lane::L0 } else { Lane::L1 };
     let selected = select([a.policy()?, b.policy()?], w.previous_h.is_some(), lane)?;
-    let decision = match (&a.nat, &b.nat) {
-        (Some(i), Some(r)) => Some(crate::nat::Decision::derive([i, r])?),
+    let mut decision = match (&a.nat, &b.nat) {
+        (Some(i), Some(r)) => Some(crate::nat::Decision::derive_at([i, r], dec(&w.start_us)?)?),
         (None, None) => None,
         _ => bail!("carrier mismatch"),
     };
+    let paths = if let Some(n) = &mut decision {
+        crate::nat::routes::Paths::resolve(offers, n, dec(&w.start_us)?)?
+    } else {
+        None
+    };
+    let udp_only = paths.as_ref().is_some_and(|s| !s.tcp);
     let (tier, budget) = if let Some(n) = &decision {
         ensure!(
             selected.datagram() && a.policy == b.policy,
@@ -415,7 +439,12 @@ pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Res
             )
         } else {
             (
-                "raw-signed-pair".into(),
+                if udp_only {
+                    "udp-signed-pair"
+                } else {
+                    "raw-signed-pair"
+                }
+                .into(),
                 Slots {
                     first: u16::from(n.endpoints.is_some()),
                     second: 0,
@@ -477,7 +506,20 @@ pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Res
         "offerIHash":b64(hash(&[&env[0].unsigned()?])),"offerRHash":b64(hash(&[&env[1].unsigned()?])),
         "candidates":pairs,"startUs":w.start_us,"endUs":w.end_us,"tier":tier,"budget":budget,"limits":crate::cold::limits(&tier),"previousH":w.previous_h,"fallbackReason":w.fallback_reason});
     if let Some(n) = decision {
-        plan["carrier"] = "raw-ct1".into();
+        plan["carrier"] = if udp_only { "udp-ct1" } else { "raw-ct1" }.into();
+        if paths.as_ref().is_some_and(|p| !p.legs.is_empty())
+            || n.endpoints.is_some()
+                && n.nat_exit_hops
+                    .iter()
+                    .flatten()
+                    .any(|v| !(2..=5).contains(v))
+        {
+            // Include the TTL witness even if UDP has no usable peer leg.
+            plan["udpProof"] = json!(offers.each_ref().map(|o| &o.nat.as_ref().unwrap().udp));
+        }
+        if let Some(paths) = &paths {
+            plan["paths"] = json!(paths);
+        }
         plan["validUntilMs"] = dec(&a.expires_ms)?
             .min(dec(&b.expires_ms)?)
             .to_string()
@@ -486,12 +528,79 @@ pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Res
             "probeWindowMs":crate::nat::BATCH_MS,
             "fixtureLeadUs":if n.fixture && n.endpoints.is_some_and(|ep|ep[0].is_ipv4()){25000}else{0},
             "openMs":1500,"retryMs":300,"kkMs":2000,"minLeadUs":if n.cached==[true;2]{125000}else{200000}});
+        if let [Some(i), Some(r)] = offers.each_ref().map(|o| o.nat.as_ref()) {
+            ensure!(
+                i.round == r.round || n.reason.is_some(),
+                "recheck policy mismatch"
+            );
+            if i.round.is_recheck() {
+                plan["recheckOf"] = json!(i.round.previous_h);
+            } else if i.round == crate::nat::Round::default()
+                && i.round == r.round
+                && !n.probe_only
+                && n.candidate_authority
+                && !udp_only
+                && (matches!(n.method.as_str(), "stride_pair" | "cyclic_pair")
+                    || n.batch.as_ref().is_some_and(|b| {
+                        b.first.blocks == [None; 2]
+                            && b.max_rounds == 2
+                            && b.total_per_gateway == 26
+                            && b.counts().into_iter().all(|v| v <= 13)
+                    }))
+            {
+                plan["limits"]["resample"] = 1.into();
+            }
+        }
+        if n.candidate_authority && n.endpoints.is_some() && !udp_only {
+            // Fresh contributions from both signed offers are masked by the
+            // bootstrap secret and H at the endpoints. The coordinator sees
+            // neither usable wire sequence nor a data-plane credential.
+            let contribution = |o: &Offer| -> Result<u32> {
+                Ok(u32::from_be_bytes(
+                    bytes::<16>(&o.sid_part)?[..4].try_into()?,
+                ))
+            };
+            let prime = if n.batch.is_none()
+                && (n.endpoints.is_some_and(|p| p[0].is_ipv4())
+                    || paths.as_ref().is_some_and(|p| p.ipv4.is_some()))
+            {
+                [1usize, 0]
+                    .into_iter()
+                    .find(|&i| n.nat_exit_hops[i].is_some_and(|h| h >= 2))
+            } else {
+                None
+            };
+            let lead = if prime.is_some() {
+                (2 * dec(&a.clock_error_us)?.max(dec(&b.clock_error_us)?) + 2_000)
+                    .clamp(17_000, 100_000)
+            } else {
+                0
+            };
+            let reverse =
+                prime.is_some() && n.nat_exit_hops.iter().all(|v| v.is_some_and(|h| h >= 2));
+            plan["opening"] = json!({"isnA":contribution(a)?,"isnB":contribution(b)?,
+                "prime":prime,"leadUs":lead, "reverse":reverse});
+            if prime.is_none()
+                && n.method == "observed_pair"
+                && n.endpoints.is_some_and(|q| q[0].is_ipv4())
+            {
+                let (left, right) = (dec(&a.rtt_us)?, dec(&b.rtt_us)?);
+                let skew = (left.abs_diff(right) / 2).min(65_000);
+                if skew >= 8_000 {
+                    plan["opening"]["retrySide"] = u8::from(right < left).into();
+                    plan["opening"]["retrySkewUs"] = skew.into();
+                }
+            }
+        }
         if n.endpoints.is_none() {
             plan["candidates"] = json!([]);
         }
         if let Some(batch) = &n.batch {
             ensure!(
-                end - start >= u64::from(batch.end_ms() + 1_000) * 1000,
+                end - start
+                    >= (u64::from(batch.end_ms() + 1_000)
+                        + paths.as_ref().map_or(0, |v| u64::from(v.raw_delay_ms)))
+                        * 1000,
                 "short batch window"
             );
             plan["limits"]["pairCount"] = batch.counts().iter().sum::<u16>().into();
@@ -499,7 +608,7 @@ pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Res
             plan["limits"]["openMs"] = batch.end_ms().into();
             plan["limits"]["fixtureLeadUs"] = 0.into();
         }
-        if n.endpoints.is_some() {
+        if n.endpoints.is_some() && !udp_only {
             if n.candidate_authority
                 && n.endpoints.is_some_and(|ep| ep[0].is_ipv6())
                 && a.candidates.len() == 2

@@ -8,10 +8,16 @@ use std::net::SocketAddr;
 mod profile;
 pub use conwutun_platform::admission::batch::{Batch, Block, Mode, Round};
 pub use profile::{COUNT, Mapping, PerIpMapping, WIDTHS, classify};
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) mod gateway;
 pub(crate) mod history;
 mod policy;
 pub(crate) mod probe;
+pub(crate) mod routes;
+pub(crate) mod udp;
+use conwutun_platform::admission::motion;
 pub use policy::Decision;
+pub use udp::FilteringKind;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -26,6 +32,10 @@ pub struct Authority {
     pub base: String,
     pub tls_digest: String,
     pub observers: [SocketAddr; COUNT],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_observers: Option<[SocketAddr; COUNT]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_pair: bool,
     pub fixture: bool,
     /// Signed by the directory owner. Old observation-only directories never opt in.
     #[serde(default)]
@@ -77,6 +87,23 @@ impl Authority {
                     && media_port(ep.port()),
                 "invalid observation endpoint"
             )
+        }
+        ensure!(
+            !self.local_pair || self.udp_observers.is_some(),
+            "local candidates need UDP evidence"
+        );
+        if let Some(list) = self.udp_observers {
+            ensure!(a.is_ipv4() && self.candidate_authority && !self.fixture);
+            ensure!(udp::alternates(&list)?[0].port() != dir.base_port);
+            for (i, addr) in list.iter().enumerate() {
+                ensure!(
+                    addr.ip() == self.observers[i].ip()
+                        && media_port(addr.port())
+                        && addr.port() != dir.base_port
+                        && list[0].port().checked_add((i / 2) as u16) == Some(addr.port()),
+                    "invalid UDP observer"
+                );
+            }
         }
         for (i, m) in dir.members.iter().enumerate() {
             ensure!(
@@ -142,7 +169,15 @@ pub struct Evidence {
     pub ipv6_receipt: Option<Receipt>,
     #[serde(default)]
     pub candidate_authority: bool,
+    /// The primary flight is TCP unless udp_only is explicitly set. In that
+    /// case it must exactly match the independently verified UDP receipts.
     pub receipts: [Receipt; COUNT],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<Box<udp::Flight>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_pair: bool,
     pub mapping: Mapping,
     pub nat_exit_hops: Option<u8>,
     pub cached: bool,
@@ -156,10 +191,19 @@ pub struct Evidence {
     pub pace_mbps: u16,
 }
 impl Evidence {
+    pub(crate) fn times(&self) -> motion::Times {
+        self.receipts
+            .each_ref()
+            .map(|r| r.seen_us.parse().unwrap_or_default())
+    }
+    pub(crate) fn movement(&self) -> Option<motion::Motion> {
+        motion::fit(self.receipts.each_ref().map(|r| r.observed), self.times()).1
+    }
     pub fn expiry(&self) -> Result<u64> {
         self.receipts
             .iter()
             .chain(&self.ipv6_receipt)
+            .chain(self.udp.iter().flat_map(|u| u.receipts.iter()))
             .map(|r| dec(&r.expires_ms))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
@@ -173,8 +217,11 @@ impl Evidence {
         let member = dir.members.get(e.slot as usize).context("unknown slot")?;
         ensure!(
             self.round.valid()
+                && (!self.round.is_recheck()
+                    || (authority.candidate_authority && !self.probe_only))
                 && (self.round.mode != Mode::FixtureShort || authority.fixture)
-                && self.candidate_authority == authority.candidate_authority,
+                && self.candidate_authority == authority.candidate_authority
+                && self.local_pair == authority.local_pair,
             "round or authority mismatch"
         );
         if !authority.fixture {
@@ -226,11 +273,33 @@ impl Evidence {
                 && (1..=1000).contains(&self.pace_mbps)
                 && (1280..=1500).contains(&self.mtu)
                 && matches!(self.service_base, 47989 | 48289)
-                && self.nat_exit_hops.is_none_or(|n| (2..=5).contains(&n))
+                && self.nat_exit_hops.is_none_or(|n| {
+                    (2..=5).contains(&n)
+                        || (!self.fixture
+                            && (1..=8).contains(&n)
+                            && self.udp.as_ref().and_then(|u| u.hops()) == Some(n))
+                })
                 && self.vip[0] != self.vip[1]
                 && self.vip.iter().all(|ip| ip.is_private()),
             "invalid media scope"
         );
+        if let Some(u) = &self.udp {
+            u.validate(dir, e, ms)?;
+            if self.udp_only {
+                ensure!(
+                    self.ipv6.is_none()
+                        && self.receipts == u.receipts
+                        && self.mapping == u.mapping(),
+                    "invalid UDP primary"
+                );
+                return Ok(());
+            }
+            ensure!(
+                self.receipts[0].batch != u.receipts[0].batch,
+                "reused observation batch"
+            );
+        }
+        ensure!(!self.udp_only, "UDP primary lacks evidence");
         let first = &self.receipts[0];
         bytes::<16>(&first.batch)?;
         let mut seen = [false; COUNT];
@@ -272,7 +341,8 @@ impl Evidence {
             "mixed observation windows"
         );
         ensure!(
-            classify(self.receipts.each_ref().map(|r| r.observed)) == self.mapping,
+            motion::fit(self.receipts.each_ref().map(|r| r.observed), self.times()).0
+                == self.mapping,
             "forged mapping"
         );
         Ok(())

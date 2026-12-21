@@ -51,7 +51,6 @@ pub struct StreamCounters {
     pub fin_acked: bool,
 }
 pub struct StreamLink {
-    #[cfg(target_os = "linux")]
     hops: Option<u8>,
     io: os::Driver,
     pair: Pair,
@@ -67,6 +66,9 @@ fn would_block(e: &io::Error) -> bool {
     )
 }
 impl StreamLink {
+    /// Identifiers for authenticated nomination on already opened streams.
+    pub const PRIMARY: u8 = 255;
+    pub const IPV4_FALLBACK: u8 = 254;
     /// Used only after the coordinator client verifies the two signatures
     /// on one immutable pair. Keep the source bound to the control underlay.
     pub fn signed_pair(
@@ -79,8 +81,6 @@ impl StreamLink {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (local, peer, options, hops) = (permit.local, permit.peer, permit.options, permit.hops);
-        #[cfg(not(target_os = "linux"))]
-        let _ = hops;
         let pair = Pair {
             local,
             peer,
@@ -90,22 +90,20 @@ impl StreamLink {
             io: os::Driver::open(pair, ctrl)?,
             pair,
             flow: Flow::new(true, isn[0], isn[1]),
-            #[cfg(target_os = "linux")]
             hops,
             clock: Instant::now(),
             stats: StreamCounters::default(),
             closing: false,
         })
     }
-    /// A single, optional controlled observation inside the numbered
-    /// Linux fixture. No destination, flag or port override is accepted.
-    #[cfg(target_os = "linux")]
-    pub fn fixture_observation(&mut self) -> io::Result<()> {
+    /// One limited-hop SYN, on the signed pair only. Do not synthesize
+    /// a SYN-ACK: Flow must consume the matching peer SYN first.
+    fn prime(&mut self) -> io::Result<()> {
         let hops = self
             .hops
             .take()
-            .ok_or_else(|| io::Error::other("no fixture preflight"))?;
-        if self.stats.tx != 0 || self.flow.retry() != Some(SYN) {
+            .ok_or_else(|| io::Error::other("no signed hop limit"))?;
+        if self.flow.retry() != Some(SYN) {
             return Err(io::Error::other("already opened"));
         }
         let mut frame = [0; MAX];
@@ -119,6 +117,11 @@ impl StreamLink {
         self.stats.tx_bytes += n as u64;
         Ok(())
     }
+    #[cfg(target_os = "linux")]
+    pub fn fixture_observation(&mut self) -> io::Result<()> {
+        self.prime()
+    }
+
     /// The owner has already verified the invitation, scope, and Noise keys.
     /// Both ISNs are independent directions of the authenticated session.
     pub fn authorized(
@@ -155,7 +158,6 @@ impl StreamLink {
             io: os::Driver::open(pair, ctrl)?,
             pair,
             flow: Flow::new(client, isn[0], isn[1]),
-            #[cfg(target_os = "linux")]
             hops: None,
             clock: Instant::now(),
             stats: StreamCounters::default(),
@@ -190,6 +192,34 @@ impl StreamLink {
             _ => (),
         }
         Ok(())
+    }
+    /// Cooperative opening used by the signed path race. Only the owner of
+    /// the stream advances it, so cancellation simply drops the losing I/O.
+    pub fn poll_open(&mut self, next: &mut Instant, prime: bool) -> io::Result<bool> {
+        if self.flow.open() {
+            return Ok(true);
+        }
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= *next {
+            if prime && self.flow.retry() == Some(SYN) {
+                self.prime()?;
+            } else if let Some(flags) = self.flow.retry() {
+                self.emit(flags, &[])?;
+            }
+            *next = Instant::now() + Duration::from_millis(300);
+        }
+        if self.stats.tx != 0 {
+            let mut b = [0; MAX];
+            match self.pull(&mut b) {
+                Err(e) if would_block(&e) => {}
+                r => {
+                    r?;
+                }
+            }
+        }
+        Ok(self.flow.open())
     }
     pub fn establish(&mut self) -> io::Result<()> {
         self.establish_before(Instant::now() + Duration::from_secs(5))

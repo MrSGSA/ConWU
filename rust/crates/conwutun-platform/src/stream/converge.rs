@@ -14,6 +14,7 @@ pub struct PendingBatch {
     anchor: bool,
     exit_hops: u8,
     end_ms: u32,
+    step_ms: u16,
     expires: u128,
 }
 
@@ -31,7 +32,8 @@ fn ms(n: u32) -> Duration {
 impl PendingBatch {
     pub fn bind(ctrl: &TcpStream, permit: Permit, isn: [u32; 2]) -> io::Result<Self> {
         let grant = permit.bind(ctrl.local_addr()?, ctrl.peer_addr()?)?;
-        let (candidates, anchor, end_ms) = grant.lane.ok_or(io::ErrorKind::PermissionDenied)?;
+        let (candidates, anchor, end_ms, step_ms) =
+            grant.lane.ok_or(io::ErrorKind::PermissionDenied)?;
         let pairs: Vec<_> = candidates
             .iter()
             .map(|c| Pair {
@@ -46,7 +48,6 @@ impl PendingBatch {
             return Err(io::Error::other("source collision"));
         }
         let link = StreamLink {
-            #[cfg(target_os = "linux")]
             hops: None,
             io: os::Driver::open_set(pair, &pairs)?,
             pair,
@@ -62,6 +63,7 @@ impl PendingBatch {
             exit_hops: grant.hops.unwrap_or(2),
             anchor,
             end_ms,
+            step_ms: step_ms.max(STEP_MS),
             expires: grant.expires,
         })
     }
@@ -170,7 +172,7 @@ impl PendingBatch {
                 if now >= next {
                     self.send(count)?;
                     sent_us.push(now.duration_since(start).as_micros() as u64);
-                    next = Instant::now() + ms(u32::from(STEP_MS));
+                    next = Instant::now() + ms(u32::from(self.step_ms));
                     continue;
                 }
             } else {

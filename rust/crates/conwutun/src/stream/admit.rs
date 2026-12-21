@@ -1,6 +1,5 @@
-//! Initial path, one countersigned program per participant. No peer TCP
-//! stream or out-of-band bridge. Keep the very same StreamLink through KK,
-//! full-size path proof and the TUN pump.
+//! Retain the winning signed carrier through KK, full-size proofs and TUN.
+//! The coordinator never receives or forwards a media packet.
 use super::{
     Config, Link,
     path::{Media, RawTcpDatagramCarrier, blocked},
@@ -22,19 +21,28 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[derive(Debug)]
+pub(super) struct OpenDeadline;
+impl std::fmt::Display for OpenDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no peer on predicted tuple")
+    }
+}
+impl std::error::Error for OpenDeadline {}
 struct Flights<'a> {
-    raw: &'a mut StreamLink,
+    media: &'a mut Media,
+    retry: Option<(Vec<u8>, Vec<u8>)>,
     last: Vec<u8>,
     remote: Vec<u8>,
     client: bool,
     keys: [Key; 2],
     end: Instant,
 }
-fn recv(raw: &mut StreamLink, buf: &mut [u8]) -> io::Result<usize> {
+fn recv(raw: &mut Media, buf: &mut [u8]) -> io::Result<usize> {
     raw.service()?;
-    match raw.recv(buf) {
+    match raw.transport()?.recv(buf) {
         Err(e) if blocked(&e) => {
-            raw.wait(None, Duration::from_millis(5))?;
+            raw.wait(None, 5000)?;
             Ok(0)
         }
         r => r,
@@ -49,7 +57,7 @@ impl Write for Flights<'_> {
         self.last.extend_from_slice(msg);
         let mac = hmac::sign(&self.keys[0], &self.last);
         self.last.extend_from_slice(mac.as_ref());
-        self.raw.send(&self.last)?;
+        self.media.transport()?.send(&self.last)?;
         Ok(msg.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -65,10 +73,19 @@ impl Read for Flights<'_> {
         let mut next = Instant::now() + Duration::from_millis(200);
         while Instant::now() < self.end && !interrupted() {
             if self.client && Instant::now() >= next {
-                self.raw.send(&self.last)?;
+                self.media.transport()?.send(&self.last)?;
                 next = Instant::now() + Duration::from_millis(200);
             }
-            let n = recv(self.raw, &mut buf)?;
+            let n = recv(self.media, &mut buf)?;
+            if let Some((nom, ack)) = &self.retry
+                && &buf[..n] == nom
+                && Instant::now() >= next
+            {
+                self.media.confirm();
+                self.media.transport()?.send(ack)?;
+                next = Instant::now() + Duration::from_millis(90);
+                continue;
+            }
             if n != dst.len() + 36
                 || !buf.starts_with(b"CKK1")
                 || hmac::verify(&self.keys[1], &buf[..n - 32], &buf[n - 32..n]).is_err()
@@ -79,7 +96,7 @@ impl Read for Flights<'_> {
             self.remote.extend_from_slice(&buf[..n]);
             // Possession of the per-direction bootstrap key and H authenticates
             // this envelope. No TUN exists until KK and both full probes pass.
-            self.raw.confirm();
+            self.media.confirm();
             return Ok(dst.len());
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "signed KK flight"))
@@ -126,14 +143,11 @@ impl Proof<'_> {
                 next = Instant::now() + Duration::from_millis(170);
                 seq += 1;
             }
-            let Media::Raw(r) = &mut link.media else {
-                anyhow::bail!("expected signed raw carrier")
-            };
-            let n = recv(&mut r.0, &mut buf)?;
+            let n = recv(&mut link.media, &mut buf)?;
             if !self.cfg.client && &buf[..n] == received && Instant::now() >= retry {
                 // Lost second flight. Repeat only on the identical verified
                 // first flight, never run KK twice or retransmit media.
-                r.0.send(sent)?;
+                link.media.transport()?.send(sent)?;
                 retry = Instant::now() + Duration::from_millis(150);
                 continue;
             }
@@ -154,7 +168,7 @@ impl Proof<'_> {
                     })
                     .is_ok()
             {
-                r.0.confirm();
+                link.media.confirm();
                 if first.is_none() {
                     first = Some(self.start.elapsed().as_micros() as u64);
                     let v = self.ctl.report(self.g, Some(link.pid), "ok")?;
@@ -202,6 +216,7 @@ pub(super) fn establish(
     keys: PeerKeys,
     file: &MemberFile,
     start: Instant,
+    socket: Option<std::net::UdpSocket>,
 ) -> Result<Option<Link>> {
     let i = usize::from(!c.client);
     let plan: Decision = serde_json::from_value(g.plan()["nat"].clone())?;
@@ -239,8 +254,12 @@ pub(super) fn establish(
             &[b"CT1/paired/v1", label, &[slot as u8], &g.hash()].concat(),
         )
     };
-    let isn = [i, 1 - i]
-        .map(|s| u32::from_be_bytes(derive(b"/isn/", s).as_ref()[..4].try_into().unwrap()));
+    let opening = &g.plan()["opening"];
+    let isn = [i, 1 - i].map(|s| {
+        let mask = u32::from_be_bytes(derive(b"/isn/", s).as_ref()[..4].try_into().unwrap());
+        let contribution = opening[["isnA", "isnB"][s]].as_u64().unwrap_or_default() as u32;
+        mask ^ contribution
+    });
     let flight_keys = [i, 1 - i].map(|s| Key::new(HMAC_SHA256, derive(b"/kk/", s).as_ref()));
     let snapshot = ctl.watch(g.attempt(), 0)?;
     ensure!(
@@ -248,70 +267,109 @@ pub(super) fn establish(
         "plan no longer active"
     );
     ctl.current(g)?;
-    let permit = g.raw_permit(ctl)?;
+    let paths = g.path_permit(ctl)?;
+    let mut alternate = None;
+    let mut raw = None;
+    let mut batch = None;
+    if paths.as_ref().is_none_or(|p| p.tcp) {
+        let mut permit = g.raw_permit(ctl)?;
+        if let Some(v4) = permit.take_ipv4() {
+            let v4_isn = [i, 1 - i].map(|s| {
+                let separate =
+                    u32::from_be_bytes(derive(b"/v4/", s).as_ref()[..4].try_into().unwrap());
+                separate ^ isn[usize::from(s != i)]
+            });
+            alternate = Some(
+                StreamLink::signed_pair(ctl.control_socket()?, v4, v4_isn)
+                    .context("signed IPv4 alternate")?,
+            );
+        }
+        if plan.batch.is_some() {
+            batch = Some(
+                conwutun_platform::PendingBatch::bind(ctl.control_socket()?, permit, isn)
+                    .context("exclusive candidates")?,
+            );
+        } else {
+            raw = Some(
+                StreamLink::signed_pair(ctl.control_socket()?, permit, isn)
+                    .context("exclusive pair")?,
+            );
+        }
+    }
     println!(
         "AUTHORIZED {}",
         json!({"candidate_authority":plan.candidate_authority,
         "hash":hex::encode(g.hash()),"family":if c.peer.is_ipv6(){6}else{4},
-        "max_pending":conwutun_platform::admission::batch::MAX_PENDING})
+        "max_pending":conwutun_platform::admission::batch::MAX_PENDING,
+        "udp_legs":paths.as_ref().map_or(0,|p|p.legs.len())})
     );
-    let (mut raw, offset, edge, end) = if let Some(batch) = &plan.batch {
-        {
-            let pending = conwutun_platform::PendingBatch::bind(ctl.control_socket()?, permit, isn)
-                .context("exclusive candidates")?;
-            ctl.await_start(g)?;
-            let now = Instant::now();
-            let clock = ctl.clock.now();
-            let offset = clock.saturating_sub(g.start());
-            ensure!(offset <= 125000, "missed start");
-            let edge = start.elapsed().as_micros();
-            let end = now
-                + Duration::from_micros(g.end().saturating_sub(clock + ctl.clock.uncertainty()));
-            let r = pending
-                .run(now - Duration::from_micros(offset), end)
-                .context("batch open")?;
+    ctl.await_start(g)?;
+    let now = Instant::now();
+    let clock = ctl.clock.now();
+    let offset = clock.saturating_sub(g.start());
+    ensure!(offset <= 125000, "missed start by {offset} us");
+    let edge = start.elapsed().as_micros();
+    let origin = now - Duration::from_micros(offset);
+    let end = now + Duration::from_micros(g.end().saturating_sub(clock + ctl.clock.uncertainty()));
+    let delay = paths.as_ref().map_or(0, |p| u64::from(p.raw_delay_ms));
+    let choice = if let Some(paths) = paths {
+        let race = super::race::Race {
+            keys: [i, 1 - i].map(|s| Key::new(HMAC_SHA256, derive(b"/path/", s).as_ref())),
+            paths,
+            raw: raw.take(),
+            alternate,
+            socket,
+        };
+        race.run(c, ctl, g, origin, end, batch.is_some())?
+    } else {
+        None
+    };
+    let (mut media, method, retry) = if let Some(winner) = choice {
+        drop(batch);
+        (
+            winner.media,
+            winner.method.unwrap_or(&plan.method),
+            winner.retry,
+        )
+    } else {
+        let link = if let Some(pending) = batch {
+            let at = origin + Duration::from_millis(delay);
+            while Instant::now() < at {
+                ensure!(!interrupted());
+                std::thread::sleep(
+                    at.saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(3)),
+                );
+            }
+            ctl.current(g)?;
+            let r = pending.run(at, end).context("batch open")?;
             println!(
                 "BATCH {}",
-                json!({"index":batch.round.index,"sent_us":r.sent_us,
+                json!({"index":plan.batch.as_ref().unwrap().round.index,"sent_us":r.sent_us,
                 "winner":r.index,"phase":r.phase,"elapsed_us":start.elapsed().as_micros()})
             );
             std::io::stdout().flush()?;
             let Some(link) = r.link else { return Ok(None) };
             (c.local, c.peer) = r.tuple.context("missing winning tuple")?;
-            (link, offset, edge, end)
-        }
-    } else {
-        let mut raw = StreamLink::signed_pair(ctl.control_socket()?, permit, isn)
-            .context("exclusive pair")?;
-        #[cfg(target_os = "linux")]
-        if plan.fixture && c.local.is_ipv4() && plan.nat_exit_hops[i].is_some() {
-            let at = g.start().saturating_sub(25_000);
-            while ctl.clock.now() < at {
-                ensure!(!interrupted());
-                std::thread::sleep(Duration::from_micros(
-                    at.saturating_sub(ctl.clock.now()).min(3000),
-                ));
-            }
-            ctl.current(g)?;
-            if ctl.clock.now() < g.start() {
-                raw.fixture_observation()?;
-            }
-        }
-        ctl.await_start(g)?;
-        let offset = ctl.clock.now().saturating_sub(g.start());
-        ensure!(offset <= 125000, "missed start");
-        let remaining = g
-            .end()
-            .saturating_sub(ctl.clock.now() + ctl.clock.uncertainty());
-        let end = Instant::now() + Duration::from_micros(remaining);
-        let edge = start.elapsed().as_micros();
-        raw.establish_before(end.min(Instant::now() + Duration::from_millis(1500)))
-            .context("simultaneous open")?;
-        (raw, offset, edge, end)
+            link
+        } else {
+            let mut raw = raw.context("missing primary")?;
+            let until = end.min(Instant::now() + Duration::from_millis(1500));
+            super::opening::Opening::new(opening, i, c.local.is_ipv4(), origin)?
+                .establish(&mut raw, until)
+                .context("signed opening")?;
+            raw
+        };
+        (
+            Media::Raw(Box::new(RawTcpDatagramCarrier(link))),
+            plan.method.as_str(),
+            None,
+        )
     };
     let established = start.elapsed().as_micros();
     let mut kk = Flights {
-        raw: &mut raw,
+        media: &mut media,
+        retry,
         last: Vec::new(),
         remote: Vec::new(),
         client: c.client,
@@ -322,14 +380,18 @@ pub(super) fn establish(
         .on_pair(&mut kk, g)
         .context("Noise KK on signed pair")?;
     let kk_us = start.elapsed().as_micros();
-    let cap = channel.set_budget(c.ceiling, c.local.is_ipv6())?;
+    let cap = if c.udp {
+        channel.set_udp_budget(c.ceiling, c.local.is_ipv6())?
+    } else {
+        channel.set_budget(c.ceiling, c.local.is_ipv6())?
+    };
     ensure!((1148..=MTU).contains(&cap), "media budget");
     let (sent, received) = (kk.last, kk.remote);
     let mut link = Link {
         channel,
         cap,
         pid,
-        media: Media::Raw(Box::new(RawTcpDatagramCarrier(raw))),
+        media,
         ctrl: None,
     };
     let first = Proof {
@@ -343,16 +405,12 @@ pub(super) fn establish(
     .prove(&mut link, &sent, &received)
     .context("bidirectional path proof")?;
     ctl.current(g)?;
-    let counters = link
-        .media
-        .transport()?
-        .counters(false)?
-        .context("no media counters")?;
+    let counters = link.media.transport()?.counters(false)?.unwrap_or_default();
     println!(
         "ADMITTED {}",
-        json!({"pid":hex::encode(pid),"slot":i,"method":plan.method,"elapsed_us":start.elapsed().as_micros(),
+        json!({"pid":hex::encode(pid),"slot":i,"method":method,"elapsed_us":start.elapsed().as_micros(),
         "start_offset_us":offset,"start_us":edge,"established_us":established,"kk_us":kk_us,
-        "first_us":first,"tx":counters.frames,"auth":"KK","carrier":"raw-ct1","peer_tcp_connections":0,
+        "first_us":first,"tx":counters.frames,"auth":"KK","carrier":if c.udp {"udp-ct1"} else {"raw-ct1"},"peer_tcp_connections":0,
         "family":if c.peer.is_ipv6(){6}else{4}})
     );
     Ok(Some(link))

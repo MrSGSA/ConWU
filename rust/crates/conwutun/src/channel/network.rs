@@ -148,7 +148,7 @@ impl PeerKeys {
         let i = usize::from(!self.client);
         let p = g.selected();
         ensure!(
-            g.plan()["carrier"] == "raw-ct1"
+            matches!(g.plan()["carrier"].as_str(), Some("raw-ct1" | "udp-ct1"))
                 && p.datagram()
                 && g.offers()[i].pin(p)? == self.noise.public(),
             "missing signed KK binding"

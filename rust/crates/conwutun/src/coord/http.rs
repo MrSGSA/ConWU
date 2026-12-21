@@ -383,6 +383,13 @@ impl Server {
         let tls = Self::tls(cfg)?;
         let state = Arc::new(Mutex::new(Instance::new(cfg)?));
         let stop = Arc::new(AtomicBool::new(false));
+        let udp = crate::nat::udp::bind(
+            cfg.public
+                .directory
+                .nat
+                .as_ref()
+                .and_then(|n| n.udp_observers),
+        )?;
         let mut listeners = vec![(listener, None)];
         if let Some(nat) = &cfg.public.directory.nat {
             ensure!(cfg.direct, "no observations through proxies");
@@ -400,6 +407,25 @@ impl Server {
                 while !done.load(Ordering::Acquire) && !conwutun_platform::interrupted() {
                     tasks.retain(|h| !h.is_finished());
                     let mut busy = false;
+                    // At most one bounded request per socket per turn. Invalid
+                    // packets receive no reply, and cannot starve TLS accepts.
+                    for socket in udp.iter().take(crate::nat::COUNT) {
+                        let mut buf = [0u8; 1200];
+                        if let Ok((n, peer)) = socket.recv_from(&mut buf) {
+                            let replies = service
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("service state"))?
+                                .udp(&buf[..n], peer, socket.local_addr()?);
+                            if let Ok(replies) = replies {
+                                busy = true;
+                                for (index, reply) in replies {
+                                    if let Some(sender) = udp.get(index) {
+                                        let _ = sender.send_to(&reply, peer);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for (listener, addr) in &listeners {
                         match listener.accept() {
                             Ok((s, remote)) => {

@@ -12,6 +12,9 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+mod focused;
+pub use focused::compile_timed;
+
 pub const STEP_MS: u16 = 17;
 pub const MAX_PENDING: u16 = 256;
 pub const LONG_ROUNDS: u8 = 6;
@@ -24,13 +27,14 @@ pub enum Mode {
     #[default]
     Interactive,
     Background,
+    PrePunch,
     FixtureShort,
 }
 impl Mode {
     pub fn cooldown_ms(self) -> u32 {
         match self {
             Self::Interactive => 0,
-            Self::Background => 130_000,
+            Self::Background | Self::PrePunch => 130_000,
             Self::FixtureShort => 11_000,
         }
     }
@@ -74,8 +78,27 @@ pub struct Round {
     pub initial: Option<[Block; 2]>,
 }
 impl Round {
+    pub fn recheck(h: String) -> Self {
+        Self {
+            mode: Mode::Interactive,
+            index: 1,
+            previous_h: Some(h),
+            initial: None,
+        }
+    }
+    pub fn is_recheck(&self) -> bool {
+        self.mode == Mode::Interactive
+            && self.index == 1
+            && self.initial.is_none()
+            && self.previous_h.as_ref().is_some_and(|h| {
+                B64.decode(h).is_ok_and(|v| {
+                    v.len() == 32 && v.iter().any(|x| *x != 0) && B64.encode(v) == *h
+                })
+            })
+    }
     pub fn valid(&self) -> bool {
         match (&self.previous_h, self.initial) {
+            (Some(_), None) => self.is_recheck(),
             (None, None) => self.index == 0,
             (Some(h), Some(b)) => {
                 self.mode != Mode::Interactive
@@ -83,7 +106,15 @@ impl Round {
                     && B64.decode(h).is_ok_and(|v| {
                         v.len() == 32 && v.iter().any(|x| *x != 0) && B64.encode(v) == *h
                     })
-                    && b.iter().all(|x| x.valid() && x.width <= 1024)
+                    && b.iter().all(|x| {
+                        x.valid()
+                            && x.width
+                                <= if self.mode == Mode::PrePunch {
+                                    2048
+                                } else {
+                                    1024
+                                }
+                    })
             }
             _ => false,
         }
@@ -96,6 +127,8 @@ pub enum Strategy {
     DeltaBlock,
     TwoBlocks,
     Pool,
+    FixedPair,
+    MovingWindow,
 }
 impl Strategy {
     pub fn signed_method(self, fixture: bool) -> &'static str {
@@ -112,6 +145,8 @@ impl Strategy {
             Self::DeltaBlock => "fixture_delta_block",
             Self::TwoBlocks => "fixture_two_blocks",
             Self::Pool => "fixture_pool",
+            Self::FixedPair => "fixed_pair",
+            Self::MovingWindow => "moving_window",
         }
     }
 }
@@ -127,9 +162,18 @@ pub struct Stage {
 }
 impl Stage {
     fn new(blocks: [Option<Block>; 2], counts: [u16; 2], start_ms: u32, anchor: usize) -> Self {
+        Self::paced(blocks, counts, start_ms, anchor, STEP_MS)
+    }
+    fn paced(
+        blocks: [Option<Block>; 2],
+        counts: [u16; 2],
+        start_ms: u32,
+        anchor: usize,
+        step_ms: u16,
+    ) -> Self {
         // Allow one millisecond scheduling slack per step plus a guard.
         // A late sender never catches up by compressing the step.
-        let span = |n: u16| u32::from(n) * u32::from(STEP_MS + 1) + 90;
+        let span = |n: u16| u32::from(n) * u32::from(step_ms + 1) + 90;
         let reply_ms = start_ms + span(counts[anchor]);
         let end_ms = reply_ms + span(counts[1 - anchor]) + SETTLE_MS;
         Self {
@@ -359,7 +403,7 @@ pub fn compile_observed(
     port: u16,
     seed: [u8; 32],
 ) -> Checked<Schedule> {
-    if round.mode == Mode::FixtureShort {
+    if matches!(round.mode, Mode::FixtureShort | Mode::PrePunch) {
         return Err("invalid_round");
     }
     compile_pair(samples, round, port, seed, false)
@@ -371,7 +415,7 @@ fn compile_pair(
     seed: [u8; 32],
     fixture: bool,
 ) -> Checked<Schedule> {
-    if !round.valid() || !media_port(port) {
+    if !round.valid() || round.is_recheck() || !media_port(port) {
         return Err("invalid_round");
     }
     let maps = samples.map(super::profile::classify);
@@ -389,6 +433,9 @@ fn compile_pair(
         {
             return Err("outside_authority");
         }
+    }
+    if round.mode == Mode::PrePunch {
+        return Err("invalid_round");
     }
     let long = round.mode != Mode::Interactive;
     let (anchor, strategy) = match blocks {

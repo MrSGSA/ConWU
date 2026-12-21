@@ -74,7 +74,7 @@ impl Mapping {
                 "最小对齐块是宽度下界，未拟合出下一端口，不能证明随机分布或端口所有权"
             }
             Self::SmallPoolMultiIp { .. } => "当前批次复用了少量出口，只允许已签收的地址和稳定端口",
-            Self::LargePoolMultiIp { .. } => "六次观测超过四个出口，不发起建连",
+            Self::LargePoolMultiIp { .. } => "六次观测超过四个出口，不推测该地址族的对端",
             Self::WideRandomEdm { .. } => "端口离散，六个样本无法证明全空间均匀随机",
             Self::Inconclusive => "证据不足，不外推",
         }

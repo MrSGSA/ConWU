@@ -45,7 +45,7 @@ fn poll(fd: RawFd, tun: Option<&Tun>, delay: Duration) -> io::Result<()> {
 pub struct UdpWait(UdpSocket);
 impl UdpWait {
     pub fn new(udp: &UdpSocket) -> io::Result<Self> {
-        let (level, opt) = if udp.peer_addr()?.is_ipv4() {
+        let (level, opt) = if udp.local_addr()?.is_ipv4() {
             (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
         } else {
             (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)

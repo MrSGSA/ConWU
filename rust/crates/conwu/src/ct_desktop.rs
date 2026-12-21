@@ -73,6 +73,10 @@ enum Connection {
         nat_exit_hops: Option<u8>,
         #[serde(default)]
         background: bool,
+        #[serde(default, rename = "pre_punch", alias = "prePunch")]
+        pre_punch: bool,
+        #[serde(default)]
+        auto_map: bool,
     },
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -143,8 +147,14 @@ impl Config {
                 owner,
                 tag,
                 nat_exit_hops,
-                ..
+                background,
+                pre_punch,
+                auto_map,
             } => {
+                ensure!(
+                    !(*background && *pre_punch) && !(self.probe && (*pre_punch || *auto_map)),
+                    "预打洞与 background 模式互斥，探测模式不能预打洞或申请映射"
+                );
                 let url = url::Url::parse(base_url)?;
                 ensure!(
                     url.scheme() == "https"
@@ -163,7 +173,7 @@ impl Config {
                 );
                 ensure!(
                     matches!(self.profile, Profile::Fast | Profile::Stealth),
-                    "TCP 映射回执仅授权 D 档，UDP 与 T-Dual 需选择直连"
+                    "协调模式只支持 D 档。UDP 自动切换需要独立的签名观测"
                 );
             }
         }
@@ -199,6 +209,8 @@ impl Config {
                 tag,
                 nat_exit_hops,
                 background,
+                pre_punch,
+                auto_map,
             } => {
                 let mut a = vec![
                     "nat-connect".into(),
@@ -220,6 +232,12 @@ impl Config {
                 ];
                 if let Some(n) = nat_exit_hops {
                     a.extend(["--nat-exit-hops".into(), n.to_string()]);
+                }
+                if *auto_map {
+                    a.push("--auto-map".into());
+                }
+                if *pre_punch {
+                    a.extend(["--rounds".into(), "pre-punch".into()]);
                 }
                 if *background {
                     a.extend(["--rounds".into(), "background".into()]);
@@ -388,7 +406,14 @@ impl Job {
             if terminal {
                 waiting = Some(epoch);
             }
-            for _ in 0..30 {
+            let pre_punch = matches!(
+                config.connection,
+                Connection::Coordinator {
+                    pre_punch: true,
+                    ..
+                }
+            );
+            for _ in 0..runtime.retry_ticks(pre_punch) {
                 if self.stop.is_cancelled() || self.epoch.load(Ordering::Acquire) != epoch {
                     break;
                 }

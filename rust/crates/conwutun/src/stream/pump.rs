@@ -27,6 +27,51 @@ const MASK: [bool; 5] = [true; 5];
 const BATCH: usize = 32;
 const HEARTBEAT: u64 = 100_000;
 const DEAD: u64 = 8_000_000;
+const IDLE_PING: u64 = 10_000_000;
+const IDLE_DEAD: u64 = 35_000_000;
+
+struct KeepAlive {
+    active_until: u64,
+    resumed: u64,
+    last_data: u64,
+    next: u64,
+}
+impl KeepAlive {
+    fn new(pre_punch: bool) -> Self {
+        Self {
+            active_until: if pre_punch { 0 } else { u64::MAX },
+            resumed: 0,
+            last_data: 0,
+            next: 0,
+        }
+    }
+    fn activity(&mut self, now: u64, stats: &Stats) {
+        // Control echoes and TUN packets dropped by the ACL are not
+        // business traffic. Counting either keeps the fast timer alive.
+        let data = stats.rx_bytes.saturating_add(stats.tx_bytes);
+        if self.last_data != data && self.active_until != u64::MAX {
+            if now >= self.active_until {
+                self.resumed = now;
+                self.next = now;
+            }
+            self.last_data = data;
+            self.active_until = now.saturating_add(IDLE_PING);
+        }
+    }
+    fn due(&mut self, now: u64, last_echo: u64) -> Result<bool> {
+        if now < self.next {
+            return Ok(false);
+        }
+        let idle = now >= self.active_until;
+        let dead = if idle { IDLE_DEAD } else { DEAD };
+        ensure!(
+            now.saturating_sub(last_echo.max(self.resumed)) < dead,
+            "no authenticated echo"
+        );
+        self.next = now + if idle { IDLE_PING } else { HEARTBEAT };
+        Ok(true)
+    }
+}
 const SECOND: u64 = 1_000_000;
 
 #[derive(Default, Serialize)]
@@ -453,7 +498,7 @@ pub(super) fn run(
     let cpu = ProcessTime::now();
     let start = Instant::now();
     let mut last = (0u64, 0u64, 0u64, Duration::ZERO);
-    let mut ping = 0;
+    let mut keep = KeepAlive::new(c.pre_punch);
     let mut tick = SECOND;
     let end = if c.seconds == 0 {
         u64::MAX
@@ -468,17 +513,16 @@ pub(super) fn run(
         if now >= end {
             break "duration";
         }
-        if now >= ping {
+        keep.activity(now, &tx.stats);
+        if keep.due(now, rx.last_echo)? {
             if !link.alive()? {
                 break "control-eof";
             }
-            ensure!(now - rx.last_echo < DEAD, "no authenticated echo for 8 s");
             ensure!(!link.channel.check_age(now)?, "session renewal required");
             if let Media::Dual(d) = &mut link.media {
                 d.check_age(now)?;
             }
             rx.ping(now, &mut tx)?;
-            ping = now + HEARTBEAT;
         }
         let mut again = rx.drain(now, c, link, &mut tx, &mut join, tun.as_deref_mut())?;
         if rx.closed || link.media.closed() {
@@ -519,7 +563,7 @@ pub(super) fn run(
             tick = now + SECOND;
         }
         if !again {
-            let target = tx.next(now).min(ping).min(tick).min(end);
+            let target = tx.next(now).min(keep.next).min(tick).min(end);
             let left = target.saturating_sub(now_us(start));
             if left != 0 {
                 link.media.wait(tun.as_deref(), left)?
@@ -547,6 +591,31 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn warm_link_only_changes_control_frequency_and_expires_without_echo() {
+        let mut k = super::KeepAlive::new(true);
+        assert!(k.due(0, 0).unwrap());
+        assert!(!k.due(9_999_999, 1).unwrap());
+        let mut stats = Stats {
+            read: 2,
+            acl_out: 2,
+            delivered: [2, 0, 0, 0, 0],
+            probe_echo: 1,
+            ..Stats::default()
+        };
+        k.activity(9_999_999, &stats);
+        assert!(!k.due(9_999_999, 1).unwrap());
+        stats.rx_bytes = 1280;
+        k.activity(9_999_999, &stats);
+        assert!(k.due(9_999_999, 1).unwrap());
+        assert_eq!(k.next, 10_099_999);
+        assert!(k.due(18_000_000, 1).is_err());
+        let mut idle = super::KeepAlive::new(true);
+        for n in 0..4 {
+            assert!(idle.due(n * 10_000_000, 0).unwrap());
+        }
+        assert!(idle.due(40_000_000, 0).is_err());
+    }
     use super::*;
     #[test]
     fn coalesced_wakes_preserve_rate_without_banking_idle_or_expired_credit() {

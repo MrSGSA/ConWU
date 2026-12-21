@@ -76,6 +76,8 @@ function ctDraft(cfg={}){
   ctMode:c.mode||'direct',ctRole:cfg.role||'client',ctProfile:cfg.profile||'d-fast',
   ctCredential:cfg.credential||'ct-pair.key',ctLocal:c.local||'',ctPeer:c.peer||'',
   ctBaseUrl:c.baseUrl||'',ctOwner:c.owner||'',ctTag:c.tag||'desktop',
+  ctRounds:(c.pre_punch||c.prePunch)?'pre-punch':c.background?'background':'interactive',
+  ctMapping:c.autoMap?'auto':'off',
   ctBase:String(cfg.base||47989),ctRate:cfg.pacingMbps||60,ctOriginal:cfg,
  };
 }
@@ -84,7 +86,7 @@ function ctSettings(d){
  const connection=d.ctMode==='direct'?
   {mode:'direct',local:d.ctLocal.trim(),peer:d.ctPeer.trim(),vip:c.vip,peerVip:c.peerVip}:
   {mode:'coordinator',baseUrl:d.ctBaseUrl.trim(),owner:d.ctOwner.trim(),tag:d.ctTag.trim(),
-   natExitHops:c.natExitHops,background:c.background||false};
+   natExitHops:c.natExitHops,background:d.ctRounds==='background',pre_punch:d.ctRounds==='pre-punch',autoMap:d.ctMapping==='auto'};
  return {pathSelection:'conwutun-only',directMode:d.ctMode==='direct',discoveryMode:'direct',
    pkarrPublish:false,tcpStun:[],pkarrGateways:[],
    conwutun:{...old,role:d.ctRole,credential:d.ctCredential.trim(),profile:d.ctProfile,
@@ -105,7 +107,10 @@ function ctEditor(d){
     '<p class="hint">IPv6 请用 [地址]:端口。Sunshine 端同时需要下一位 TCP 端口。</p>':
     field('ctBaseUrl','签发时的 HTTPS 基址','https://host.example:24443/stream')+
     field('ctOwner','Owner Pin · 独立核对后填写','P-256 所有者公钥')+
-    field('ctTag','双方一致的会话标识','desktop')}
+    field('ctTag','双方一致的会话标识','desktop')+
+    choice('ctRounds','双端打洞策略',[['interactive','按需连接'],['background','后台重试'],['pre-punch','空闲时预打洞并保活']])+
+    choice('ctMapping','本地网关临时映射',[['off','关闭'],['auto','自动尝试 PCP、NAT-PMP 和 UPnP']])+
+    '<p class="hint">两端请选择同一打洞策略。自动映射仅适用于你有权管理的网关，关闭网络时会请求撤销租约。</p>'}
   ${choice('ctBase','Sunshine 基准端口',[['47989','47989'],['48289','48289']])}
   <label class="field"><span>发送速率上限（Mbps）</span><input type="number" data-key="ctRate" min="1" max="1000" value="${esc(String(d.ctRate))}"></label>
   <p class="hint">两端的档位、速率和基准端口须一致。默认虚拟地址为 Sunshine 10.233.0.1 和 Moonlight 10.233.0.2。</p>`;

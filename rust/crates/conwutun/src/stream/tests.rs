@@ -7,6 +7,29 @@ fn parse(opts: &str) -> Result<Config> {
 const CLIENT: &str = "client --local 192.168.5.2:41111 --peer 192.168.5.1:41111 --profile d-fast";
 const SERVER: &str = "server --local 192.168.5.1:41111 --peer 192.168.5.2:41111 --profile d-fast";
 #[test]
+fn offline_retry_uses_coordinator_phase_and_is_bounded() {
+    for seconds in 0..18 {
+        assert_eq!(standby_ticks(seconds * 1_000_000) + 10 * seconds, 200);
+    }
+    for t in [
+        0,
+        500_000,
+        2_000_000,
+        17_999_999,
+        18_000_000,
+        34_500_000,
+        u64::MAX,
+    ] {
+        let wait = standby_ticks(t);
+        assert!((20..=220).contains(&wait));
+        assert!((t % 20_000_000 + wait * 100_000) % 20_000_000 < 100_000);
+    }
+    let r = Runtime::default();
+    assert_eq!(r.retry_ticks(false), 30);
+    assert_eq!(r.retry_ticks(true), 150);
+}
+
+#[test]
 fn authorization_scope_and_stable_adapter() {
     let c = parse(CLIENT).unwrap();
     let s = parse(SERVER).unwrap();

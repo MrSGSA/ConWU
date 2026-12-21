@@ -33,6 +33,9 @@ struct Provision {
     coordinator: String,
     observers: [std::net::IpAddr; 2],
     observer_port: u16,
+    udp_observer_port: Option<u16>,
+    #[serde(default)]
+    local_pair: bool,
     sources: [std::net::IpAddr; 2],
     port: u16,
     lifetime_hours: u16,
@@ -53,6 +56,8 @@ impl Provision {
             sources,
             self.port,
             identity::NatScope {
+                udp_port: self.udp_observer_port,
+                local_pair: self.local_pair,
                 fixture: false,
                 observer_v6,
                 lifetime_hours: self.lifetime_hours,
@@ -70,7 +75,7 @@ impl Args {
                 k.starts_with("--") && !v.contains_key(&k),
                 "duplicate or malformed argument"
             );
-            let x = if matches!(k.as_str(), "--probe" | "--json") {
+            let x = if matches!(k.as_str(), "--probe" | "--json" | "--auto-map") {
                 String::new()
             } else {
                 args.next()
@@ -127,6 +132,12 @@ pub(super) fn command(
                 coordinator: a.take("--coordinator")?,
                 observers: [a.parse_arg("--ip")?, a.parse_arg("--second-ip")?],
                 observer_port: a.opt("--observer-port", 24501)?,
+                local_pair: false,
+                udp_observer_port: a
+                    .0
+                    .remove("--udp-observer-port")
+                    .map(|v| v.parse())
+                    .transpose()?,
                 sources: [a.parse_arg("--client-ip")?, a.parse_arg("--server-ip")?],
                 port: a.opt("--port", 39400)?,
                 lifetime_hours: a.opt("--lifetime-hours", 24)?,
@@ -175,7 +186,7 @@ pub(super) fn command(
         let mut server = Server::launch(&cfg)?;
         event(
             "LISTENING",
-            json!({"base":cfg.public.base,"observers":cfg.public.directory.nat.as_ref().unwrap().observers}),
+            json!({"base":cfg.public.base,"observers":cfg.public.directory.nat.as_ref().unwrap().observers,"udpObservers":cfg.public.directory.nat.as_ref().and_then(|a|a.udp_observers)}),
         )?;
         while !interrupted() && cfg.public.directory.live(unix_ms()?).is_ok() && server.running() {
             std::thread::sleep(Duration::from_millis(50));
@@ -222,11 +233,23 @@ pub(super) fn command(
         v["total_us"] = (start.elapsed().as_micros() as u64).into();
         if !json_only {
             eprintln!(
-                "NAT {}，六点观测 {:.1} ms，双向签名调度未启动。{}",
+                "{} {}，六点观测 {:.1} ms，双向签名调度未启动。{}",
+                if sample.data.udp_only { "UDP" } else { "TCP" },
                 sample.data.mapping.family(),
                 sample.window_us as f64 / 1000.0,
-                sample.data.mapping.caveat()
+                v["description"].as_str().unwrap_or_default()
             );
+            if let Some(u) = &sample.data.udp {
+                let bound = u
+                    .hops()
+                    .map_or_else(|| "未知".to_owned(), |n| n.to_string());
+                eprintln!(
+                    "UDP {}，过滤 {:?}，到达观测端的 TTL 上界 {}。",
+                    u.mapping().family(),
+                    u.filtering(),
+                    bound
+                );
+            }
         }
         println!("{v}");
         return Ok(());
@@ -248,10 +271,13 @@ pub(super) fn command(
         mode: match a.0.remove("--rounds").as_deref() {
             None | Some("interactive") => Mode::Interactive,
             Some("background") => Mode::Background,
+            Some("pre-punch") if !probe => Mode::PrePunch,
             _ => bail!("unsupported round mode"),
         },
         ..Round::default()
     };
+    let auto_map = a.0.remove("--auto-map").is_some();
+    ensure!(!auto_map || !probe, "probe cannot acquire a gateway lease");
     let seconds = a.opt("--seconds", if probe { 3u64 } else { 0 })?;
     ensure!(
         seconds < 4 * 3600 && (!probe || seconds > 0),
@@ -272,6 +298,30 @@ pub(super) fn command(
     let mut ctl = Client::open(&file, generation, source)?;
     if let Some(lease) = &runtime.lease {
         lease.restore(&mut ctl);
+    }
+    if round.mode == Mode::PrePunch {
+        runtime.coordinator_time = Some((Instant::now(), ctl.clock.now()));
+        // Do not expose a local port or start any mapping flight when alone.
+        ctl.rendezvous(&tag, false)?;
+    }
+    let mapping = if auto_map {
+        let authority = d.nat.as_ref().context("owner scope")?;
+        crate::nat::gateway::Guard::request(
+            source,
+            authority.observers[0].ip(),
+            d.base_port,
+            authority.udp_observers.is_some(),
+        )
+    } else {
+        None
+    };
+    if let Some(guard) = &mapping {
+        event("GATEWAY", json!({"methods":guard.methods}))?;
+    }
+    if round.mode == Mode::PrePunch {
+        // One router can be far slower than the other. Only measure
+        // translation velocity after both sides have finished this step.
+        ctl.rendezvous(&tag, true)?;
     }
     loop {
         let keys = PeerKeys::generate(slot == 0)?;
@@ -310,7 +360,11 @@ pub(super) fn command(
         // six-second wait would fill the service's retired-boot replay set.
         runtime.lease = crate::coord::ReconnectLease::capture(&ctl);
         let g = approval.context("two-party approval")?;
-        ensure!(g.selected() == profile && g.plan()["carrier"] == "raw-ct1" && g.version() == 1);
+        ensure!(
+            g.selected() == profile
+                && matches!(g.plan()["carrier"].as_str(), Some("raw-ct1" | "udp-ct1"))
+                && g.version() == 1
+        );
         let plan: Decision = serde_json::from_value(g.plan()["nat"].clone())?;
         let mut diagnostic = serde_json::to_value(&plan)?;
         diagnostic["endpoints"] = serde_json::Value::Null;
@@ -358,14 +412,37 @@ pub(super) fn command(
             base,
             seconds,
             probe,
+            udp: false,
+            pre_punch: round.mode == Mode::PrePunch,
             rate: u64::from(mbps) * 1_000_000,
             ceiling: usize::from(plan.mtu),
             key_file: None,
         };
-        let Some(link) = super::admit::establish(&mut c, &mut ctl, &g, keys, &file, start)
-            .inspect_err(|_| {
-                let _ = ctl.report(&g, None, "failed");
-            })?
+        let attempt =
+            super::admit::establish(&mut c, &mut ctl, &g, keys, &file, start, sample.socket);
+        let missed = match &attempt {
+            Err(e) => e.is::<super::admit::OpenDeadline>(),
+            Ok(link) => link.is_none(),
+        };
+        if missed
+            && !interrupted()
+            && round == Round::default()
+            && g.plan()["limits"]["resample"] == 1
+        {
+            // No extrapolation across a possible allocator reset. Both sides
+            // first retire this H. The only permitted repair is one new
+            // signed flight, never a widened search around the old port.
+            ctl.exhausted(&g)?;
+            round = Round::recheck(crate::coord::codec::b64(g.hash()));
+            event(
+                "RESAMPLE",
+                json!({"hash":hex::encode(g.hash()),"reason":"prediction_miss"}),
+            )?;
+            continue;
+        }
+        let Some(link) = attempt.inspect_err(|_| {
+            let _ = ctl.report(&g, None, "failed");
+        })?
         else {
             let b = plan.batch.as_ref().context("not a batch")?;
             ctl.exhausted(&g)?;
@@ -395,6 +472,9 @@ pub(super) fn command(
             && let Err(err) = history.save(&file, ctl.clock.utc(), &ev, &plan.strategy())
         {
             eprintln!("history unchanged: {err}");
+        }
+        if let Some(guard) = &mapping {
+            guard.retain(c.local, c.udp);
         }
         drop(file);
         drop(ctl);

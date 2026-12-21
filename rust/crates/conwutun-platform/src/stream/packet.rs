@@ -67,6 +67,14 @@ impl Pair {
         if b.starts_with(b"CKK1") {
             return matches!(b.len(), 116 | 120);
         }
+        // A fixed-size nomination on this already opened stream. The caller
+        // verifies the direction-specific MAC bound to the signed plan.
+        if b.starts_with(b"CT2R") {
+            return b.len() == 38
+                && (b[4] == super::StreamLink::PRIMARY
+                    || (b[4] == super::StreamLink::IPV4_FALLBACK && self.local.is_ipv4()))
+                && (1..=4).contains(&b[5]);
+        }
         let cost = if self.options { 60 } else { 44 };
         (cost..=1280 + cost).contains(&b.len())
             && b[..2] == [0xc7, if self.options { 0xd2 } else { 0xd1 }]
@@ -101,7 +109,7 @@ impl Pair {
         buf: &mut [u8; MAX],
         hops: u8,
     ) -> Option<usize> {
-        if hops != 64 && (h.flags != SYN || !(2..=5).contains(&hops) || self.local.is_ipv6()) {
+        if hops != 64 && (h.flags != SYN || !(1..=8).contains(&hops) || self.local.is_ipv6()) {
             return None;
         }
         match h.flags {
@@ -358,7 +366,7 @@ mod tests {
                 let p = pair(v6, options);
                 for ttl in [0, 1, 2, 3, 4, 5, 6, 63, 65, 255] {
                     let n = p.encode_hops(syn, &[], &mut b, ttl);
-                    assert_eq!(n.is_some(), !v6 && (2..=5).contains(&ttl));
+                    assert_eq!(n.is_some(), !v6 && (1..=8).contains(&ttl));
                     if let Some(n) = n {
                         assert_eq!(b[8], ttl);
                         assert_eq!(p.parse(&b[..n]).unwrap().0.flags, SYN);
@@ -374,6 +382,26 @@ mod tests {
                             ttl
                         )
                         .is_none()
+                    );
+                }
+                let mut vote = [0u8; 39];
+                vote[..5].copy_from_slice(b"CT2R\xff");
+                for code in 0..=5 {
+                    vote[5] = code;
+                    for n in 37..=39 {
+                        let wire = p.encode(data, &vote[..n], &mut b);
+                        assert_eq!(wire.is_some(), n == 38 && (1..=4).contains(&code));
+                        if let Some(size) = wire {
+                            assert_eq!(p.parse(&b[..size]).unwrap().1, &vote[..n]);
+                        }
+                    }
+                }
+                vote[5] = 1;
+                for route in 0..=u8::MAX {
+                    vote[4] = route;
+                    assert_eq!(
+                        p.encode(data, &vote[..38], &mut b).is_some(),
+                        route == 255 || route == 254 && !v6
                     );
                 }
                 for len in 115..=121 {

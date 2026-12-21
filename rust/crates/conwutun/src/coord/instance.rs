@@ -53,6 +53,7 @@ impl Envelope {
         let base = format!("networks/{}/attempts", self.network);
         Ok(match self.op.as_str() {
             "create" if self.attempt == EMPTY => base,
+            "standby" if self.attempt == EMPTY => "standby".into(),
             "ticket" | "observe" | "mapping" => self.op.clone(),
             "offer" | "watch" | "ready" | "result" | "cancel" if self.attempt != EMPTY => {
                 format!("{base}/{}/{}", self.attempt, self.op)
@@ -80,6 +81,7 @@ pub struct Instance {
     tickets: HashMap<String, u64>,
     pub(super) challenges: HashMap<String, u64>,
     observations: crate::nat::probe::Budget,
+    udp: crate::nat::udp::Reflector,
 }
 impl Instance {
     pub fn new(cfg: &ServiceFile) -> Result<Self> {
@@ -100,6 +102,7 @@ impl Instance {
             tickets: HashMap::new(),
             challenges: HashMap::new(),
             observations: Default::default(),
+            udp: Default::default(),
         })
     }
     pub fn replace(&mut self, next: Directory) -> Result<()> {
@@ -109,6 +112,7 @@ impl Instance {
         self.tickets.clear();
         self.challenges.clear();
         self.observations = Default::default();
+        self.udp = Default::default();
         self.directory = next;
         Ok(())
     }
@@ -122,6 +126,24 @@ impl Instance {
         let now = self.now();
         self.request(path, data, peer, forwarded, now)
             .unwrap_or_else(|_| Reply::err(400, "invalid_request"))
+    }
+    pub(super) fn udp(
+        &mut self,
+        input: &[u8],
+        peer: SocketAddr,
+        dest: SocketAddr,
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        ensure!(self.direct);
+        let seen = self.now();
+        let obs = crate::nat::probe::Observed {
+            peer,
+            dest,
+            seen,
+            now: self.ms(seen),
+            instance: &self.id,
+            dir: &self.directory,
+        };
+        self.udp.receive(obs, input, &self.signing)
     }
     pub(super) fn mapping(
         &mut self,
@@ -161,7 +183,8 @@ impl Instance {
             return Ok(Reply::ok(
                 json!({"v":1,"instance":self.id,"profiles":["D-Fast","D-Stealth","T-F","T-S"],"maxLanes":2,
                 "watchMs":0,"observers":if self.direct{vec![&self.observer]}else{vec![]},"serverMs":ms.to_string(),
-                "natObservers":self.directory.nat.as_ref().filter(|_|self.direct).map(|n|n.observers)}),
+                "natObservers":self.directory.nat.as_ref().filter(|_|self.direct).map(|n|n.observers),
+                "udpObservers":self.directory.nat.as_ref().filter(|_|self.direct).and_then(|n|n.udp_observers)}),
             ));
         }
         if path == "time" {
@@ -200,7 +223,15 @@ impl Instance {
             if env.op == "offer" {
                 let ev: crate::nat::Evidence = decode(&env.body["nat"])?;
                 // A small pool must include the live control egress. A large pool
-                // or inconclusive evidence can only yield a signed refusal.
+                // or inconclusive flight cannot authorize an IPv4 target.
+                // A separately signed address family may remain usable.
+                if ev
+                    .udp
+                    .as_ref()
+                    .is_some_and(|u| !u.receipts.iter().any(|r| r.observed.ip() == peer.ip()))
+                {
+                    return Ok(Reply::err(403, "UDP control egress changed"));
+                }
                 if !matches!(
                     ev.mapping,
                     crate::nat::Mapping::LargePoolMultiIp { .. }

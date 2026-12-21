@@ -17,7 +17,7 @@ conwu conwutun server|client --local IP:PORT --peer IP:PORT --key-file FILE
 conwu conwutun --config FILE
 conwu nat-probe --coordinator HTTPS_URL --member FILE --owner PIN [--role client|server] [--json]
 conwu nat-connect --coordinator HTTPS_URL --member FILE --owner PIN --tag FRESH_NAME [--role client|server]
-  [--profile d-fast|d-stealth] [--rounds interactive|background] [--nat-exit-hops 2..5]
+  [--profile d-fast|d-stealth] [--rounds interactive|background|pre-punch] [--auto-map] [--nat-exit-hops 2..5]
   [--base 47989|48289] [--probe] [--seconds N] [--path-mtu 1280..1500] [--pacing-mbps 60]
   [--history EXISTING_DIR --network-id LOCAL_LABEL] [--generation 1]
 conwutun-coordinator issue --config FILE --dir NEW
@@ -40,6 +40,8 @@ pub(super) struct Config {
     pub ceiling: usize,
     pub seconds: u64,
     pub probe: bool,
+    pub udp: bool,
+    pub pre_punch: bool,
     pub(super) key_file: Option<String>,
 }
 impl Config {
@@ -145,11 +147,13 @@ impl Config {
             vip,
             other,
             base,
+            udp: mode == "udp",
             mode,
             profile,
             rate: mbps * 1_000_000,
             seconds,
             probe,
+            pre_punch: false,
             key_file: o.remove("--key-file"),
         })
     }
@@ -189,7 +193,7 @@ impl Config {
     pub fn required(&self) -> usize {
         let v6 = self.local.is_ipv6();
         1280 + self.profile.ct_cost()
-            + if self.mode == "udp" {
+            + if self.udp {
                 if v6 { 48 } else { 28 }
             } else {
                 self.profile.outer_cost(v6)

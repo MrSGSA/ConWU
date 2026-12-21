@@ -3,6 +3,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod admission;
 #[cfg(any(target_os = "linux", windows))]
+mod gateway;
+#[cfg(any(target_os = "linux", windows))]
+pub use gateway::private_gateway;
+#[cfg(any(target_os = "linux", windows))]
 mod stream;
 #[cfg(any(target_os = "linux", windows))]
 pub use stream::PendingBatch;

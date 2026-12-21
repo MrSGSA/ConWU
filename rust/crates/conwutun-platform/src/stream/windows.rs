@@ -105,7 +105,7 @@ pub struct UdpWait {
 }
 impl UdpWait {
     pub fn new(udp: &UdpSocket) -> io::Result<Self> {
-        let (level, opt) = if udp.peer_addr()?.is_ipv6() {
+        let (level, opt) = if udp.local_addr()?.is_ipv6() {
             (IPPROTO_IPV6, IPV6_DONTFRAG)
         } else {
             (IPPROTO_IP, IP_DONTFRAGMENT)
@@ -572,4 +572,46 @@ fn inbound_filters_are_exact_and_fit_the_pinned_compiler() -> io::Result<()> {
         println!("Pinned WinDivert filter compiler verified both families, no device opened");
     }
     Ok(())
+}
+
+#[test]
+fn udp_notification_owns_only_its_clone_and_releases_the_port() -> io::Result<()> {
+    let sender = UdpSocket::bind("127.0.0.1:0")?;
+    let mut receiver = UdpSocket::bind("127.0.0.1:0")?;
+    let local = receiver.local_addr()?;
+    for byte in 0..8 {
+        let mut event = UdpWait::new(&receiver)?;
+        sender.send_to(&[byte], local)?;
+        event.wait(None, Duration::from_millis(500))?;
+        let mut read = [0];
+        assert_eq!(receiver.recv_from(&mut read)?, (1, sender.local_addr()?));
+        assert_eq!(read[0], byte);
+        drop(receiver);
+        assert!(UdpSocket::bind(local).is_err());
+        drop(event);
+        receiver = UdpSocket::bind(local)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_port_setup_closes_only_the_completed_opens() {
+    unsafe extern "C" fn release(h: HANDLE) -> i32 {
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        // SAFETY: successful fake handles point to live, distinct counters.
+        unsafe { *h.cast::<u32>() += 1 };
+        1
+    }
+    let mut calls = [0_u32; 2];
+    let result = (|| -> io::Result<()> {
+        let _one = owned(ptr::from_mut(&mut calls[0]).cast(), release)?;
+        let _two = owned(ptr::from_mut(&mut calls[1]).cast(), release)?;
+        let _never = owned(INVALID_HANDLE_VALUE, release)?;
+        Ok(())
+    })();
+    assert!(result.is_err());
+    assert!(owned(ptr::null_mut(), release).is_err());
+    assert_eq!(calls, [1, 1]);
 }

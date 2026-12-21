@@ -353,3 +353,6 @@ impl Drop for Tun {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

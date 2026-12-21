@@ -3,9 +3,11 @@ mod admit;
 mod config;
 mod dual;
 mod nat;
+mod opening;
 mod path;
 mod pieces;
 mod pump;
+mod race;
 #[cfg(test)]
 mod tests;
 
@@ -24,17 +26,22 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
         args.first().map(String::as_str),
         Some("client" | "server" | "nat-connect")
     ) && !args.iter().any(|v| v == "--probe" || v == "--seconds");
+    let pre_punch = retry && args.windows(2).any(|s| s == ["--rounds", "pre-punch"]);
     let mut runtime = Runtime::default();
     loop {
         let result = runtime.attempt(args.iter().cloned());
         if interrupted() {
             return Ok(());
         }
-        if !retry || runtime.tun.is_none() || result.as_ref().is_err_and(terminal) {
+        if !retry || (runtime.tun.is_none() && !pre_punch) || result.as_ref().is_err_and(terminal) {
             return result;
         }
-        eprintln!("会话已中断，保留固定适配器并重新协商。");
-        for _ in 0..30 {
+        if runtime.tun.is_some() {
+            eprintln!("会话已中断，保留固定适配器并重新协商。");
+        } else {
+            eprintln!("等待双方在线后重新预打洞。");
+        }
+        for _ in 0..runtime.retry_ticks(pre_punch) {
             if interrupted() {
                 return Ok(());
             }
@@ -97,9 +104,15 @@ pub enum Status {
 #[derive(Default)]
 pub struct Runtime {
     lease: Option<crate::coord::ReconnectLease>,
+    coordinator_time: Option<(std::time::Instant, u64)>,
     tun: Option<conwutun_platform::Tun>,
     pair: Option<[std::net::Ipv4Addr; 2]>,
     on_ready: Option<Box<dyn FnMut(Status)>>,
+}
+fn standby_ticks(clock: u64) -> u64 {
+    // The next shared 20-second boundary at least 2 seconds away.
+    let phase = (clock % 20_000_000 + 2_000_000) % 20_000_000;
+    (22_000_000 - phase).div_ceil(100_000)
 }
 impl Runtime {
     pub fn with_status(on_ready: impl FnMut(Status) + 'static) -> Self {
@@ -129,7 +142,19 @@ impl Runtime {
         }
         Ok(())
     }
+    /// Number of 100ms interruptible sleeps. A permanently offset pair
+    /// of independent timers could otherwise miss every online window.
+    pub fn retry_ticks(&self, pre_punch: bool) -> u64 {
+        if !pre_punch {
+            return 30;
+        }
+        let Some((at, clock)) = self.coordinator_time else {
+            return 150;
+        };
+        standby_ticks(clock.saturating_add(at.elapsed().as_micros() as u64))
+    }
     pub fn attempt(&mut self, args: impl Iterator<Item = String>) -> Result<()> {
+        self.coordinator_time = None;
         let mut a = args.peekable();
         match a.peek().map(String::as_str) {
             None | Some("--help" | "-h") => {

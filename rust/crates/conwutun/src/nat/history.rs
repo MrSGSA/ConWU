@@ -83,7 +83,11 @@ impl History {
         let mut r = Record {
             key: self.key.clone(),
             method: method.into(),
-            hops: e.nat_exit_hops,
+            // Only the manual M1 hint may be cached. The TTL witness is
+            // evidence about a single flight and route, never a later one.
+            hops: e.nat_exit_hops.filter(|&n| {
+                (2..=5).contains(&n) && e.udp.as_ref().and_then(|u| u.hops()) != Some(n)
+            }),
             expires: (now + AGE_MS).to_string(),
             sig: String::new(),
         };

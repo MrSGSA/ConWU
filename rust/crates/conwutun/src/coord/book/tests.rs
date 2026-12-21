@@ -125,6 +125,18 @@ fn long_round_needs_both_exhaustions_a_full_cooldown_and_the_same_parent() -> Re
         send(&mut book, &m, resume - 1)?.value["reason"],
         "gateway_cooldown"
     );
+    // A forged short refit must not bypass a live block cooldown.
+    let mut forged = m.clone();
+    forged.body["nat"]["round"] = json!(nat::Round::recheck(b64(h)));
+    assert_eq!(
+        send(&mut book, &forged, resume - 1)?.value["reason"],
+        "expired_refit"
+    );
+    book.refit_until = resume + 1000;
+    assert_eq!(
+        send(&mut book, &forged, resume - 1)?.value["reason"],
+        "missing_exhausted_parent"
+    );
     let mut altered = m.clone();
     altered.body["nat"]["round"]["previousH"] = b64([5; 32]).into();
     assert_eq!(

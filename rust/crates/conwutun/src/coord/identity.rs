@@ -253,6 +253,8 @@ fn save(p: &Path, t: &impl Serialize) -> Result<()> {
     Ok(())
 }
 pub struct NatScope {
+    pub udp_port: Option<u16>,
+    pub local_pair: bool,
     pub fixture: bool,
     pub observer_v6: Option<IpAddr>,
     pub lifetime_hours: u16,
@@ -305,6 +307,8 @@ impl Kit {
             sources,
             data_port,
             NatScope {
+                udp_port: None,
+                local_pair: false,
                 fixture,
                 observer_v6: None,
                 lifetime_hours: 4,
@@ -324,6 +328,12 @@ impl Kit {
             "lifetime must be 1..720 hours"
         );
         ensure!((1025..=65532).contains(&observer_port));
+        ensure!(
+            scope.udp_port.is_none_or(|p| (1025..=65532).contains(&p)
+                && !scope.fixture
+                && addresses[0].is_ipv4()),
+            "invalid UDP port or scope"
+        );
         let observers = std::array::from_fn(|i| {
             SocketAddr::new(addresses[i % 2], observer_port + (i / 2) as u16)
         });
@@ -386,6 +396,10 @@ impl Kit {
                 base: public.base.clone(),
                 tls_digest: b64(crate::hash(&[pair.cert.der().as_ref()])),
                 observers,
+                local_pair: scope.local_pair,
+                udp_observers: scope.udp_port.map(|p| {
+                    std::array::from_fn(|i| SocketAddr::new(observers[i].ip(), p + (i / 2) as u16))
+                }),
                 candidate_authority: !scope.fixture,
                 observer_v6: scope
                     .observer_v6

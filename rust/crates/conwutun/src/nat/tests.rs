@@ -59,6 +59,9 @@ pub(crate) fn flight(k: &Kit, slot: usize, ps: [u16; 6]) -> Result<(Envelope, Ev
         candidate_authority: d.nat.as_ref().unwrap().candidate_authority,
         mapping: classify(receipts.each_ref().map(|r| r.observed)),
         receipts,
+        udp: None,
+        udp_only: false,
+        local_pair: false,
         nat_exit_hops: Some(3),
         cached: false,
         prior_strategy: None,
@@ -353,6 +356,8 @@ fn production_authority_needs_owner_pin_twelve_receipts_and_both_ready_signature
         [vec!["10.1.0.7".parse()?], vec!["172.16.1.3".parse()?]],
         39400,
         identity::NatScope {
+            udp_port: None,
+            local_pair: false,
             fixture: false,
             observer_v6: None,
             lifetime_hours: 1,
@@ -498,6 +503,8 @@ fn verify_dual_pool(fixture: bool) -> Result<()> {
         [0, 1].map(|i| vec![fixture_source(i, false), fixture_source(i, true)]),
         39400,
         identity::NatScope {
+            udp_port: (!fixture).then_some(24511),
+            local_pair: false,
             fixture,
             observer_v6: (!fixture).then_some(fixture_observers(true)[0]),
             lifetime_hours: 1,
@@ -561,6 +568,90 @@ fn verify_dual_pool(fixture: bool) -> Result<()> {
         Ok(())
     };
     verify(&plan)?;
+    if !fixture {
+        let mut unsigned_hop = plan.clone();
+        unsigned_hop["nat"]["natExitHops"][0] = 8.into();
+        assert!(
+            verify(&unsigned_hop).is_err(),
+            "unsigned TTL outside manual range"
+        );
+        // Re-sign H after every mutation to exercise the last raw I/O
+        // boundary, independently of the two endpoint approvals.
+        let mut first = a.receipts[0].clone();
+        first.batch = id();
+        first.nonce = id();
+        first.destination = d.nat.as_ref().unwrap().udp_observers.unwrap()[0];
+        first.sig = sign(&service, udp::DOMAIN, &first.data()?);
+        let mut witness =
+            json!({"cookie":first.sig,"nonce":id(),"ttl":8,"source":first.destination,"index":0});
+        witness["sig"] = sign(&service, b"ConWU-CT1-change-source-v2", &canon(&witness)?).into();
+        let mut proved = unsigned_hop.clone();
+        proved["udpProof"] = json!([{"receipts":[first],"threshold":witness},null]);
+        verify(&proved)?;
+        for field in ["ttl", "source", "nonce", "cookie", "sig"] {
+            let mut changed = proved.clone();
+            changed["udpProof"][0]["threshold"][field] = json!(null);
+            assert!(verify(&changed).is_err(), "tampered TTL {field}");
+        }
+        let mut changed = proved.clone();
+        changed["udpProof"][0]["receipts"][0]["sig"] =
+            sign(&service, OBS_DOMAIN, &first.data()?).into();
+        assert!(verify(&changed).is_err(), "cross-protocol signature");
+        let mut isolated = a.clone();
+        for (i, r) in isolated.receipts.iter_mut().enumerate() {
+            r.observed.set_ip([192, 0, 2, 1 + 4 * i as u8].into());
+            r.sig = sign(&service, OBS_DOMAIN, &r.data()?);
+        }
+        isolated.mapping = classify(isolated.receipts.each_ref().map(|r| r.observed));
+        assert!(matches!(isolated.mapping, Mapping::LargePoolMultiIp { .. }));
+        isolated.check(d, &ma, unix_ms()?)?;
+        let mut independent = plan.clone();
+        independent["mappingProof"][0] = json!(isolated.receipts);
+        independent["nat"] = json!(Decision::derive([&isolated, &b])?);
+        assert_eq!(independent["nat"]["method"], "v6_simultaneous");
+        verify(&independent)?;
+        let mut missing = b.clone();
+        missing.ipv6 = None;
+        missing.ipv6_receipt = None;
+        assert_eq!(
+            Decision::derive([&isolated, &missing])?.reason.as_deref(),
+            Some("large_pool_multi_ip")
+        );
+        for key in ["mappingProof", "ipv6Proof"] {
+            let mut bad = independent.clone();
+            bad[key][0] = json!(null);
+            assert!(
+                verify(&bad).is_err(),
+                "a signed decision must retain both proofs"
+            );
+        }
+        let mut exact = plan.clone();
+        for r in &mut a.receipts {
+            r.observed = SocketAddr::from(([192, 0, 2, 1], 39400));
+            r.sig = sign(&service, OBS_DOMAIN, &r.data()?);
+        }
+        a.mapping = classify(a.receipts.each_ref().map(|r| r.observed));
+        exact["mappingProof"][0] = json!(a.receipts);
+        exact["nat"] = json!(Decision::derive([&a, &b])?);
+        exact["paths"] = json!({"tcp":true,"rawDelayMs":0,"legs":[],
+            "ipv4":[a.receipts[0].observed,b.receipts[0].observed]});
+        verify(&exact)?;
+        for wrong in [
+            "192.0.2.1:3389",
+            "192.0.2.1:39401",
+            "192.0.2.9:39400",
+            "203.0.113.2:24501",
+            "10.233.0.1:39400",
+            "[2001:db8:1::2]:39400",
+        ] {
+            let mut bad = exact.clone();
+            bad["paths"]["ipv4"][0] = wrong.into();
+            assert!(verify(&bad).is_err(), "arbitrary signed alternate");
+        }
+        let mut pool = plan.clone();
+        pool["paths"] = exact["paths"].clone();
+        assert!(verify(&pool).is_err());
+    }
     for i in 0..if fixture { 7 } else { 11 } {
         let mut bad = plan.clone();
         match i {

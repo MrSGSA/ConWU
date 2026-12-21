@@ -262,12 +262,34 @@ impl Round {
                     |c| c.len() <= 16 && c.iter().all(|(k, v)| k.len() <= 48 && v.is_u64())
                 ));
                 let reason = b["reason"].as_str().context("reason")?;
-                if b["phase"] == "failed" && b["pid"].is_null() && reason == "batch_exhausted" {
+                if b["phase"] == "failed" && b["pid"].is_null() && reason == "prediction_miss" {
+                    ensure!(
+                        self.plan["limits"]["resample"] == 1
+                            && self.plan["recheckOf"].is_null()
+                            && self.results == [None, None]
+                            && self.plan["nat"]["batch"].is_null()
+                            && now.saturating_sub(number(&self.plan["startUs"])?) >= 1_350_000,
+                        "premature or conflicting prediction miss"
+                    );
+                    self.exhausted[i] = true;
+                    self.cursor += 1;
+                    if self.exhausted == [true; 2] {
+                        self.set(Cancelled, "prediction_miss");
+                    }
+                } else if b["phase"] == "failed"
+                    && b["pid"].is_null()
+                    && reason == "batch_exhausted"
+                {
                     let batch: crate::nat::Batch = decode(&self.plan["nat"]["batch"])?;
                     let elapsed = now.saturating_sub(number(&self.plan["startUs"])?);
                     ensure!(
                         self.results == [None, None]
-                            && elapsed + 5_000 >= u64::from(batch.end_ms()) * 1000,
+                            && elapsed + 5_000
+                                >= (u64::from(batch.end_ms())
+                                    + self.plan["paths"]["rawDelayMs"]
+                                        .as_u64()
+                                        .unwrap_or_default())
+                                    * 1000,
                         "early or conflicting exhaustion"
                     );
                     self.exhausted[i] = true;
@@ -353,7 +375,11 @@ pub(super) struct Book {
     // One directory, one pair of subscribers. A new tag or boot cannot
     // evade the recovery interval, replay a parent H or fork a round.
     blocked_until: u64,
+    // Two phases, two owner-pinned slots. Only a tag digest and an
+    // expiration are retained. There is no peer address or payload here.
+    standby: [[Option<(crate::Digest, u64)>; 2]; 2],
     continuation: Option<(crate::nat::Round, Intent, [Lease; 2])>,
+    refit_until: u64,
 }
 impl Book {
     fn parent_matches(&self, s: &Intent) -> bool {
@@ -480,6 +506,31 @@ impl Book {
         if e.op == "create" {
             return self.create(e, challenges, now, ms);
         }
+        if e.op == "standby" {
+            fields(&e.body, &["instance", "tag", "prepared"])?;
+            let slot = e.slot as usize;
+            let phase = usize::from(e.body["prepared"].as_bool().context("standby phase")?);
+            let tag = e.body["tag"].as_str().context("standby tag")?;
+            Intent::open(tag).check()?;
+            ensure!(
+                dir.nat
+                    .as_ref()
+                    .is_some_and(|n| n.candidate_authority && !n.fixture)
+                    && dec(&e.issued_ms)?.abs_diff(ms) <= 1_000
+                    && !self.retired.contains(&(slot, e.boot.clone()))
+                    && (self.leases[slot].boot != e.boot
+                        || dec(&e.generation)? >= self.leases[slot].generation),
+                "inactive standby"
+            );
+            if now < self.blocked_until {
+                return Ok(Reply::err(429, "gateway_cooldown"));
+            }
+            let key = crate::hash(&[tag.as_bytes()]);
+            let row = &mut self.standby[phase];
+            row[slot] = Some((key, now + 1_000_000));
+            let paired = row[1 - slot].is_some_and(|(other, expiry)| key == other && now < expiry);
+            return Ok(Reply::ok(json!({"paired":paired})));
+        }
         let Some(mut r) = self.rounds.get(&e.attempt).cloned() else {
             return Ok(Reply::err(404, "attempt"));
         };
@@ -495,10 +546,16 @@ impl Book {
             return Ok(Reply::err(409, "parent_changed"));
         }
         if e.op == "offer" && dir.nat.is_some() {
-            if now < self.blocked_until {
+            let o: crate::nat::Evidence = decode(&e.body["nat"])?;
+            // A refit is part of a two-flight, 26-tuple reservation.
+            // It must match the exhausted H, intent and both live leases
+            // below. Keep the cooldown in force for every other attempt.
+            if now < self.blocked_until && !o.round.is_recheck() {
                 return Ok(Reply::err(429, "gateway_cooldown"));
             }
-            let o: crate::nat::Evidence = decode(&e.body["nat"])?;
+            if o.round.is_recheck() && now >= self.refit_until {
+                return Ok(Reply::err(409, "expired_refit"));
+            }
             if o.round.index > 0
                 && !self.continuation.as_ref().is_some_and(|(next, s, l)| {
                     next == &o.round && s == &r.spec && l == &self.leases
@@ -510,10 +567,22 @@ impl Book {
         let old_phase = r.phase;
         let reply = r.transition(e, dir, now, ms)?;
         if reply.status == 200 {
+            if old_phase != r.phase && r.phase == Armed {
+                self.continuation = None;
+            }
+            if old_phase != r.phase
+                && r.phase == Cancelled
+                && r.exhausted == [true; 2]
+                && r.plan["limits"]["resample"] == 1
+                && r.plan["recheckOf"].is_null()
+            {
+                self.refit_until = now + 6_000_000;
+                let next = crate::nat::Round::recheck(b64(digest(&r.plan)?));
+                self.continuation = Some((next, r.spec.clone(), self.leases.clone()));
+            }
             if old_phase != r.phase && !r.plan["nat"]["batch"].is_null() {
                 let batch: crate::nat::Batch = decode(&r.plan["nat"]["batch"])?;
                 if r.phase == Armed {
-                    self.continuation = None;
                     self.blocked_until = r.until + 130_000_000;
                 } else if r.phase == Cancelled
                     && r.exhausted == [true; 2]

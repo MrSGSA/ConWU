@@ -2,6 +2,7 @@
 //! offers, receipts, clock, lease and policy. Repeat identity, H and pair
 //! checks here so that no public constructor takes an arbitrary destination.
 pub mod batch;
+pub mod motion;
 pub mod profile;
 mod proof;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -105,9 +106,10 @@ pub struct Permit {
     pub(crate) options: bool,
     fixture: bool,
     pub(crate) hops: Option<u8>,
-    pub(crate) lane: Option<(Vec<batch::Candidate>, bool, u32)>,
+    pub(crate) lane: Option<(Vec<batch::Candidate>, bool, u32, u16)>,
     issued: Instant,
     pub(crate) expires: u128,
+    alternate: Option<Box<Self>>,
 }
 impl Permit {
     pub fn verify(
@@ -227,7 +229,13 @@ impl Permit {
                 || ep.is_ipv6() != (v6 || dual)
                 || !unicast(source)
                 || source == endpoints[1 - i].ip()
-                || hops[i].is_some_and(|n| !(2..=5).contains(&n))
+                || hops[i].is_some_and(|n| {
+                    if fixture {
+                        !(2..=5).contains(&n)
+                    } else {
+                        !(1..=8).contains(&n)
+                    }
+                })
                 || (fixture
                     && (source != fixture_source(i, v6)
                         || (!multiple && !fixture_pair(i, ep.ip()))))
@@ -258,7 +266,50 @@ impl Permit {
         } else {
             None
         };
+        // The alternate is part of the same H. Derive it here from the
+        // verified TCP proof, never from a second caller-supplied target.
+        let alternate = if !p["paths"]["ipv4"].is_null() {
+            let q: [SocketAddr; 2] =
+                serde_json::from_value(p["paths"]["ipv4"].clone()).map_err(|_| denied())?;
+            if !dual
+                || fixture
+                || multiple
+                || p["paths"]["tcp"] != true
+                || q[0].ip() == q[1].ip()
+                || q.iter().enumerate().any(|(j, ep)| {
+                    !ep.is_ipv4()
+                        || !media_port(ep.port())
+                        || !unicast(ep.ip())
+                        || sources[1 - j] == ep.ip()
+                        || p["nat"]["mappings"][j]["kind"] != "Eim"
+                        || p["nat"]["vip"]
+                            .as_array()
+                            .is_none_or(|v| v.iter().any(|ip| *ip == ep.ip().to_string()))
+                        || p["mappingProof"][j].as_array().is_none_or(|v| {
+                            v.len() != 6 || v.iter().any(|r| r["observed"] != ep.to_string())
+                        })
+                })
+            {
+                return Err(denied());
+            }
+            Some(Box::new(Self {
+                local: SocketAddr::new(sources[i], port),
+                source: sources[i],
+                peer: q[1 - i],
+                control: observers[0].ip(),
+                options,
+                fixture,
+                hops: hops[i],
+                lane: None,
+                issued: Instant::now(),
+                expires,
+                alternate: None,
+            }))
+        } else {
+            None
+        };
         Ok(Self {
+            alternate,
             local: SocketAddr::new(if dual { endpoints[i].ip() } else { sources[i] }, port),
             source: sources[i],
             peer,
@@ -271,11 +322,15 @@ impl Permit {
                     std::mem::take(&mut s.lanes[i]),
                     s.batch.anchor as usize == i,
                     s.batch.end_ms(),
+                    s.batch.step_ms,
                 )
             }),
             issued: Instant::now(),
             expires,
         })
+    }
+    pub fn take_ipv4(&mut self) -> Option<Self> {
+        self.alternate.take().map(|v| *v)
     }
     pub(crate) fn bind(self, local: SocketAddr, observer: SocketAddr) -> io::Result<Self> {
         if self.issued.elapsed().as_millis() > 500

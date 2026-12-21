@@ -6,10 +6,33 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
     net::{Shutdown, TcpStream},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
+
+// Gate *new* four-tuples across both transports. Replies, UDP cookies and
+// TTL checks reuse the first mapping. Use the actual dispatch time after
+// every wakeup: a late worker must not compress subsequent intervals.
+pub(super) struct ProbePace(Mutex<Instant>);
+impl ProbePace {
+    pub(super) fn wait(&self, at: Instant, end: Instant) -> Result<Instant> {
+        thread::sleep(at.saturating_duration_since(Instant::now()));
+        let mut next = self.0.lock().map_err(|_| anyhow::anyhow!("probe clock"))?;
+        ensure!(
+            *next < end && !conwutun_platform::interrupted(),
+            "late flight"
+        );
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        ensure!(
+            now < end && !conwutun_platform::interrupted(),
+            "late dispatch"
+        );
+        *next = now + Duration::from_millis(17);
+        Ok(now)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Budget {
@@ -40,6 +63,23 @@ impl Budget {
         data: Value,
         secret: &SigningKey,
     ) -> Result<Value> {
+        self.issue(obs, data, secret, false)
+    }
+    pub(super) fn udp(
+        &mut self,
+        obs: Observed<'_>,
+        data: Value,
+        secret: &SigningKey,
+    ) -> Result<Value> {
+        self.issue(obs, data, secret, true)
+    }
+    fn issue(
+        &mut self,
+        obs: Observed<'_>,
+        data: Value,
+        secret: &SigningKey,
+        udp: bool,
+    ) -> Result<Value> {
         let Observed {
             peer,
             dest,
@@ -52,7 +92,7 @@ impl Budget {
         let authority = dir.nat.as_ref().context("no observers")?;
         let env: Envelope = decode(&data)?;
         ensure!(
-            env.op == "mapping"
+            env.op == if udp { "udp-map" } else { "mapping" }
                 && env.attempt == crate::coord::codec::b64([0u8; 16])
                 && dec(&env.issued_ms)?.abs_diff(now) <= 5000
                 && unicast(peer.ip()),
@@ -64,12 +104,18 @@ impl Budget {
         bytes::<16>(&req.nonce)?;
         ensure!(
             req.instance == instance
-                && authority
-                    .observers
-                    .iter()
-                    .chain(&authority.observer_v6)
-                    .nth(req.index as usize)
-                    == Some(&dest)
+                && (if udp {
+                    authority
+                        .udp_observers
+                        .as_ref()
+                        .and_then(|list| list.get(req.index as usize))
+                } else {
+                    authority
+                        .observers
+                        .iter()
+                        .chain(&authority.observer_v6)
+                        .nth(req.index as usize)
+                }) == Some(&dest)
                 && req.source_port == dir.base_port
                 && peer.ip().is_ipv4() == dest.ip().is_ipv4(),
             "observer scope"
@@ -103,16 +149,36 @@ impl Budget {
             expires_ms: (now + TTL_MS).min(dec(&dir.expires_ms)?).to_string(),
             sig: String::new(),
         };
-        r.sig = sign(secret, OBS_DOMAIN, &r.data()?);
+        r.sig = sign(
+            secret,
+            if udp { udp::DOMAIN } else { OBS_DOMAIN },
+            &r.data()?,
+        );
         Ok(serde_json::to_value(r)?)
     }
 }
 pub struct Sample {
     pub data: Evidence,
     pub window_us: u64,
+    pub socket: Option<std::net::UdpSocket>,
 }
 impl Sample {
     pub fn report(&self) -> Value {
+        let mut report = self.primary_report();
+        report["tcp_available"] = (!self.data.udp_only).into();
+        if let Some(u) = &self.data.udp {
+            report["udp"] = u.report();
+            if self.data.udp_only {
+                report["description"] = "独立 UDP 六点观测，未取得完整 TCP 回执".into();
+                report["filtering"] = json!(u.filtering());
+            }
+            if u.hops().is_some() && self.data.nat_exit_hops == u.hops() {
+                report["hops_origin"] = "observer_ttl_bound".into();
+            }
+        }
+        report
+    }
+    fn primary_report(&self) -> Value {
         let m = &self.data.mapping;
         let next = if let Mapping::PbaRandom {
             block_base,
@@ -158,7 +224,7 @@ impl Sample {
         json!({"kind":"ct1/nat-probe/1","mapping":mapping,"description":m.caveat(),"filtering":"unknown",
             "aligned_parent_width":next.map(|b|b.width),"candidate_authority":false,
             "nat_exit_hops":self.data.nat_exit_hops,"hops_origin":if self.data.nat_exit_hops.is_some(){"configured"}else{"unknown"},
-            "window_us":self.window_us,"window_target_ms":BATCH_MS,"observed_ip_count":ips.len(),
+            "motion":self.data.movement(),"window_us":self.window_us,"window_target_ms":BATCH_MS,"observed_ip_count":ips.len(),
             "ipv6_observed":self.data.ipv6_receipt.is_some() || self.data.receipts[0].observed.is_ipv6(),
             "samples":samples,"authenticated":true})
     }
@@ -169,6 +235,75 @@ impl Client {
             hops.is_none_or(|n| (2..=5).contains(&n)),
             "nat_exit_hops must be 2..5"
         );
+        let gate = ProbePace(Mutex::new(Instant::now()));
+        let Some(targets) = self
+            .public
+            .directory
+            .nat
+            .as_ref()
+            .and_then(|a| a.udp_observers)
+        else {
+            return self.sample_tcp(hops, &gate, None);
+        };
+        let (tcp, udp) = thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let clock = &gate;
+            let work = scope.spawn(move || self.udp_sample(targets, clock, rx));
+            let tcp = self.sample_tcp(hops, clock, Some(tx));
+            (
+                tcp,
+                work.join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("UDP observation failure"))),
+            )
+        });
+        ensure!(!conwutun_platform::interrupted(), "interrupted");
+        let (flight, socket) = match udp {
+            Ok(pair) => pair,
+            Err(_) => return tcp,
+        };
+        let mut sample = match tcp {
+            Ok(sample) => sample,
+            Err(_) => Sample {
+                window_us: dec(&flight.receipts[5].seen_us)? - dec(&flight.receipts[0].seen_us)?,
+                socket: None,
+                data: Evidence {
+                    receipts: flight.receipts.clone(),
+                    udp: None,
+                    udp_only: true,
+                    local_pair: self
+                        .public
+                        .directory
+                        .nat
+                        .as_ref()
+                        .is_some_and(|a| a.local_pair),
+                    round: Round::default(),
+                    ipv6: None,
+                    ipv6_receipt: None,
+                    candidate_authority: true,
+                    mapping: flight.mapping(),
+                    nat_exit_hops: None,
+                    cached: false,
+                    prior_strategy: None,
+                    mtu: 1280,
+                    service_base: 47989,
+                    vip: [[10, 233, 0, 2].into(), [10, 233, 0, 1].into()],
+                    probe_only: true,
+                    fixture: false,
+                    pace_mbps: 60,
+                },
+            },
+        };
+        sample.data.nat_exit_hops = hops.or_else(|| flight.hops());
+        sample.data.udp = Some(Box::new(flight));
+        sample.socket = Some(socket);
+        Ok(sample)
+    }
+    fn sample_tcp(
+        &self,
+        hops: Option<u8>,
+        gate: &ProbePace,
+        launch: Option<mpsc::Sender<Instant>>,
+    ) -> Result<Sample> {
         let d = &self.public.directory;
         let a = d.nat.as_ref().context("no signed observers")?;
         ensure!(
@@ -209,14 +344,17 @@ impl Client {
         let mut receipts = Vec::new();
         let start = Instant::now();
         let end = start + Duration::from_millis(BATCH_MS);
+        if let Some(tx) = launch {
+            let _ = tx.send(start);
+        }
         thread::scope(|scope| -> Result<()> {
             let (tx, rx) = mpsc::channel();
             for (i, (dest, env, nonce, socket, mut transport)) in flights.into_iter().enumerate() {
                 let done = tx.clone();
                 scope.spawn(move || {
                     let run = || -> Result<Receipt> {
-                        let at = start + Duration::from_millis(i as u64 * 6);
-                        thread::sleep(at.saturating_duration_since(Instant::now()));
+                        let at = start + Duration::from_millis([0, 17, 34, 115, 140, 168][i]);
+                        gate.wait(at, end)?;
                         let left = end
                             .checked_duration_since(Instant::now())
                             .context("late probe")?;
@@ -265,8 +403,17 @@ impl Client {
             ipv6: None,
             ipv6_receipt: None,
             candidate_authority: a.candidate_authority,
-            mapping: classify(receipts.each_ref().map(|r| r.observed)),
+            mapping: motion::fit(
+                receipts.each_ref().map(|r| r.observed),
+                receipts
+                    .each_ref()
+                    .map(|r| r.seen_us.parse().unwrap_or_default()),
+            )
+            .0,
             receipts,
+            udp: None,
+            udp_only: false,
+            local_pair: a.local_pair,
             nat_exit_hops: hops,
             cached: false,
             prior_strategy: None,
@@ -305,9 +452,15 @@ impl Client {
                 socket.set_only_v6(true)?;
                 socket.set_reuse_address(true)?;
                 socket.bind(&source.into())?;
-                let timeout = Duration::from_millis(BATCH_MS);
+                // IPv6 may have to resolve neighbours on both links first.
+                // Its proof is outside the six-point IPv4 sampling window.
+                let timeout = Duration::from_millis(800);
                 let until = Instant::now() + timeout;
-                socket.connect_timeout(&dest.into(), timeout)?;
+                gate.wait(Instant::now(), until)?;
+                socket.connect_timeout(
+                    &dest.into(),
+                    until.saturating_duration_since(Instant::now()),
+                )?;
                 let r: Receipt = decode(&t.sample(socket.into(), &json!(env), until)?)?;
                 ensure!(r.nonce == nonce && r.observed == source && Instant::now() <= until);
                 Ok(r)
@@ -318,6 +471,36 @@ impl Client {
                 data.check(d, &first, self.clock.utc())?;
             }
         }
-        Ok(Sample { data, window_us })
+        Ok(Sample {
+            data,
+            window_us,
+            socket: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn late_workers_cannot_compress_observation_gaps() {
+        let start = Instant::now();
+        let pace = ProbePace(Mutex::new(start));
+        let end = start + Duration::from_secs(1);
+        let mut times = thread::scope(|s| {
+            let jobs: Vec<_> = (0..5)
+                .map(|_| s.spawn(|| pace.wait(start, end).unwrap()))
+                .collect();
+            jobs.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        times.sort_unstable();
+        assert!(
+            times
+                .windows(2)
+                .all(|w| w[1] - w[0] >= Duration::from_millis(17))
+        );
+        assert!(pace.wait(start, start).is_err());
     }
 }

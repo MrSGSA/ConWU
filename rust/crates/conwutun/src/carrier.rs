@@ -24,8 +24,32 @@ pub trait DatagramCarrier: Send {
     }
 }
 
-pub struct StandardUdp(UdpSocket);
+pub struct StandardUdp(
+    UdpSocket,
+    Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+);
 impl StandardUdp {
+    /// Only used after the H-bound path check proved both directions.
+    /// Receive and transmit endpoints may differ under EDM with EIF/ADF.
+    pub(crate) fn pinned(
+        socket: UdpSocket,
+        tx: std::net::SocketAddr,
+        rx: std::net::SocketAddr,
+    ) -> io::Result<Self> {
+        if tx == rx {
+            socket.connect(tx)?;
+            return Self::connected(socket);
+        }
+        if tx.ip() != rx.ip()
+            || !crate::nat::unicast(tx.ip())
+            || !crate::nat::media_port(tx.port())
+            || !crate::nat::media_port(rx.port())
+            || socket.local_addr()?.is_ipv4() != rx.is_ipv4()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self(socket, Some((tx, rx))))
+    }
     pub fn connected(socket: UdpSocket) -> io::Result<Self> {
         let peer = socket.peer_addr()?;
         let local = socket.local_addr()?;
@@ -45,7 +69,7 @@ impl StandardUdp {
         }
         socket.set_read_timeout(Some(std::time::Duration::from_millis(25)))?;
         socket.set_write_timeout(Some(std::time::Duration::from_millis(100)))?;
-        Ok(Self(socket))
+        Ok(Self(socket, None))
     }
 }
 impl DatagramCarrier for StandardUdp {
@@ -59,7 +83,8 @@ impl DatagramCarrier for StandardUdp {
                 "invalid CT record size",
             ));
         }
-        self.0.send(data)
+        self.1
+            .map_or_else(|| self.0.send(data), |(tx, _)| self.0.send_to(data, tx))
     }
     fn recv(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         // Keep room for a sentinel byte. Truncated records must not validate
@@ -70,7 +95,14 @@ impl DatagramCarrier for StandardUdp {
                 "short UDP read buffer",
             ));
         }
-        match self.0.recv(buffer) {
+        let received = if let Some((_, rx)) = self.1 {
+            self.0
+                .recv_from(buffer)
+                .map(|(n, peer)| if peer == rx { n } else { 0 })
+        } else {
+            self.0.recv(buffer)
+        };
+        match received {
             Ok(n) if n > crate::wire::WIRE_MAX => Ok(0),
             #[cfg(windows)]
             Err(e) if e.raw_os_error() == Some(10040) => Ok(0),
@@ -78,7 +110,7 @@ impl DatagramCarrier for StandardUdp {
         }
     }
     fn reader(&self) -> io::Result<Box<dyn DatagramCarrier>> {
-        Ok(Box::new(Self(self.0.try_clone()?)))
+        Ok(Box::new(Self(self.0.try_clone()?, self.1)))
     }
 }
 #[cfg(target_os = "linux")]

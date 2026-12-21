@@ -8,7 +8,9 @@
       "mode": "coordinator",
       "baseUrl": "https://coord.example.invalid:24443/owner/stream",
       "owner": "REPLACE_WITH_VERIFIED_OWNER_PIN",
-      "tag": "m1-test-01"
+      "tag": "m2-pair-01",
+      "pre_punch": false,
+      "autoMap": false
     },
     "base": 47989,
     "pathMtu": 1500,

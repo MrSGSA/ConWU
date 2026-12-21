@@ -8,11 +8,45 @@ use std::{thread, time::Duration};
 pub struct Grant {
     pub(super) plan: Value,
     pub(super) offers: [Offer; 2],
+    signed_offers: Option<Box<[Envelope; 2]>>,
     hash: Digest,
     selected: Profile,
     approvals: Option<[String; 2]>,
 }
 impl Grant {
+    pub(crate) fn path_permit(&self, c: &Client) -> Result<Option<crate::nat::routes::Paths>> {
+        if self.plan["paths"].is_null() {
+            return Ok(None);
+        }
+        c.current(self)?;
+        let d = &c.public.directory;
+        let ms = c.clock.utc();
+        d.check(&c.public.owner, ms)?;
+        let signed = self.signed_offers.as_ref().context("missing path offers")?;
+        let approvals = self.approvals.as_ref().context("missing signatures")?;
+        ensure!(
+            digest(&self.plan)? == self.hash && self.version() == 1 && self.selected.datagram()
+        );
+        for (i, e) in signed.iter().enumerate() {
+            e.check(d, &c.clock.instance)?;
+            ensure!(e.attempt == self.attempt() && e.slot as usize == i);
+            verify(&vk(&d.members[i].key)?, READY, &self.hash, &approvals[i])?;
+        }
+        let check = |s: usize| Offer::validate(&signed[s], d, 1, ms, &self.offers[s].spec);
+        let offers = [check(0)?, check(1)?];
+        let w = Window {
+            version: 1,
+            start_us: self.start().to_string(),
+            end_us: self.end().to_string(),
+            previous_h: None,
+            fallback_reason: None,
+        };
+        ensure!(
+            build(signed, &offers, &w)? == self.plan,
+            "wrong path itinerary"
+        );
+        Ok(Some(decode(&self.plan["paths"])?))
+    }
     pub(crate) fn raw_permit(&self, c: &Client) -> Result<conwutun_platform::admission::Permit> {
         c.current(self)?;
         let d = &c.public.directory;
@@ -188,7 +222,10 @@ impl Client {
             capabilities: Caps {
                 sim_open: s.simultaneous,
                 second_lane: true,
-                udp: s.nat.is_none() && s.policy.profiles & 3 != 0,
+                udp: s
+                    .nat
+                    .as_ref()
+                    .map_or(s.policy.profiles & 3 != 0, |n| n.udp.is_some()),
             },
             clock_error_us: self.clock.uncertainty().to_string(),
             rtt_us: self.clock.rtt_us.to_string(),
@@ -279,6 +316,7 @@ impl Client {
         let h = digest(&recomputed)?;
         let selected = profile(raw["selected"].as_str().context("profile")?)?;
         let mut g = Grant {
+            signed_offers: (!recomputed["paths"].is_null()).then(|| Box::new(env)),
             plan: recomputed,
             hash: h,
             offers,
@@ -317,6 +355,23 @@ impl Client {
     pub fn ready(&self, g: &Grant) -> Result<Envelope> {
         self.prepare("ready",g.attempt(),json!({"planVersion":g.version(),"planHash":b64(g.hash),"decision":"accept",
             "reason":"ok","readyUntilUs":g.end().to_string(),"approval":sign(&self.key,READY,&g.hash)}))
+    }
+    /// Two short, authenticated presence signals. Even a positive reply
+    /// grants no candidate. A fresh pair of signed offers is still required.
+    pub(crate) fn rendezvous(&mut self, tag: &str, prepared: bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(if prepared { 16 } else { 3 });
+        while Instant::now() < deadline {
+            ensure!(!conwutun_platform::interrupted(), "standby cancelled");
+            let reply = self.post("standby", EMPTY, json!({"tag":tag,"prepared":prepared}))?;
+            if reply["paired"] == true {
+                return Ok(());
+            }
+            for _ in 0..8 {
+                ensure!(!conwutun_platform::interrupted(), "standby cancelled");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        bail!("peer offline");
     }
     pub fn arm(&mut self, s: &Settings) -> Result<Grant> {
         let c = self.create(&s.spec)?;
@@ -438,13 +493,18 @@ impl Client {
             "phase":if pid.is_some(){"committed"}else{"failed"},"pid":pid.map(b64),"reason":reason,"elapsedMs":elapsed,"counters":{}}))
     }
     pub(crate) fn exhausted(&mut self, g: &Grant) -> Result<()> {
-        let mut v = self.report(g, None, "batch_exhausted")?;
+        let why = if g.plan["limits"]["resample"] == 1 && g.plan["nat"]["batch"].is_null() {
+            "prediction_miss"
+        } else {
+            "batch_exhausted"
+        };
+        let mut v = self.report(g, None, why)?;
         loop {
             ensure!(
                 v["plan"] == *g.plan() && v["results"] == json!([null, null]),
                 "changed exhaustion"
             );
-            if v["state"] == "CANCELLED" && v["reason"] == "batch_exhausted" {
+            if v["state"] == "CANCELLED" && v["reason"] == why {
                 return Ok(());
             }
             ensure!(

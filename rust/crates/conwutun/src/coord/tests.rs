@@ -18,6 +18,62 @@ fn listener(direct: bool, ipv6: bool) -> Result<(Kit, Server)> {
     Ok((kit, server))
 }
 #[test]
+fn standby_does_not_carry_endpoints_or_bypass_membership() -> Result<()> {
+    use crate::nat::{fixture_observers, fixture_source};
+    let kit = Kit::provision(
+        "https://ct1.invalid:24443/lab",
+        fixture_observers(false),
+        24501,
+        [0, 1].map(|i| vec![fixture_source(i, false)]),
+        30400,
+        NatScope {
+            udp_port: None,
+            local_pair: false,
+            fixture: false,
+            observer_v6: None,
+            lifetime_hours: 1,
+        },
+    )?;
+    let mut app = Instance::new(&kit.service)?;
+    let mut e = crate::nat::tests::flight(&kit, 0, [30400; 6])?.0;
+    let instance = app.id.clone();
+    e.op = "standby".to_owned();
+    e.body = json!({"instance":instance,"tag":"pre","prepared":false});
+    let peer = "192.0.2.1:35000".parse()?;
+    let call = |app: &mut Instance, e: &mut Envelope| -> Result<Reply> {
+        e.issued_ms = unix_ms()?.to_string();
+        e.request = id();
+        e.sig = sign(
+            &kit.members[e.slot as usize].key()?,
+            REQUEST,
+            &e.unsigned()?,
+        );
+        Ok(app.handle("standby", json!(e), peer, false))
+    };
+    let first = call(&mut app, &mut e)?.accept()?;
+    assert_eq!(first["paired"], false);
+    assert_eq!(first.as_object().unwrap().len(), 2);
+    assert_eq!(app.handle("standby", json!(e), peer, true).status, 403);
+    e.slot = 1;
+    assert_eq!(app.handle("standby", json!(e), peer, false).status, 401);
+    e.body["tag"] = "other".into();
+    assert_eq!(call(&mut app, &mut e)?.accept()?["paired"], false);
+    e.body["tag"] = "pre".into();
+    e.body["prepared"] = true.into();
+    assert_eq!(call(&mut app, &mut e)?.accept()?["paired"], false);
+    e.body["prepared"] = false.into();
+    e.body["endpoint"] = "198.51.100.99:41200".into();
+    assert_eq!(call(&mut app, &mut e)?.status, 400);
+    e.body.as_object_mut().unwrap().remove("endpoint");
+    let paired = call(&mut app, &mut e)?.accept()?;
+    assert_eq!(paired["paired"], true);
+    assert_eq!(paired.as_object().unwrap().len(), 2);
+    e.attempt = id();
+    assert!(e.route().is_err());
+    Ok(())
+}
+
+#[test]
 fn two_tls_instances_ticket_replay_proxy_and_restart() -> Result<()> {
     let (mut a, mut server) = listener(true, false)?;
     let (b, proxy) = listener(false, true)?;
