@@ -190,6 +190,16 @@ def audit(row, folder, *, formal=False):
             require(x["inverse"] > 0, "unwitnessed TCP path")
     if row.get("ready"):
         data = row["media"]
+        if formal and row.get("case") in {"pre-512", "pre-1024", "pre-2048"}:
+            packets = row.get("idle_packets", [])
+            require(
+                row.get("offline_media") is True
+                and row.get("idle_us", 0) >= 11_200_000
+                and len(packets) == 2
+                and min(packets) > 0
+                and (row["arm"] == "A" or max(packets) < 15),
+                "missing offline idle proof",
+            )
         require(
             row["same_path"]
             and data["udp"] == data["tcp"] == 3

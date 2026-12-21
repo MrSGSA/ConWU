@@ -22,6 +22,7 @@ import smoke
 import topology as net
 from scope import in_ns as run, require
 
+COMPACT = {"delta", "reverse", "r256"}
 DEPTH = {"probe-double", "probe-router"}
 THRESHOLD = {"ttl-media", "ttl-one"}
 PROBES = {"probe", "probe-far", "probe-unknown", *DEPTH}
@@ -589,8 +590,25 @@ def intersections(flows, single):
     return dict(unique=[len(a), len(b)], inverse=common, allocation=failure)
 
 
-def counts(g):
+def pending_tcp(table):
+    """Include control and observation tuples in the UNREPLIED sample."""
+    pending = set()
+    for line in table.splitlines():
+        if "tcp" not in line or "[UNREPLIED]" not in line:
+            continue
+        fields = re.findall(r"(?:src|dst|sport|dport)=(\S+)", line)
+        require(len(fields) == 8, "partial pending TCP entry")
+        pending.add(tuple(fields))
+    return len(pending)
+
+
+def counts(g, unreplied=None):
     tables = g.tables()
+    if unreplied is not None:
+        require(len(tables) == len(unreplied) == 2, "two compact gateways")
+        for i, table in enumerate(tables):
+            unreplied[i] = max(unreplied[i], pending_tcp(table))
+            require(unreplied[i] <= 256, "gateway UNREPLIED cap")
     result = []
     for group, rows in zip(net.peer_entries(g, tables), tables, strict=True):
         udp = {
@@ -794,7 +812,9 @@ def media(g, out, jobs, logs, result, profile):
             )
     if g.case in PRE | conditions.WARM | set(leases.STANDBY):
         before = g.read()["nat"]
+        started = time.monotonic_ns()
         time.sleep(11.2)
+        result["idle_us"] = (time.monotonic_ns() - started) // 1000
         after = g.read()["nat"]
         sent = "sent" if tcp else "sent_udp"
         result["idle_packets"] = [
@@ -925,6 +945,7 @@ def exercise(
     if alone is not None:
         start = time.monotonic()
     peak = [0] * len(g.nats)
+    unreplied = [0, 0] if earlier_m2 and g.case in COMPACT else None
     cleared = []
     cancelled = False
     changed_us = None
@@ -943,7 +964,7 @@ def exercise(
                 break
         else:
             require(elapsed < 23 + (rounds - 1) * 149, "deadline")
-        now = counts(g)
+        now = counts(g, unreplied)
         peak = list(map(max, peak, now))
         require(max(peak) <= 256, "gateway cap")
         if all(smoke.events(log, "READY") for log in logs):
@@ -970,7 +991,7 @@ def exercise(
         time.sleep(0.035 if not exhausted else 0.40)
     # The first READY can race a short final burst. Keep the sampled peak
     # separate from the count of actual sends recorded by each driver.
-    peak = list(map(max, peak, counts(g)))
+    peak = list(map(max, peak, counts(g, unreplied)))
     require(max(peak) <= 256, "end-of-open cap")
     snapshot = g.read()
     result = dict(
@@ -982,6 +1003,8 @@ def exercise(
         nat=snapshot["nat"],
         core=snapshot["core"],
     )
+    if unreplied is not None:
+        result["unreplied_peak"] = unreplied
     if alone is not None:
         result["while_alone"] = alone
         result["lag_s"] = leases.STANDBY[g.case]
@@ -1284,7 +1307,9 @@ def exercise(
             ),
             "missing two-party authorization",
         )
-        if profile == "d-stealth":
+        if profile == "d-stealth" or g.case in UNEVEN_PRE:
+            # Both arms of every unequal-width pre-punch trial also lose
+            # this lab-only control connection before the idle interval.
             # Only our isolated child, launched by this trial's Scope.
             # Confirm process exit before sending the first application bytes.
             require(
@@ -1309,6 +1334,10 @@ def exercise(
             else "exhausted" if smoke.events(logs[0], "EXHAUSTED") else "open_failed"
         )
     return result
+
+
+def valid_compact_comparison(cases, rounds):
+    return rounds == 1 and bool(cases) and set(cases) <= COMPACT
 
 
 def udp_observers(case, baseline, earlier_m2=False, profile="d-fast"):
@@ -1470,8 +1499,10 @@ def main():
     )
     require(len(set(opts.cases)) == len(opts.cases), "duplicate case")
     require(
-        not opts.prior_m2 or set(opts.cases) <= set(BACKGROUND) | set(leases.STANDBY),
-        "motion ablation only",
+        not opts.prior_m2
+        or set(opts.cases) <= set(BACKGROUND) | set(leases.STANDBY)
+        or valid_compact_comparison(opts.cases, opts.rounds),
+        "prior-M2 comparisons need a fixed ablation design",
     )
     require(
         not opts.m1 or not set(opts.cases).intersection(leases.STANDBY),

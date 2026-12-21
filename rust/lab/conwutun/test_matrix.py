@@ -8,6 +8,7 @@ import random
 import tempfile
 import unittest
 
+import compact
 import conditions
 import leases
 import matrix
@@ -19,6 +20,62 @@ import topology as net
 
 
 class MatrixTest(unittest.TestCase):
+    def test_compact_scope_and_exact_power_calculation(self):
+        self.assertEqual(len(summary.campaign_keys(compact.FAMILIES)), 2080)
+        for group in compact.FAMILIES:
+            self.assertTrue(matrix.valid_compact_comparison(group["cases"], 1))
+            for name in group["cases"]:
+                self.assertNotIn(name, matrix.UDP)
+                self.assertTrue(conditions.use_m1(name, "A"))
+                self.assertFalse(conditions.use_m1(name, "B"))
+        for cases, rounds in (
+            ([], 1),
+            (["r256"], 2),
+            (["r256", "r512"], 1),
+            (["mixed"], 1),
+            (["pre"], 1),
+        ):
+            self.assertFalse(matrix.valid_compact_comparison(cases, rounds))
+        a, b, ab = compact.joint(256, 240, 249)
+        exact_width = 1 - 2 * math.comb(128, 6) / math.comb(256, 6)
+        self.assertAlmostEqual(b - a, exact_width * 9 / 250)
+        self.assertTrue(0 < ab < a < b < 249 / 250)
+        with self.assertRaisesRegex(RuntimeError, "model scope"):
+            compact.joint(256, 240, 250)
+        for seq in itertools.product(range(-2, 3), repeat=4):
+            w = list(map(abs, seq))
+            self.assertEqual(
+                compact.probability(w.count(1), w.count(2), abs(sum(seq))),
+                summary.block_sign(seq),
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "no measurements"):
+                compact.audit(Path(tmp))
+
+    def test_unreplied_includes_control_and_deduplicates_seq_file(self):
+        entry = (
+            "ipv4 2 tcp 6 119 SYN_SENT src=192.0.2.1 dst=203.0.113.2 "
+            "sport=30000 dport=24443 [UNREPLIED] src=203.0.113.2 "
+            "dst=192.0.2.2 sport=24443 dport=49152"
+        )
+        self.assertEqual(
+            matrix.pending_tcp(
+                "\n".join(
+                    [
+                        entry,
+                        entry,
+                        entry.replace("119", "118"),
+                        entry.replace("30000", "30001"),
+                        entry.replace("[UNREPLIED]", "[ASSURED]"),
+                        entry.replace("tcp", "udp"),
+                    ]
+                )
+            ),
+            2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "partial pending"):
+            matrix.pending_tcp(entry.split("dst=192")[0])
+
     def test_idle_liveness_hypothesis_and_distinct_cases(self):
         plan = sustain.design()
         self.assertEqual(len(plan["pairs"]), 8)
@@ -401,6 +458,27 @@ class MatrixTest(unittest.TestCase):
                     summary.audit({}, folder, formal=True)
             cleanup.write_text(json.dumps(original))
             self.assertEqual(summary.audit({}, folder, formal=True), 5)
+            for case in matrix.UNEVEN_PRE:
+                row = dict(
+                    case=case,
+                    ready=True,
+                    arm="B",
+                    same_path=True,
+                    authorization=[1, 1],
+                    media=dict(tcp=3, udp=3, full_inner_bytes=1280),
+                    idle_packets=[5, 5],
+                    offline_media=True,
+                    idle_us=11_200_000,
+                )
+                self.assertEqual(summary.audit(row, folder, formal=True), 5)
+                for invalid in (
+                    dict(idle_us=11_199_999),
+                    dict(offline_media=False),
+                    dict(idle_packets=[0, 5]),
+                    dict(idle_packets=[5, 15]),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "offline idle proof"):
+                        summary.audit({**row, **invalid}, folder, formal=True)
             for record in (
                 {"peak": [257]},
                 {"new_tuples": [257]},
