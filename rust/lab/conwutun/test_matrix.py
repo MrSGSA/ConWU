@@ -47,6 +47,23 @@ class MatrixTest(unittest.TestCase):
             model.rendezvous(random.Random(4), 10)["different_backbone"]["half_rtt"], 0
         )
 
+    def test_distinct_destination_probability_by_exhaustive_permutation(self):
+        for a, b in ((1, 1), (2, 3), (3, 2), (4, 4), (4, 5)):
+            for n, m in itertools.product(range(min(a, b) + 1), repeat=2):
+                hit = total = 0
+                for x in itertools.permutations(range(a), n):
+                    for y in itertools.permutations(range(b), m):
+                        hit += any(j < m and y[j] == i for i, j in enumerate(x))
+                        total += 1
+                exact = model.spread_probability(a, b, n, m)
+                self.assertEqual(exact * total, hit)
+                self.assertLessEqual(exact * a * b, n * m)
+                if min(n, m) > 1:
+                    self.assertLess(exact * a * b, n * m)
+        for r in model.spread_limits():
+            self.assertLess(r["spread_full"], r["spread_excluding_six"])
+            self.assertLess(r["spread_excluding_six"], r["fixed_excluding_six"])
+
     def test_information_bounds_do_not_change_the_round_limit(self):
         self.assertEqual(
             [r["for_95"] for r in model.cold_rounds()], [2, 12, 53, 60, 246, 995]

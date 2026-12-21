@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from fractions import Fraction
 import json
 import math
 import random
@@ -9,6 +10,38 @@ from statistics import fmean
 
 SEED = 0x4354314D32
 LIMIT = 240  # reserve room for short-lived observations and direct paths
+
+
+def spread_probability(a, b, n, m):
+    """Exact probability of an inverse tuple with distinct destinations.
+
+    Each side draws a permutation from its support. Both x and y endpoints
+    of distinct intersections must have distinct indices. The kth term is
+    the number of k-matchings divided by the two falling factorials.
+    """
+    assert 1 <= a and 1 <= b and 0 <= min(n, m) <= max(n, m) <= min(a, b)
+    term = Fraction(1)
+    result = Fraction(0)
+    for k in range(min(n, m)):
+        term *= Fraction((n - k) * (m - k), (k + 1) * (a - k) * (b - k))
+        result += term if k % 2 == 0 else -term
+    return result
+
+
+def spread_limits():
+    # Correctly fitted, fully usable aligned blocks. Only one phase.
+    # Distinguish the benefit of concentrating targets from that of
+    # excluding the six observed ports in a non-recycling allocator.
+    return [
+        dict(
+            width=w,
+            count=n,
+            spread_full=float(spread_probability(w, w, n, n)),
+            spread_excluding_six=float(spread_probability(w - 6, w - 6, n, n)),
+            fixed_excluding_six=(n / (w - 6)) ** 2,
+        )
+        for w, n in ((256, 192), (256, 240), (512, 240), (1024, 240), (2048, 112))
+    ]
 
 
 def pressure(width, count):
@@ -657,6 +690,7 @@ def model(trials=10000):
         limited_asymmetric=limited_asymmetric(),
         load_changes=load_changes(trials),
         paired_limits=paired_limits(),
+        distinct_destinations=spread_limits(),
         conditional_rounds=cold_rounds(),
         hidden_count=[
             hidden_count(mean, k) for mean in (3, 10, 25, 50, 75) for k in (1, 13)
