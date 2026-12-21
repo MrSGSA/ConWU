@@ -784,7 +784,14 @@ def desktop(exe, service, out):
             def cli(i, *args):
                 return json.loads(run(g.ends[i], exe, *args, "--data", roots[i]))
 
+            # The panel allows 150 requests per 10 s, including mutations.
+            # Match the CLI's own operation poll instead of polling the HTTP
+            # backend at the 25 ms used for local file and process checks.
+            next_status = [0.0] * len(roots)
+
             def state(i):
+                time.sleep(max(0.0, next_status[i] - time.monotonic()))
+                next_status[i] = time.monotonic() + 0.2
                 return cli(i, "status")
 
             def connected():
