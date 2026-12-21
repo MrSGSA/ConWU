@@ -378,7 +378,16 @@ fn expired_candidates_six_second_wait_deadline_and_stale_version() -> Result<()>
 }
 #[test]
 fn tampered_plan_ready_lifetime_and_two_member_signatures() -> Result<()> {
-    let (k, _s) = listener(false, false)?;
+    verify_ready_boundary(false)
+}
+
+#[test]
+fn a_second_signature_at_the_exact_start_cannot_revive_a_proposal() -> Result<()> {
+    verify_ready_boundary(true)
+}
+
+fn verify_ready_boundary(at_deadline: bool) -> Result<()> {
+    let (k, server) = listener(false, false)?;
     let [mut a, mut b] = clients(&k)?;
     let spec = Intent::open("forged");
     let init = a.create(&spec)?;
@@ -403,19 +412,47 @@ fn tampered_plan_ready_lifetime_and_two_member_signatures() -> Result<()> {
     v["plan"]["selected"] = "T-F".into();
     assert_ne!(g.hash(), digest(&v["plan"])?);
     assert!(a.check_view(&v, &offer, None, false).is_err());
+    // The offers above travel over TLS. Deliver the independently signed READY
+    // requests to the same instance at explicit receive times. Otherwise the
+    // cost of constructing the negative cases can expire the proposal before
+    // the duplicate is checked, especially in unoptimized builds.
+    let submit = |client: &Client, e: Envelope, now: u64| -> Result<Reply> {
+        let reply = server.state.lock().unwrap().request(
+            &e.route()?,
+            serde_json::to_value(&e)?,
+            client.local()?,
+            false,
+            now,
+        )?;
+        assert_eq!(reply.value["request"], e.request);
+        Ok(reply)
+    };
+    let start = g.start();
     let mut short = a.ready(&g)?;
     short.body["readyUntilUs"] = "0".into();
     sign_again(&a, &mut short)?;
-    assert_eq!(a.submit(&short)?.status, 410);
+    let rejected = submit(&a, short, start - 5)?;
+    assert_eq!(rejected.status, 410);
+    assert_eq!(rejected.value["reason"], "readiness");
     let r = a.ready(&g)?;
     let mut forged = b.ready(&g)?;
     forged.body["approval"] = r.body["approval"].clone();
     sign_again(&b, &mut forged)?;
-    assert_eq!(b.submit(&forged)?.status, 401);
-    assert_eq!(a.submit(&r)?.value["state"], "PROPOSED");
-    let late = a.ready(&g)?;
-    assert_eq!(a.submit(&late)?.status, 409);
-    let mut armed = b.submit(&b.ready(&g)?)?.accept()?;
+    let rejected = submit(&b, forged, start - 4)?;
+    assert_eq!(rejected.status, 401);
+    assert_eq!(rejected.value["reason"], "approval");
+    assert_eq!(submit(&a, r, start - 3)?.accept()?["state"], "PROPOSED");
+    let duplicate = submit(&a, a.ready(&g)?, start - 2)?;
+    assert_eq!(duplicate.status, 409);
+    assert_eq!(duplicate.value["reason"], "already_decided");
+    let now = if at_deadline { start } else { start - 1 };
+    let reply = submit(&b, b.ready(&g)?, now)?;
+    if at_deadline {
+        assert_eq!(reply.status, 410);
+        assert_eq!(reply.value["reason"], "expired");
+        return Ok(());
+    }
+    let mut armed = reply.accept()?;
     a.check_view(&armed, &offer, None, true)?;
     armed["approvals"][1] = armed["approvals"][0].clone();
     assert!(a.check_view(&armed, &offer, None, true).is_err());
