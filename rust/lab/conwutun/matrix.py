@@ -1311,6 +1311,19 @@ def exercise(
     return result
 
 
+def udp_observers(case, baseline, earlier_m2=False, profile="d-fast"):
+    # The A arm is not always M1. Both arms of the filter and idle
+    # comparisons use M2, even though only B enables the option under test.
+    if profile == "d-stealth" and case in ("strict", "strict-reverse"):
+        return True
+    return case in UDP and (
+        not baseline
+        or earlier_m2
+        or case in conditions.FILTERS
+        or case in conditions.WARM
+    )
+
+
 def trial(
     case, seed, bin_dir, out, baseline, rounds, earlier_m2=False, profile="d-fast"
 ):
@@ -1323,13 +1336,7 @@ def trial(
                 out,
                 Path(tmp),
                 bin_dir / "conwutun-coordinator",
-                udp=(profile == "d-stealth" and case in ("strict", "strict-reverse"))
-                or case in UDP
-                and (
-                    not baseline
-                    or earlier_m2
-                    or case in conditions.FILTERS | conditions.WARM
-                ),
+                udp=udp_observers(case, baseline, earlier_m2, profile),
             ) as (home, pin, coordinator_job):
                 result = exercise(
                     g,

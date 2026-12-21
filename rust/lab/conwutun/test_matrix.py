@@ -124,6 +124,15 @@ class MatrixTest(unittest.TestCase):
             set(matrix.SHAPES) - set(leases.STANDBY) - rollover.CASES - leases.SHORT,
         )
         summary.campaign_keys(plan + supplement + variations + stress)
+        for case in matrix.SHAPES:
+            for arm in ("A", "B"):
+                expected = case in matrix.UDP and not conditions.use_m1(case, arm)
+                self.assertEqual(
+                    matrix.udp_observers(case, arm == "A"), expected, (case, arm)
+                )
+            self.assertEqual(matrix.udp_observers(case, True, True), case in matrix.UDP)
+        for case in ("strict", "strict-reverse"):
+            self.assertTrue(matrix.udp_observers(case, False, profile="d-stealth"))
         limits = model.paired_limits()
         self.assertEqual(limits[0]["upper"], limits[1]["upper"])
         self.assertGreater(limits[2]["upper"], limits[3]["upper"])
