@@ -107,6 +107,7 @@ def verify_gone(names):
 
 
 def reap(job):
+    forced = False
     # The normal pair and legacy owners close first. Only a child still
     # running during abnormal teardown reaches this fallback.
     if job.poll() is None:
@@ -115,9 +116,11 @@ def reap(job):
             job.wait(timeout=3)
         except subprocess.TimeoutExpired:
             os.killpg(job.pid, signal.SIGKILL)
+            forced = True
         except ProcessLookupError:
             pass
     job.wait(timeout=3)
+    return forced
 
 
 class Scope:
@@ -127,6 +130,7 @@ class Scope:
         self.cancelled = False
         self.depth = 0
         self.audit = None
+        self.started = self.reaped = self.forced = 0
 
     def cancel(self, *_):
         if not self.cancelled:
@@ -152,11 +156,16 @@ class Scope:
             self.ids.add(ns)
         return node
 
+    def finish(self, job):
+        self.forced += int(reap(job))
+        self.reaped += 1
+
     def spawn(self, args, **kwargs):
         require(current() == self.ns != self.host, "child outside fixture")
         with self.registering():
             job = subprocess.Popen(args, start_new_session=True, **kwargs)
-            self.stack.callback(reap, job)
+            self.started += 1
+            self.stack.callback(self.finish, job)
         return job
 
     @contextmanager
@@ -192,8 +201,13 @@ class Scope:
                     require(
                         inventory() == before, "parent namespace, veth or rules changed"
                     )
+                    require(self.reaped == self.started, "unreaped lab process")
                     self.audit = dict(
                         released=len(self.ids),
+                        namespace_holders=max(0, len(self.ids) - 1),
+                        children=self.started,
+                        reaped=self.reaped,
+                        forced_kills=self.forced,
                         parent_restored=True,
                         veth_unchanged=True,
                         rules_unchanged=True,

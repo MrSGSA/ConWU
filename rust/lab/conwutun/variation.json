@@ -1,0 +1,32 @@
+[
+  {
+    "name": "load-change",
+    "start": 5000,
+    "trials": 16,
+    "cases": [
+      "jitter",
+      "surge",
+      "decay"
+    ],
+    "rounds": 1
+  },
+  {
+    "name": "unequal",
+    "start": 5100,
+    "trials": 24,
+    "cases": [
+      "r256-r512",
+      "r512-r256"
+    ],
+    "rounds": 1
+  },
+  {
+    "name": "same-budget",
+    "start": 5200,
+    "trials": 40,
+    "cases": [
+      "long-r1024"
+    ],
+    "rounds": 1
+  }
+]

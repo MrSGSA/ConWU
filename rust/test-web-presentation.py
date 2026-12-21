@@ -20,7 +20,8 @@ parser.add_argument('--source-assets', action='store_true', help='Test edited as
 parser.add_argument('--desktop-input', type=Path, help='Also verify native Windows mouse hit testing with this desktop shell')
 args = parser.parse_args()
 data = ROOT / 'out' / ('web-presentation-' + uuid.uuid4().hex)
-process = subprocess.Popen([str(args.app.resolve()), 'run', '--data', str(data), '--memory',
+process = subprocess.Popen([str(args.app.resolve()), '--validation-instance', uuid.uuid4().hex,
+    'run', '--data', str(data), '--memory',
     '--no-open', '--no-tray'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
 control = None
@@ -246,7 +247,10 @@ try:
     for _ in range(300):
         file = data / 'panel.private.json'
         if file.exists():
-            control = json.loads(file.read_text(encoding='utf-8'))
+            candidate = json.loads(file.read_text(encoding='utf-8'))
+            if candidate['pid'] != process.pid or not candidate['origin'].startswith('http://127.0.0.1:'):
+                raise RuntimeError('Unexpected test backend')
+            control = candidate
             break
         assert process.poll() is None, 'Isolated backend exited'
         time.sleep(.05)
@@ -389,7 +393,7 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         assert page.locator('#settings-fields input[type=checkbox]').count() == 0
         page.locator('button[data-ui-section="network"]').click()
         protocols = page.locator('input[name="protocol"]')
-        assert protocols.evaluate_all('(inputs) => inputs.map(input => input.value)') == ['phantun', 'mimic', 'tcp']
+        assert protocols.evaluate_all('(inputs) => inputs.map(input => input.value)') == ['phantun', 'mimic', 'tcp', 'conwutun']
         assert page.locator('input[name="protocol"][value="phantun"]').is_checked()
         assert page.locator('[data-key="streamFlowLanes"]').count() == 0
         page.locator('input[name="mode"][value="existing"]').check()
@@ -665,7 +669,7 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
             mouseDragAcrossRefresh=True, multilineLogSelection=True, pendingLogsCatchUp=True,
             inputSelection=True, dialogSelection=True, ipv4Default16=True, explicitIpv6Code36=True,
             newRequestBadgeWhileSelecting=True, joinSetupPhase=True, joinFailureVisible=True,
-            activeCarriers=['phantun', 'mimic', 'tcp'], tcpStunInCreateOnly=True,
+            activeCarriers=['phantun', 'mimic', 'tcp', 'conwutun'], tcpStunInCreateOnly=True,
             decisionsRemoveCards=True, pendingRequestRemoval=True, revokedNetworkRemoval=True,
             committedJoinVisible=True, inlineNetworkActions=True, projectionEndingHandoff=True, uuStateCompatible=True,
             uuExcludesUnapproved=True, uuTrafficConfirmation=True, updateDismissal=True,

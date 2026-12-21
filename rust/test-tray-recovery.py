@@ -1,6 +1,7 @@
 """Verify a real isolated tray icon recovers from the shell's recreation event."""
 import argparse
 import ctypes as c
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,8 @@ parser.add_argument('--app', type=Path, default=ROOT/'out/rust-target/release/co
 args = parser.parse_args()
 assert os.name == 'nt'
 data = ROOT/'out'/('tray-recovery-'+uuid.uuid4().hex)
-process = subprocess.Popen([str(args.app.resolve()), 'run', '--data', str(data), '--memory', '--no-open'],
+process = subprocess.Popen([str(args.app.resolve()), '--validation-instance', uuid.uuid4().hex,
+    'run', '--data', str(data), '--memory', '--no-open'],
     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     creationflags=subprocess.CREATE_NO_WINDOW)
 user = c.WinDLL('user32', use_last_error=True)
@@ -56,9 +58,13 @@ control = None
 try:
     deadline = time.monotonic()+30
     window = None
+    # Match control::name for the private data root. Only touch a window
+    # owned by this process, even when a second ConWU tray is running.
+    norm = str(data.absolute()).translate(str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'))
+    title = r'\\.\pipe\ConWU.Rust.Control.' + hashlib.sha256(norm.encode()).hexdigest()[:24]
     while time.monotonic() < deadline:
         assert process.poll() is None, 'Isolated tray process exited'
-        found = user.FindWindowW('ConWURustExperimentTray', 'ConWU foreground')
+        found = user.FindWindowW('ConWURustExperimentTray', title)
         pid = c.c_ulong()
         if found:
             user.GetWindowThreadProcessId(found, c.byref(pid))
@@ -91,6 +97,8 @@ try:
 finally:
     try:
         control = json.loads((data/'panel.private.json').read_text(encoding='utf-8'))
+        if control['pid'] != process.pid or not control['origin'].startswith('http://127.0.0.1:'):
+            raise RuntimeError('Unexpected tray backend')
         request = urllib.request.Request(control['origin']+'/api/stop',
             json.dumps({'secret': control['secret']}).encode(),
             {'Content-Type': 'application/json', 'Origin': control['origin']})

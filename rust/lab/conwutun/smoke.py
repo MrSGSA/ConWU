@@ -74,6 +74,8 @@ def stop(jobs):
 
 # Real IP packets go through TUN. Cover all three host TCP ports and video,
 # control and audio. 1252 UDP payload + 28 header bytes fills the inner MTU.
+# For TCP transfer 1280 stream bytes, forcing multiple segments. A single
+# recv is not guaranteed to return the whole application write.
 ECHO = """
 import socket,sys
 from contextlib import ExitStack
@@ -97,7 +99,10 @@ with ExitStack() as stack:
         with c:
             c.settimeout(4)
             assert peer[0]=="10.233.0.2"
-            c.sendall(c.recv(128))
+            with c.makefile("rb") as stream:
+                payload=stream.read(1280)
+            assert len(payload)==1280
+            c.sendall(payload)
 """
 
 
@@ -105,17 +110,33 @@ def traffic(scope, ends, out, label="media"):
     log = out / (label + ".log")
     echo = launch(scope, log, [*ends[1], sys.executable, "-B", "-c", ECHO])
     wait_for(lambda: "echo" in log.read_text(), [echo])
+    first_echo_us = None
     for port in UDP + TCP:
         udp = port in UDP
         with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
             s.bind((VIP[0], 0))
             s.settimeout(4)
             s.connect((VIP[1], port))
-            payload = os.urandom(1252 if udp else 32)
+            payload = os.urandom(1252 if udp else 1280)
+            start = time.monotonic_ns()
             s.sendall(payload)
-            require(s.recv(2048) == payload, "echo mismatch")
+            if udp:
+                received = s.recv(2048)
+            else:
+                with s.makefile("rb") as stream:
+                    received = stream.read(len(payload))
+            require(received == payload, "echo mismatch")
+            if first_echo_us is None:
+                first_echo_us = (time.monotonic_ns() - start) // 1000
     require(echo.wait(timeout=2) == 0, "media verification failed")
-    return dict(udp=len(UDP), tcp=len(TCP), full_inner_bytes=1280)
+    return dict(
+        udp=len(UDP),
+        tcp=len(TCP),
+        full_inner_bytes=1280,
+        first_echo_us=first_echo_us,
+        udp_payload_bytes=1252,
+        tcp_stream_bytes=1280,
+    )
 
 
 def tun(ends):
@@ -163,7 +184,7 @@ def summaries(logs):
 
 
 @contextmanager
-def coordinator(g, out, cfg, service):
+def coordinator(g, out, cfg, service, *, udp=False):
     g.check()
     provisioning = template("provision")
     require(
@@ -173,6 +194,12 @@ def coordinator(g, out, cfg, service):
     provisioning.update(
         coordinator=BASE, observers=g.obs, sources=g.local, lifetimeHours=1
     )
+    provisioning.pop("udpObserverPort", None)
+    provisioning.pop("localPair", None)
+    if getattr(g, "allow_local", False):
+        provisioning["localPair"] = True
+    if udp:
+        provisioning["udpObserverPort"] = 24511
     if g.dual:
         provisioning["ipv6"] = dict(
             observer=net.OBSERVER6, client=net.V6[0], server=net.V6[1]
@@ -196,7 +223,7 @@ def coordinator(g, out, cfg, service):
     )
     wait_for(lambda: "LISTENING " in log.read_text(), [p])
     try:
-        yield home, pin
+        yield home, pin, p
     finally:
         stop([p])
 
@@ -492,7 +519,7 @@ def signed(case, seed, exe, service, out):
         with graph.network() as g:
             with tempfile.TemporaryDirectory(dir=out) as tmp, coordinator(
                 g, out, Path(tmp), service
-            ) as (home, pin):
+            ) as (home, pin, _):
                 result = (probe if case == "probe" else authorized)(
                     g, home, pin, exe, out
                 )
@@ -715,7 +742,7 @@ def desktop(exe, service, out):
     try:
         with graph.network() as g, tempfile.TemporaryDirectory(
             dir=out
-        ) as tmp, coordinator(g, out, Path(tmp), service) as (home, pin):
+        ) as tmp, coordinator(g, out, Path(tmp), service) as (home, pin, _):
             roots = [Path(tmp) / role for role in SIDES]
             jobs = []
             ids = []

@@ -1,4 +1,4 @@
-"""Windows M1 memory-mode CLI, embedded UI and named pipe smoke.
+"""Windows M2 memory-mode CLI, embedded UI and named pipe smoke.
 
 A private backend owns its own validation ID. No SCM command, driver or
 production data directory is used. All test network sockets are server-only.
@@ -230,6 +230,18 @@ def browser_smoke(control):
             and field("ctProfile").locator("option").count() == 2,
             "coordinator permitted unrelated transport",
         )
+        require(
+            field("ctRounds").input_value() == "interactive"
+            and field("ctMapping").input_value() == "off",
+            "unexpected automatic mapping or background traffic",
+        )
+        field("ctRounds").select_option("pre-punch")
+        field("ctMapping").select_option("auto")
+        saved = page.evaluate("() => ctSettings(drafts.network).conwutun.connection")
+        require(
+            saved["pre_punch"] and not saved["background"] and saved["autoMap"],
+            "M2 settings",
+        )
         field("ctRole").select_option("server")
         require(
             field("ctCredential").input_value() == "ct-server.json",
@@ -239,14 +251,40 @@ def browser_smoke(control):
         require(
             page.locator("#settings-error").inner_text(), "missing fields not detected"
         )
+        # Only save an unconnected profile. This public SEC1 test point
+        # has no credentials and the reserved name must never be contacted.
+        field("ctBaseUrl").fill("https://coord.example.invalid:24443/owner/stream")
+        field("ctOwner").fill("A2sX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKW")
+        field("ctTag").fill("m2-form")
+        page.locator('[data-ui-action="save-editor"]').click()
+        page.wait_for_function(
+            """() => !document.getElementById('network-dialog').open &&
+            workspaceState.configurations.some(c=>{
+              const cfg=c.settings.conwutun?.connection;
+              return cfg?.mode==='coordinator' && cfg.tag==='m2-form' &&
+                cfg.pre_punch===true && cfg.autoMap===true && !cfg.background;
+            })"""
+        )
+        page.locator("#open-network-settings").click()
+        require(
+            field("ctRounds").input_value() == "pre-punch"
+            and field("ctMapping").input_value() == "auto"
+            and field("ctCredential").input_value() == "ct-server.json"
+            and field("ctTag").input_value() == "m2-form",
+            "coordinator settings did not persist",
+        )
         field("ctMode").select_option("direct")
+        require(
+            not field("ctRounds").count() and not field("ctMapping").count(),
+            "direct settings leaked",
+        )
         field("ctPeer").fill("192.0.2.1:30400")
         field("ctLocal").fill("192.0.2.2:30400")
         field("ctRate").fill("72")
         field("ctProfile").select_option("udp")
         page.locator('[data-ui-action="save-editor"]').click()
         page.wait_for_function(
-            "() => !document.getElementById('network-dialog').open && workspaceState.configurations.some(c=>c.settings.pathSelection==='conwutun-only')"
+            "() => !document.getElementById('network-dialog').open && workspaceState.configurations.some(c=>c.settings.pathSelection==='conwutun-only' && c.settings.conwutun?.connection.mode==='direct')"
         )
         page.locator("#open-network-settings").click()
         require(
@@ -261,6 +299,7 @@ def browser_smoke(control):
     return {
         "direct_profiles": 4,
         "signed_profiles": 2,
+        "gateway_and_pre_punch_persistence": True,
         "persistence": True,
         "page_errors": 0,
     }
@@ -402,7 +441,7 @@ def main():
         and info["platform"] == "windows"
         and info["localInstall"]
         and info["architecture"] == "x86_64",
-        "M1 production desktop expected",
+        "M2 production desktop expected",
     )
     backend = exe
     if args.gui:

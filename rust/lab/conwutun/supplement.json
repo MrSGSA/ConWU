@@ -1,0 +1,56 @@
+[
+  {
+    "name": "independent-v6",
+    "start": 3600,
+    "trials": 12,
+    "cases": [
+      "dual-wide",
+      "dual-over",
+      "dual-large"
+    ],
+    "rounds": 1
+  },
+  {
+    "name": "independent-v6-limit",
+    "start": 3700,
+    "trials": 3,
+    "cases": [
+      "dual-closed",
+      "dual-missing"
+    ],
+    "rounds": 1
+  },
+  {
+    "name": "lease-validation",
+    "start": 3800,
+    "trials": 3,
+    "cases": [
+      "igd-renew",
+      "igd-permanent",
+      "pcp-malformed",
+      "pmp-malformed"
+    ],
+    "rounds": 1
+  },
+  {
+    "name": "motion-pair",
+    "start": 3900,
+    "trials": 24,
+    "cases": [
+      "moving-r256",
+      "moving-reverse",
+      "moving-pair"
+    ],
+    "rounds": 1
+  },
+  {
+    "name": "threshold",
+    "start": 4000,
+    "trials": 4,
+    "cases": [
+      "ttl-media",
+      "ttl-one"
+    ],
+    "rounds": 1
+  }
+]

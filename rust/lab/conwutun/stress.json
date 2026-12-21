@@ -1,0 +1,60 @@
+[
+  {
+    "name": "pre-small-medium",
+    "start": 5300,
+    "trials": 16,
+    "rounds": 1,
+    "cases": [
+      "pre-512"
+    ]
+  },
+  {
+    "name": "pre-small-large",
+    "start": 5400,
+    "trials": 24,
+    "rounds": 1,
+    "cases": [
+      "pre-1024"
+    ]
+  },
+  {
+    "name": "pre-small-extra",
+    "start": 5500,
+    "trials": 56,
+    "rounds": 1,
+    "cases": [
+      "pre-2048"
+    ]
+  },
+  {
+    "name": "filter-large",
+    "start": 5600,
+    "trials": 12,
+    "rounds": 1,
+    "cases": [
+      "large-adf",
+      "large-eif",
+      "return-large"
+    ]
+  },
+  {
+    "name": "motion-high",
+    "start": 5700,
+    "trials": 16,
+    "rounds": 1,
+    "cases": [
+      "moving-25",
+      "moving-50"
+    ]
+  },
+  {
+    "name": "motion-expiry",
+    "start": 5800,
+    "trials": 12,
+    "rounds": 1,
+    "cases": [
+      "moving-race",
+      "moving-closed"
+    ]
+  }
+]

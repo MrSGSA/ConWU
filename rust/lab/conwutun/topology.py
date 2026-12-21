@@ -245,7 +245,7 @@ table {tag} ct_alloc {{
  chain allocate {{
   type nat hook postrouting priority srcnat; policy accept;
   oifname != "outside" return
-  ip saddr != {self.local[i]} return
+  ip saddr != {self.inside_address(i)} return
   {assignment}
   {assign}
  }}
@@ -253,6 +253,13 @@ table {tag} ct_alloc {{
 """,
         )
         self.nats.append((dev, outer))
+
+    def inside_address(self, i):
+        return self.local[i]
+
+    def edge(self, i, node, gw, router, near):
+        wire(node, "ctedge", self.local[i], gw, "inside", router, False)
+        route(node, near, router)
 
     def setup(self):
         self.check()
@@ -264,8 +271,7 @@ table {tag} ct_alloc {{
             forwarding(gw, False)
             router = self.local[i][:-1] + "1"
             near = [*self.obs, *self.peers(i)]
-            wire(node, "ctedge", self.local[i], gw, "inside", router, False)
-            route(node, near, router)
+            self.edge(i, node, gw, router, near)
             wan = self.wan[i]
             middle = wan[:-1] + "2"
             port = f"ctcore{i}"
@@ -381,11 +387,35 @@ table inet ct1 {
             # Keep a usable v6 peer route even when one side cannot observe
             # its address. Both parties must then decline that path.
             destinations = (
-                [peer] if self.case == "v6-missing" and i else [peer, OBSERVER6]
+                [peer]
+                if self.case in ("v6-missing", "dual-missing") and i
+                else [peer, OBSERVER6]
             )
             route(node, destinations, router)
             route(gw, [peer, OBSERVER6], middle)
             route(self.core, [local], wan)
+            # Keep the isolated link deterministic. First-use neighbour
+            # discovery jitter is outside the measured translation policy.
+            for left, dev, addr, right, other in [
+                (gw, "outside", middle, self.core, f"ctcore{i}"),
+                (self.core, f"ctcore{i}", wan, gw, "outside"),
+                (gw, "inside", local, node, "ctedge"),
+            ]:
+                (row,) = json.loads(run(right, "ip", "-j", "link", "show", other))
+                run(
+                    left,
+                    "ip",
+                    "-6",
+                    "neigh",
+                    "replace",
+                    addr,
+                    "lladdr",
+                    row["address"],
+                    "dev",
+                    dev,
+                    "nud",
+                    "permanent",
+                )
             # The raw driver only reads the neighbour for its *local* router.
             (row,) = json.loads(run(gw, "ip", "-j", "link", "show", "inside"))
             run(
