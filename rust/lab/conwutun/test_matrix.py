@@ -14,10 +14,29 @@ import matrix
 import model
 import rollover
 import summary
+import sustain
 import topology as net
 
 
 class MatrixTest(unittest.TestCase):
+    def test_idle_liveness_hypothesis_and_distinct_cases(self):
+        plan = sustain.design()
+        self.assertEqual(len(plan["pairs"]), 8)
+        for pair in plan["pairs"]:
+            for arm in sustain.ARM:
+                expiry = pair["predicted"][arm]["expired_ms"]
+                self.assertEqual(
+                    expiry,
+                    (
+                        None
+                        if pair["gap_s"] == 0 or arm == "pre" and pair["gap_s"] == 16
+                        else 40000 if arm == "pre" else 14000
+                    ),
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "missing or additional"):
+                sustain.audit(Path(tmp))
+
     def test_uniform_and_without_replacement_are_distinct_models(self):
         p = model.pressure(256, 240)
         self.assertEqual(p["both_unique"], (240 / 256) ** 2)

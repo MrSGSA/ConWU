@@ -190,3 +190,22 @@ cargo build --manifest-path transport/phantun/Cargo.toml --workspace --release -
 ```powershell
 python -B rust/package-conwutun.py --artifacts "$M2" --dependency-root "$DependencyRoot" --distro "$Distro"
 ```
+
+## 补充配对实验　重复起流与空闲失联
+
+本项独立于四张固定分母表。先不带参数运行 `sustain.py` 输出假设。两臂使用同一份正式 M2。普通模式每 100 ms 发起心跳、8 秒未收到有效回声判失联。开启预打洞的空闲路径每 10 秒发起心跳，到下次检查时若已连续 35 秒没有有效回声则结束本次会话。模型按每个心跳时钟点检查，假设回程时延为 40 ms。它描述传输循环的停留或退出，不依赖会话持有者重新发起协商。
+
+D-Fast、D-Stealth 按种子奇偶交替。先核验 H、KK、同一会话和原 TUN，再关闭本次隔离协调器。六秒后在双方独立网关上同时丢弃发往对端的包。6200–6205 各丢弃 16 秒，6206 不丢包，6207 丢弃 44 秒。短中断包含第 10、20 秒两个低频心跳。若第 30 秒恢复有回声，预期只有低频模式保留原会话。长中断包含第 30 秒的心跳，两种模式均应在中断结束前因缺少认证回声而退出。显式传入有界运行时长以禁用自动重试，单独测量原会话。所有故障规则都位于匿名命名空间内，只覆盖实验对端。任何异常退出、授权次数增加或错误原因不符均使实验失败。
+
+保留原会话的样本在第 44 秒发第一组六端口回显。统计随后 12 秒和再静默 11.2 秒的网关包数，再发第二组六端口回显，核验业务恢复、重新降频及第二次唤醒均沿用原映射和原网卡。每次结束复核网卡、抓包套接字、子进程、命名空间和规则集。以下为单对命令。依次取 `warm`、`warm-udp` 两个场景与 6200 至 6207 的组合，使用各自新的输出目录，运行前分别确认宿主空闲。收齐后审计工具会检查 16 对均存在，且二进制、种子与假设一致。
+
+```sh
+python3 -B "$lab/sustain.py"
+mkdir -p "$out/sustain"
+case_name=warm
+seed=6200
+python3 -B "$lab/sustain.py" --bin "$bin" --case "$case_name" --seed "$seed" \
+  --output "$out/sustain/$case_name-$seed"
+# 完成全部 16 对后执行
+python3 -B "$lab/sustain.py" --audit "$out/sustain"
+```
