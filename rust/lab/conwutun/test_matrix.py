@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import compact
 import conditions
@@ -14,12 +15,30 @@ import leases
 import matrix
 import model
 import rollover
+import smoke
 import summary
 import sustain
 import topology as net
 
 
 class MatrixTest(unittest.TestCase):
+    def test_ephemeral_guest_ports_do_not_hit_the_management_acl(self):
+        for udp in (False, True):
+            sockets = [MagicMock() for _ in range(3)]
+            for sock, port in zip(sockets, [47990, 48290, 39100], strict=True):
+                sock.__enter__.return_value = sock
+                sock.getsockname.return_value = (smoke.VIP[0], port)
+            with patch.object(smoke.socket, "socket", side_effect=sockets):
+                with smoke.guest_socket(udp) as accepted:
+                    self.assertIs(accepted, sockets[2])
+                    for sock in sockets:
+                        sock.bind.assert_called_once_with((smoke.VIP[0], 0))
+                        sock.__exit__.assert_not_called()
+                        sock.connect.assert_not_called()
+                        sock.sendall.assert_not_called()
+                for sock in sockets:
+                    sock.__exit__.assert_called_once()
+
     def test_compact_scope_and_exact_power_calculation(self):
         self.assertEqual(len(summary.campaign_keys(compact.FAMILIES)), 2080)
         for group in compact.FAMILIES:

@@ -5,7 +5,7 @@ No target, local interface name or extra binary arguments can be supplied.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -43,7 +43,7 @@ def dump(path, obj):
 def events(path, kind):
     return [
         json.loads(line.split(" ", 1)[1])
-        for line in path.read_text().splitlines()
+        for line in path.read_text(encoding="utf-8").splitlines()
         if line.startswith(kind + " ") and line.endswith("}")
     ]
 
@@ -106,6 +106,23 @@ with ExitStack() as stack:
 """
 
 
+@contextmanager
+def guest_socket(udp):
+    # Linux can assign either protected management port on bind(0). Keep a
+    # rejected socket bound until a legal source is chosen. No packet has
+    # been sent at this point. Never retry a lost application echo.
+    with ExitStack() as held:
+        for _ in range(3):
+            kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
+            sock = held.enter_context(socket.socket(type=kind))
+            sock.bind((VIP[0], 0))
+            port = sock.getsockname()[1]
+            if port >= 1024 and port not in (47990, 48290):
+                yield sock
+                return
+        raise RuntimeError("no permitted ephemeral media port")
+
+
 def traffic(scope, ends, out, label="media"):
     log = out / (label + ".log")
     echo = launch(scope, log, [*ends[1], sys.executable, "-B", "-c", ECHO])
@@ -113,8 +130,7 @@ def traffic(scope, ends, out, label="media"):
     first_echo_us = None
     for port in UDP + TCP:
         udp = port in UDP
-        with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
-            s.bind((VIP[0], 0))
+        with guest_socket(udp) as s:
             s.settimeout(4)
             s.connect((VIP[1], port))
             payload = os.urandom(1252 if udp else 1280)

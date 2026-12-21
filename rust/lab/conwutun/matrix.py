@@ -1319,7 +1319,13 @@ def exercise(
             smoke.stop([coordinator_job])
             require(coordinator_job.returncode == 0, "observer still running")
             result["offline_media"] = True
-        media(g, out, jobs, logs, result, profile)
+        try:
+            media(g, out, jobs, logs, result, profile)
+        except Exception:
+            # A failed application probe must never appear as a completed
+            # sample. Preserve pre-media NAT counters for incident analysis.
+            smoke.dump(out / "opening.json", dict(result, ready=False, app_ready=True))
+            raise
         if g.case in COLLISIONS and result["carrier"] == "raw-ct1":
             require(
                 result["crossing"]["inverse"] >= 1, "no inverse pair for TCP success"
