@@ -8,6 +8,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 from collections import Counter
 from pathlib import Path
@@ -16,6 +17,7 @@ import tempfile
 import time
 
 import conditions
+from conditions import RESERVE
 import leases
 import rollover
 import smoke
@@ -44,6 +46,7 @@ MOVING = {
     "moving-pair": ("D", "D"),
     "moving-25": ("D", "D"),
     "moving-50": ("D", "D"),
+    "moving-equal": ("D", "D"),
     "moving-race": ("D", "D"),
     "moving-closed": ("D", "D"),
     "moving-reverse": ("R256", "D"),
@@ -148,10 +151,13 @@ with socket.socket() as s:
         c,_=s.accept()
         c.close()
 """
+# Background runs where a competing TCP burst can overlap the user's
+# last allocation or the control connection used to report exhaustion.
 BACKGROUND = {
     **dict.fromkeys(MOVING, 10),
     "moving-25": 25,
     "moving-50": 50,
+    "moving-equal": 50,
     **VARIATIONS,
     "noise": 10,
     "wrap-noise": 10,
@@ -161,7 +167,9 @@ BACKGROUND = {
 LOAD = """
 import errno, os, random, selectors, socket, sys, time
 rate=int(sys.argv[1])
-mode,salt,event=sys.argv[2:]
+mode,salt,event,*gates=sys.argv[2:]
+assert len(gates)==int(mode=="moving-50")
+gate=int(gates[0]) if gates else None
 rng=random.Random(int(salt))
 changed=False
 assert rate in (10,25,50)
@@ -173,13 +181,19 @@ with selectors.DefaultSelector() as active:
         if mode in ("surge","decay") and not changed and os.path.isfile(event):
             rate=50 if mode=="surge" else 10
             changed=True
-        s=socket.socket()
-        s.setblocking(False)
-        rc=s.connect_ex(('203.0.113.2',24601))
-        assert rc in (0,errno.EINPROGRESS)
-        now=time.monotonic()
-        print(round(now*1e6),flush=True)
-        active.register(s, selectors.EVENT_WRITE)
+        # Keep the offered cadence and skip a slot under pressure. No
+        # backlog may be released as a burst when credit returns.
+        if gate is not None and int.from_bytes(os.pread(gate,8,0),"little") <= time.monotonic_ns():
+            now=time.monotonic()
+            print("paused",round(now*1e6),flush=True)
+        else:
+            s=socket.socket()
+            s.setblocking(False)
+            rc=s.connect_ex(('203.0.113.2',24601))
+            assert rc in (0,errno.EINPROGRESS)
+            now=time.monotonic()
+            print(round(now*1e6),flush=True)
+            active.register(s, selectors.EVENT_WRITE)
         until=now+(rng.uniform(0.020,0.060) if mode=="jitter" else 1/rate)
         while (left:=until-time.monotonic())>0:
             for key,_ in active.select(left):
@@ -190,10 +204,39 @@ with selectors.DefaultSelector() as active:
 """
 
 
+class BackgroundGate:
+    """Pause only the competing producer, never the gateway or the client.
+
+    The nftables 64/s burst-64 drop rule remains the hard stop. A 50/s
+    offered load plus 17 ms client slots can empty it in under 1.5 s.
+    Leave 32 allocations in reserve, including during observer reads.
+    """
+
+    def __init__(self, now_ns):
+        self.last = now_ns
+        self.total = 0
+        self.credit = 64.0
+
+    def deadline(self, now_ns, total, peak):
+        require(now_ns >= self.last and total >= self.total, "load counter reset")
+        refill = (now_ns - self.last) * 64 / 1_000_000_000
+        self.credit = min(64.0, self.credit + refill) - (total - self.total)
+        self.total = total
+        self.last = now_ns
+        # A delayed monitor cannot grant unbounded work. Once near the
+        # pending limit, do not resume competing work in this trial.
+        return now_ns + 200_000_000 if self.credit >= 32 and peak < 216 else 0
+
+
+def grant_load(fd, deadline):
+    require(os.pwrite(fd, deadline.to_bytes(8, "little"), 0) == 8, "load grant")
+
+
 class Graph(net.Graph):
     def __init__(self, case, seed, control=False):
         super().__init__("eim", seed)
         self.case = case
+        self.load_gates = {}
         self.shapes = SHAPES[case]
         self.public = [net.addresses(s, i) for i, s in enumerate(self.shapes)]
         self.dual = case in (
@@ -321,6 +364,20 @@ insert rule inet ct1 transit meta l4proto udp counter accept comment "udp"
 add rule inet ct1 before iifname "inside" ip daddr {peer} meta l4proto udp counter comment "sent_udp"
 """,
             )
+            if self.case in RESERVE:
+                # Earlier than conntrack. Both arms leave six competing
+                # slots plus two for control after the six signed replies.
+                # Count retransmissions too, so this bounds distinct tuples
+                # even when an old mapping is immediately re-created.
+                syn = f'iifname "inside" ip daddr {peer} tcp flags & (syn|ack) == syn'
+                net.install(
+                    gw,
+                    f"""
+add chain inet ct1 reserve {{ type filter hook prerouting priority -440; policy accept; }}
+add rule inet ct1 reserve {syn} numgen inc mod 2147483647 >= {RESERVE[self.case]} counter drop comment "reserve_drop"
+add rule inet ct1 reserve {syn} counter comment "reserve_pass"
+""",
+                )
             if self.case in COLLISIONS:
                 # Count distinct targets on the wire, even after a quick
                 # reset has removed a translation from the live snapshot.
@@ -532,6 +589,16 @@ add rule inet ct1 before iifname "inside" tcp dport 24501-24503 tcp flags & (syn
                     self.gws[i],
                     'insert rule ip ct_alloc allocate ip daddr 203.0.113.2 tcp dport 24601 counter comment "background"',
                 )
+                fds = ()
+                if self.case == "moving-50":
+                    with self.scope.registering():
+                        fd = os.memfd_create("ct1-load")
+                        self.scope.stack.callback(os.close, fd)
+                    now = time.monotonic_ns()
+                    gate = BackgroundGate(now)
+                    grant_load(fd, gate.deadline(now, 0, 0))
+                    self.load_gates[i] = fd, gate
+                    fds = (fd,)
                 self.loads[i] = smoke.launch(
                     self.scope,
                     out / f"load-{i}.log",
@@ -545,7 +612,9 @@ add rule inet ct1 before iifname "inside" tcp dport 24501-24503 tcp flags & (syn
                         self.case,
                         str(self.seed),
                         out / "load-change",
+                        *map(str, fds),
                     ],
+                    pass_fds=fds,
                 )
 
 
@@ -605,10 +674,13 @@ def pending_tcp(table):
 def counts(g, unreplied=None):
     tables = g.tables()
     if unreplied is not None:
-        require(len(tables) == len(unreplied) == 2, "two compact gateways")
+        require(len(tables) == len(unreplied) == 2, "two monitored gateways")
         for i, table in enumerate(tables):
             unreplied[i] = max(unreplied[i], pending_tcp(table))
-            require(unreplied[i] <= 256, "gateway UNREPLIED cap")
+            require(
+                unreplied[i] <= 256,
+                f"gateway UNREPLIED cap at slot {i}, sample {unreplied[i]}",
+            )
     result = []
     for group, rows in zip(net.peer_entries(g, tables), tables, strict=True):
         udp = {
@@ -945,7 +1017,8 @@ def exercise(
     if alone is not None:
         start = time.monotonic()
     peak = [0] * len(g.nats)
-    unreplied = [0, 0] if earlier_m2 and g.case in COMPACT else None
+    monitor = g.case in RESERVE or (earlier_m2 and g.case in COMPACT)
+    unreplied = [0, 0] if monitor else None
     cleared = []
     cancelled = False
     changed_us = None
@@ -967,6 +1040,15 @@ def exercise(
         now = counts(g, unreplied)
         peak = list(map(max, peak, now))
         require(max(peak) <= 256, "gateway cap")
+        if g.load_gates:
+            observed = g.read()["nat"]
+            for i, (fd, gate) in g.load_gates.items():
+                grant_load(
+                    fd,
+                    gate.deadline(
+                        time.monotonic_ns(), observed[i]["flows"], unreplied[i]
+                    ),
+                )
         if all(smoke.events(log, "READY") for log in logs):
             break
         if all(p.poll() is not None for p in jobs):
@@ -1008,7 +1090,16 @@ def exercise(
     if alone is not None:
         result["while_alone"] = alone
         result["lag_s"] = leases.STANDBY[g.case]
-    require(not any(r["cap"] for r in snapshot["nat"]), "gateway limiter")
+    if g.case in RESERVE:
+        for n in result["nat"]:
+            require(
+                n["reserve_pass"] == min(RESERVE[g.case], n["open"])
+                and n["reserve_drop"] + n["reserve_pass"] == n["open"],
+                "pre-conntrack accounting",
+            )
+    if any(r["cap"] for r in snapshot["nat"]):
+        smoke.dump(out / "opening.json", result)
+        raise RuntimeError("gateway limiter")
     # A real 300 ms sampling deadline is an outcome, even in the control
     # arm. Reject an unexplained exit, a crash or any unmeasured peer send.
     if alone is None and not all(smoke.events(p, "OBSERVED") for p in logs):
@@ -1042,7 +1133,17 @@ def exercise(
     if g.case in BACKGROUND:
         rates = []
         for i, job in g.loads.items():
-            stamps = list(map(int, (out / f"load-{i}.log").read_text().splitlines()))
+            lines = (out / f"load-{i}.log").read_text().splitlines()
+            stamps = [int(s) for s in lines if not s.startswith("paused ")]
+            if i in g.load_gates or g.case == "moving-equal":
+                slots = [int(s.removeprefix("paused ")) for s in lines]
+                require(
+                    len(slots) <= 300
+                    and all(b - a >= 17000 for a, b in zip(slots, slots[1:])),
+                    "competing load slot budget",
+                )
+            else:
+                require(len(stamps) == len(lines), "unexpected load pause")
             require(
                 job.poll() in (None, 0) and len(stamps) >= 3, "background interrupted"
             )
@@ -1052,6 +1153,14 @@ def exercise(
             allocations = snapshot["nat"][i]["background"]
             require(3 <= allocations <= len(stamps) + 1, "background translation count")
             values = dict(slot=i, actual_hz=rate, min_us=min_us, mappings=allocations)
+            if i in g.load_gates or g.case == "moving-equal":
+                duration = slots[-1] - slots[0]
+                values.update(
+                    offered=len(slots),
+                    paused=len(slots) - len(stamps),
+                    offered_hz=round(1e6 * (len(slots) - 1) / duration, 3),
+                    actual_hz=round(1e6 * (len(stamps) - 1) / duration, 3),
+                )
             if g.case in VARIATIONS:
                 import statistics
 
@@ -1504,6 +1613,14 @@ def main():
         "clock controls require the same M1 binary on both arms",
     )
     require(len(set(opts.cases)) == len(opts.cases), "duplicate case")
+    if "moving-equal" in opts.cases:
+        require(
+            opts.m1
+            and len(opts.cases) == opts.rounds == 1
+            and 7300 <= opts.seed
+            and opts.seed + opts.trials <= 7348,
+            "standalone fixed-budget comparison",
+        )
     require(
         not opts.prior_m2
         or set(opts.cases) <= set(BACKGROUND) | set(leases.STANDBY)

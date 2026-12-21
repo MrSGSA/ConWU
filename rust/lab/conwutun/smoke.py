@@ -59,9 +59,9 @@ def wait_for(check, jobs, timeout=12):
         time.sleep(0.025)
 
 
-def launch(scope, path, args):
+def launch(scope, path, args, *, pass_fds=()):
     with path.open("xb") as log:
-        return scope.spawn(args, stdout=log, stderr=log)
+        return scope.spawn(args, stdout=log, stderr=log, pass_fds=pass_fds)
 
 
 def stop(jobs):

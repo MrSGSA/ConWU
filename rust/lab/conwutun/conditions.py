@@ -35,6 +35,15 @@ FILTERS = {
     "delta-adf": (("D", "Adf"), ("R256", "Adf")),
     "unknown": (("E", "Unknown"), ("E", "Unknown")),
 }
+# Per-gateway, before connection tracking. The separate continuous-load
+# experiment has a tighter quota, derived independently in continuous.py.
+RESERVE = {
+    "moving-25": 248,
+    "moving-50": 248,
+    "moving-race": 248,
+    "moving-closed": 248,
+    "moving-equal": 56,
+}
 COMMON = {"lan", "shared", "hairpin", "local-denied"}
 WARM = {"warm", "warm-udp"}
 CLOCKS = {"clock-access", "clock-backbone", "clock-zero"}

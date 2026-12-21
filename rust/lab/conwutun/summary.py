@@ -8,7 +8,7 @@ import json
 import statistics
 
 from scope import require
-from conditions import use_m1
+from conditions import RESERVE, use_m1
 
 
 def wilson(s, n):
@@ -112,6 +112,26 @@ def group(rows):
                 for i in (0, 1)
             ],
         )
+    guarded = [x for x in rows if any("reserve_pass" in n for n in x.get("nat", []))]
+    if guarded:
+        result["reserve"] = dict(
+            trials=len(guarded),
+            clipped=sum(bool(count_counter(x, "reserve_drop")) for x in guarded),
+            blocked_syns=sum(count_counter(x, "reserve_drop") for x in guarded),
+            max_unreplied=max(max(x["unreplied_peak"]) for x in guarded),
+        )
+        slots = [v for x in guarded for v in x.get("loads", []) if "offered" in v]
+        if slots:
+            result["reserve"].update(
+                offered=sum(v["offered"] for v in slots),
+                paused=sum(v["paused"] for v in slots),
+                offered_hz_median=round(
+                    statistics.median(v["offered_hz"] for v in slots), 3
+                ),
+                actual_hz_median=round(
+                    statistics.median(v["actual_hz"] for v in slots), 3
+                ),
+            )
     samples = [x for x in rows if x.get("loads") and x.get("observed")]
     if samples:
         # Only the D and C lab allocators with unit step receive competing
@@ -178,6 +198,44 @@ def audit(row, folder, *, formal=False):
             "missing process exit evidence or forced teardown",
         )
     require(max(row.get("peak", [0])) <= 256, "gateway cap")
+    if row.get("case") == "moving-equal":
+        require(
+            len(row.get("nat", [])) == 2
+            and all("reserve_pass" in n for n in row["nat"]),
+            "missing admission records",
+        )
+    if any("reserve_pass" in n for n in row.get("nat", [])):
+        require(
+            len(row["nat"]) == len(row["unreplied_peak"]) == 2
+            and max(row["unreplied_peak"]) <= 256
+            and all(
+                n["reserve_pass"] == min(RESERVE.get(row.get("case"), 248), n["open"])
+                and n["open"] == n["reserve_drop"] + n["reserve_pass"]
+                and 0 <= n.get("translated_open", 0) <= n["reserve_pass"]
+                and n["cap"] == 0
+                for n in row["nat"]
+            ),
+            "pre-conntrack reserve drift",
+        )
+    if row.get("case") in ("moving-50", "moving-equal") and "unreplied_peak" in row:
+        require(
+            len(row["unreplied_peak"]) == len(row["nat"]) == 2
+            and max(row["unreplied_peak"]) <= 256
+            and all(n["cap"] == 0 for n in row["nat"]),
+            "competing load crossed gateway limit",
+        )
+        if formal and row.get("outcome") != "observation_deadline":
+            require(
+                sorted(v["slot"] for v in row.get("loads", [])) == [0, 1],
+                "missing competing load evidence",
+            )
+        for load in row.get("loads", []):
+            require(
+                3 <= load["offered"] - load["paused"] <= load["offered"] <= 300
+                and load["min_us"] >= 17000
+                and 0 < load["actual_hz"] <= load["offered_hz"] <= 50.01,
+                "invalid competing load accounting",
+            )
     require(
         all(x <= 256 for x in row.get("new_tuples", [])), "combined candidate budget"
     )

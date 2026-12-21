@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import compact
 import conditions
+import continuous
 import leases
 import matrix
 import model
@@ -22,6 +23,106 @@ import topology as net
 
 
 class MatrixTest(unittest.TestCase):
+    def test_fixed_budget_fits_continuous_load(self):
+        spec = continuous.design()
+        self.assertEqual(spec["quota"], conditions.RESERVE["moving-equal"])
+        self.assertGreaterEqual(spec["headroom_milli"], 4000)
+        self.assertLess(spec["next_headroom_milli"], 4000)
+        self.assertEqual(len(summary.campaign_keys([spec])), 96)
+        self.assertEqual(matrix.BACKGROUND["moving-equal"], 50)
+        for a, b in itertools.product(range(17), repeat=2):
+            self.assertEqual(
+                continuous.significant(a, b),
+                a - b >= 8 and summary.block_sign([1] * a + [-1] * b + [0]) < 0.05,
+            )
+
+    def test_pretracking_accounts_for_both_admitted_and_reserved_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            smoke.dump(
+                folder / "cleanup.json",
+                dict(
+                    released=5,
+                    veth_unchanged=True,
+                    named_unchanged=True,
+                    rules_unchanged=True,
+                    parent_restored=True,
+                ),
+            )
+            row = dict(
+                nat=[
+                    dict(cap=0, open=256, reserve_pass=248, reserve_drop=8),
+                    dict(cap=0, open=13, reserve_pass=13, reserve_drop=0),
+                ],
+                unreplied_peak=[248, 15],
+            )
+            self.assertEqual(summary.audit(row, folder), 5)
+            row["nat"][0]["translated_open"] = 249
+            with self.assertRaisesRegex(RuntimeError, "reserve drift"):
+                summary.audit(row, folder)
+            row["nat"][0]["translated_open"] = 248
+            row.update(case="moving-50", ready=False, elapsed_ms=6100)
+            self.assertEqual(
+                summary.group([row])["reserve"],
+                dict(trials=1, clipped=1, blocked_syns=8, max_unreplied=248),
+            )
+            row["nat"][0].update(reserve_pass=249, reserve_drop=7)
+            with self.assertRaisesRegex(RuntimeError, "reserve drift"):
+                summary.audit(row, folder)
+            row["nat"][0].update(reserve_pass=248, reserve_drop=7)
+            with self.assertRaisesRegex(RuntimeError, "reserve drift"):
+                summary.audit(row, folder)
+
+    def test_missing_competing_credit_rejects_invalid_claims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            smoke.dump(
+                folder / "cleanup.json",
+                dict(
+                    released=5,
+                    veth_unchanged=True,
+                    named_unchanged=True,
+                    rules_unchanged=True,
+                    parent_restored=True,
+                ),
+            )
+            row = dict(
+                case="moving-50",
+                nat=[dict(cap=0), dict(cap=0)],
+                unreplied_peak=[256, 2],
+                loads=[
+                    dict(
+                        offered=40,
+                        paused=5,
+                        min_us=20000,
+                        actual_hz=42.0,
+                        offered_hz=48.0,
+                    )
+                ],
+            )
+            self.assertEqual(summary.audit(row, folder), 5)
+            row["loads"][0]["paused"] = 41
+            with self.assertRaisesRegex(RuntimeError, "invalid competing"):
+                summary.audit(row, folder)
+            row["loads"][0]["paused"] = 5
+            row["nat"][0]["cap"] = 1
+            with self.assertRaisesRegex(RuntimeError, "gateway limit"):
+                summary.audit(row, folder)
+            row["nat"][0]["cap"] = 0
+            row["unreplied_peak"][0] = 257
+            with self.assertRaisesRegex(RuntimeError, "gateway limit"):
+                summary.audit(row, folder)
+
+    def test_competing_load_expires_and_never_banks_skipped_slots(self):
+        gate = matrix.BackgroundGate(0)
+        self.assertEqual(gate.deadline(0, 0, 0), 200_000_000)
+        self.assertEqual(gate.deadline(100_000_000, 33, 0), 0)
+        self.assertEqual(gate.deadline(200_000_000, 37, 0), 400_000_000)
+        self.assertEqual(gate.deadline(300_000_000, 37, 216), 0)
+        self.assertEqual(gate.deadline(10_000_000_000, 70, 0), 0)
+        with self.assertRaisesRegex(RuntimeError, "load counter reset"):
+            gate.deadline(10_000_000_001, 69, 0)
+
     def test_ephemeral_guest_ports_do_not_hit_the_management_acl(self):
         for udp in (False, True):
             sockets = [MagicMock() for _ in range(3)]
@@ -216,10 +317,7 @@ class MatrixTest(unittest.TestCase):
             {c for g in supplement for c in g["cases"]},
             set(matrix.ISOLATED_V6)
             | leases.VALIDATION
-            | (
-                set(matrix.MOVING)
-                - {"moving-25", "moving-50", "moving-race", "moving-closed"}
-            )
+            | (set(matrix.MOVING) - set(conditions.RESERVE))
             | matrix.THRESHOLD,
         )
         self.assertEqual(len(summary.campaign_keys(supplement)), 268)
@@ -233,7 +331,11 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(len(summary.campaign_keys(stress)), 376)
         self.assertEqual(
             {c for g in (plan + supplement + variations + stress) for c in g["cases"]},
-            set(matrix.SHAPES) - set(leases.STANDBY) - rollover.CASES - leases.SHORT,
+            set(matrix.SHAPES)
+            - set(leases.STANDBY)
+            - rollover.CASES
+            - leases.SHORT
+            - {"moving-equal"},
         )
         summary.campaign_keys(plan + supplement + variations + stress)
         for case in matrix.SHAPES:
