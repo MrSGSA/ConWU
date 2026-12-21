@@ -293,6 +293,22 @@ pub(super) fn check(
             &round,
             port,
             seed,
+            // A small pre-punch may fall back to the standard interactive
+            // schedule. The signed program can select the compact variant
+            // only when the pinned directory independently allows it. No
+            // caller-provided numeric limit enters the compiler.
+            if b["totalPerGateway"] == COMPACT_COUNT
+                && d["nat"]["udpObservers"].is_null()
+                && d["nat"]["observerV6"].is_null()
+                && d["nat"]["localPair"] != true
+                && p["paths"].is_null()
+                && p["udpProof"].is_null()
+                && p["ipv6Proof"].is_null()
+            {
+                ObserverSet::TcpV4Only
+            } else {
+                ObserverSet::Shared
+            },
         )
     }
     .map_err(|_| denied())?;

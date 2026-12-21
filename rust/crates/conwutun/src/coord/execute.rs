@@ -42,7 +42,7 @@ impl Grant {
             fallback_reason: None,
         };
         ensure!(
-            build(signed, &offers, &w)? == self.plan,
+            build(d, signed, &offers, &w)? == self.plan,
             "wrong path itinerary"
         );
         Ok(Some(decode(&self.plan["paths"])?))
@@ -311,7 +311,7 @@ impl Client {
             previous_h,
             fallback_reason: reason,
         };
-        let recomputed = build(&env, &offers, &window)?;
+        let recomputed = build(d, &env, &offers, &window)?;
         ensure!(&recomputed == raw, "tampered schedule");
         let h = digest(&recomputed)?;
         let selected = profile(raw["selected"].as_str().context("profile")?)?;

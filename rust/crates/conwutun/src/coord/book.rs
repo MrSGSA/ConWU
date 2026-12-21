@@ -137,7 +137,7 @@ impl Round {
                 previous_h: self.previous.as_ref().map(|p| p.1.clone()),
                 fallback_reason: self.previous.as_ref().map(|p| p.2.clone()),
             };
-            self.plan = match build(&[a, b], &offers, &w) {
+            self.plan = match build(dir, &[a, b], &offers, &w) {
                 Ok(x) => x,
                 Err(_) => return Ok(Reply::err(409, "no_secure_intersection")),
             };

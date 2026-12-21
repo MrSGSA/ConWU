@@ -378,7 +378,12 @@ pub(super) fn window_us(offers: &[Offer; 2]) -> Result<u64> {
     }
     Ok(8_000_000)
 }
-pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Result<Value> {
+pub(super) fn build(
+    dir: &Directory,
+    env: &[Envelope; 2],
+    offers: &[Offer; 2],
+    w: &Window,
+) -> Result<Value> {
     let [a, b] = offers;
     ensure!(
         a.instance == b.instance
@@ -412,7 +417,11 @@ pub(super) fn build(env: &[Envelope; 2], offers: &[Offer; 2], w: &Window) -> Res
     let lane = if spec.lane == 0 { Lane::L0 } else { Lane::L1 };
     let selected = select([a.policy()?, b.policy()?], w.previous_h.is_some(), lane)?;
     let mut decision = match (&a.nat, &b.nat) {
-        (Some(i), Some(r)) => Some(crate::nat::Decision::derive_at([i, r], dec(&w.start_us)?)?),
+        (Some(i), Some(r)) => Some(crate::nat::Decision::derive_at(
+            [i, r],
+            dec(&w.start_us)?,
+            dir.nat.as_ref(),
+        )?),
         (None, None) => None,
         _ => bail!("carrier mismatch"),
     };

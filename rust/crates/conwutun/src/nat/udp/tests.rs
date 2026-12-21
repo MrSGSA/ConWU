@@ -221,7 +221,11 @@ fn stale_delayed_lane_keeps_only_independently_observed_udp() -> Result<()> {
     };
     let mut offers = [member(0)?, member(1)?];
     let derive = |offers: &[Offer; 2], start| {
-        Decision::derive_at(offers.each_ref().map(|o| o.nat.as_ref().unwrap()), start)
+        Decision::derive_at(
+            offers.each_ref().map(|o| o.nat.as_ref().unwrap()),
+            start,
+            None,
+        )
     };
     let mut early = derive(&offers, 520_000)?;
     let race = routes::Paths::resolve(&offers, &mut early, 520_000)?.unwrap();

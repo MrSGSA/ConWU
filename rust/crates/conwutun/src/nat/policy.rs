@@ -103,9 +103,14 @@ impl Decision {
             .max()
             .unwrap()
             .saturating_add(200_000);
-        Self::derive_at(both, preview)
+        Self::derive_at(both, preview, None)
     }
-    pub(crate) fn derive_at(both: [&Evidence; 2], start_us: u64) -> Result<Self> {
+    pub(crate) fn derive_at(
+        both: [&Evidence; 2],
+        start_us: u64,
+        authority: Option<&Authority>,
+    ) -> Result<Self> {
+        use conwutun_platform::admission::batch::ObserverSet;
         let [a, b] = both;
         ensure!(
             a.fixture == b.fixture
@@ -248,6 +253,20 @@ impl Decision {
                         &round,
                         a.receipts[0].source_port,
                         seed,
+                        if a.round == Round::default()
+                            && authority.is_some_and(|v| {
+                                v.candidate_authority
+                                    && !v.fixture
+                                    && !v.local_pair
+                                    && v.udp_observers.is_none()
+                                    && v.observer_v6.is_none()
+                            })
+                            && both.iter().all(|e| e.udp.is_none() && e.ipv6.is_none())
+                        {
+                            ObserverSet::TcpV4Only
+                        } else {
+                            ObserverSet::Shared
+                        },
                     )?
                 };
                 if schedule.batch.strategy == conwutun_platform::admission::batch::Strategy::Pool

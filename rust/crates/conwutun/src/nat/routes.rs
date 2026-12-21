@@ -119,7 +119,7 @@ impl Paths {
                 .checked_add(u64::from(p.raw_delay_ms) * 1000)
                 .context("start overflow")?;
             let input = offers.each_ref().map(|o| o.nat.as_ref().unwrap());
-            *decision = Decision::derive_at(input, delayed)?;
+            *decision = Decision::derive_at(input, delayed, None)?;
             if decision.batch.is_none() {
                 // A moving target may expire during the UDP head start.
                 // Recompile from both UDP flights, before signing H. Never

@@ -13,12 +13,14 @@ use std::{
 };
 
 mod focused;
-pub use focused::compile_timed;
+pub use focused::{ObserverSet, compile_timed};
 
 pub const STEP_MS: u16 = 17;
 pub const MAX_PENDING: u16 = 256;
 pub const LONG_ROUNDS: u8 = 6;
 pub const LONG_COUNT: u16 = 240;
+// One control connection and the six authenticated TCP observations.
+pub(super) const COMPACT_COUNT: u16 = MAX_PENDING - COUNT as u16 - 1;
 pub const WINDOW_US: u64 = 12_000_000;
 pub const SETTLE_MS: u32 = 400;
 

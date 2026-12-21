@@ -453,6 +453,107 @@ fn verify_batch(k: Kit) -> Result<()> {
 }
 
 #[test]
+fn compact_program_is_checked_against_the_pinned_directory() -> Result<()> {
+    use conwutun_platform::admission::Permit;
+    for (udp_port, observer_v6) in [
+        (None, None),
+        (Some(24511), None),
+        (None, Some(fixture_observers(true)[0])),
+    ] {
+        let sources = [0, 1].map(|i| {
+            let mut s = vec![fixture_source(i, false)];
+            if observer_v6.is_some() {
+                s.push(fixture_source(i, true));
+            }
+            s
+        });
+        let k = Kit::provision(
+            "https://ct1.invalid:24443/lab",
+            fixture_observers(false),
+            24501,
+            sources,
+            39400,
+            identity::NatScope {
+                udp_port,
+                local_pair: false,
+                fixture: false,
+                observer_v6,
+                lifetime_hours: 1,
+            },
+        )?;
+        let d = &k.service.public.directory;
+        let (dir, sig) = unsigned(&json!(d), "sig")?;
+        let (_, mut a) = flight(&k, 0, [49152, 49162, 49223, 49305, 49216, 49392])?;
+        let (_, mut b) = flight(&k, 1, [53248, 53258, 53319, 53401, 53312, 53488])?;
+        let service = identity::secret(&k.service.signing)?;
+        for r in &mut b.receipts {
+            r.instance.clone_from(&a.receipts[0].instance);
+            r.sig = sign(&service, OBS_DOMAIN, &r.data()?);
+        }
+        let compact = udp_port.is_none() && observer_v6.is_none();
+        let scope = d.nat.as_ref().unwrap();
+        let derive = |a: &Evidence, b: &Evidence, scope: &Authority| {
+            Decision::derive_at([a, b], 200_000, Some(scope))
+        };
+        let plan = |decision: Decision| -> Result<_> {
+            let batch = decision.batch.as_ref().unwrap();
+            let total = batch.first.total();
+            Ok(
+                json!({"v":1,"network":d.network,"revision":d.revision,"planVersion":1,
+                "instance":a.receipts[0].instance,"mappingProof":[a.receipts,b.receipts],
+                "startUs":"200000","endUs":"12200000","tier":"raw-signed-batch",
+                "carrier":"raw-ct1","selected":"D-Fast","policyI":"D-Fast","policyR":"D-Fast","lane":0,
+                "budget":{"first":total,"second":0,"interval_ms":17,"pending":null},
+                "limits":{"pairCount":total,"maxPending":256,"openMs":batch.end_ms(),"fixtureLeadUs":0,
+                "probeWindowMs":300},"requiredSecurity":"mutual",
+                "validUntilMs":a.expiry()?.min(b.expiry()?).to_string(),
+                "candidates":[{"method":"sim_open","i":1,"r":1,"startOffsetUs":"0"}],"nat":decision}),
+            )
+        };
+        let verify = |p: &serde_json::Value| -> Result<()> {
+            let h = crate::coord::plan::digest(p)?;
+            let approvals = k
+                .members
+                .each_ref()
+                .map(|m| sign(&m.key().unwrap(), b"ConWU-CT1-ready", &h));
+            for i in 0..2 {
+                Permit::verify(&d.owner, &dir, &sig, &canon(p)?, &approvals, i)?;
+            }
+            Ok(())
+        };
+        // Even without either optional receipt, the configured observers
+        // keep their reservations. Both endpoints re-sign each mutation.
+        let actual = derive(&a, &b, scope)?;
+        assert_eq!(
+            actual.batch.as_ref().unwrap().counts(),
+            [if compact { 249 } else { 240 }; 2]
+        );
+        let v = plan(actual)?;
+        verify(&v)?;
+        let mut bad = v.clone();
+        bad["nat"]["batch"]["first"]["counts"][0] = 250.into();
+        bad["nat"]["batch"]["totalPerGateway"] = 250.into();
+        bad["limits"]["pairCount"] = (v["limits"]["pairCount"].as_u64().unwrap() + 1).into();
+        bad["budget"]["first"] = bad["limits"]["pairCount"].clone();
+        assert!(verify(&bad).is_err());
+        if !compact {
+            let mut wrong = scope.clone();
+            wrong.udp_observers = None;
+            wrong.observer_v6 = None;
+            let full = plan(derive(&a, &b, &wrong)?)?;
+            assert_eq!(full["limits"]["pairCount"], 498);
+            assert!(verify(&full).is_err());
+        }
+        a.round.mode = Mode::PrePunch;
+        b.round.mode = Mode::PrePunch;
+        let demoted = derive(&a, &b, scope)?.batch.unwrap();
+        assert_eq!(demoted.round, Round::default());
+        assert_eq!(demoted.counts(), [240; 2]);
+    }
+    Ok(())
+}
+
+#[test]
 fn batch_policy_requires_two_consents_and_no_ip_expansion() -> Result<()> {
     let k = kit()?;
     let (_, mut a) = flight(&k, 0, [49152, 49163, 49154, 50002, 49555, 49520])?;

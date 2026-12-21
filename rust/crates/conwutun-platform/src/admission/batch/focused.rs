@@ -7,6 +7,14 @@ use crate::admission::{
     unicast,
 };
 
+/// Allocation context obtained from the owner-signed directory. A lost UDP
+/// flight does not free its reservation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ObserverSet {
+    Shared,
+    TcpV4Only,
+}
+
 pub fn compile_timed(
     samples: [[SocketAddr; COUNT]; 2],
     seen: [Times; 2],
@@ -14,6 +22,7 @@ pub fn compile_timed(
     round: &Round,
     port: u16,
     seed: [u8; 32],
+    observers: ObserverSet,
 ) -> Checked<Schedule> {
     if !round.valid() || round.mode == Mode::FixtureShort || !media_port(port) {
         return Err("invalid_round");
@@ -114,16 +123,29 @@ pub fn compile_timed(
     {
         return Err("outside_authority");
     }
+    // A compact, stationary, single-protocol flight has no delayed
+    // secondary path. Preserve the shared schedule in its entirety if
+    // any additional *local* port is unusable. No destination is added.
+    let capacity = if pre {
+        112
+    } else if observers == ObserverSet::TcpV4Only
+        && *round == Round::default()
+        && strategy == Strategy::FixedPair
+        && windows.iter().all(Option::is_none)
+        && blocks.iter().flatten().all(|b| b.width <= 256)
+        && (LONG_COUNT..COMPACT_COUNT).all(|i| port.checked_add(i).is_some_and(media_port))
+    {
+        COMPACT_COUNT
+    } else {
+        LONG_COUNT
+    };
     let mut target = [port; 2];
     let mut counts = [1; 2];
     for i in 0..2 {
         if let Some(b) = blocks[i] {
             let mut used = samples[i].map(|e| e.port()).into_iter().collect();
             target[i] = draw(b, 1, &seed, i, 0, &mut used)?[0];
-            counts[i] = b
-                .width
-                .saturating_sub(7)
-                .min(if pre { 112 } else { LONG_COUNT });
+            counts[i] = b.width.saturating_sub(7).min(capacity);
         } else if let Some(w) = windows[i] {
             target[i] = w.center;
             if strategy == Strategy::MovingWindow {
@@ -257,7 +279,7 @@ pub fn compile_timed(
             cooldown_ms: round.mode.cooldown_ms(),
             total_per_gateway: u16::from(max_rounds)
                 * if long {
-                    if pre { 112 } else { LONG_COUNT }
+                    capacity
                 } else if short {
                     13
                 } else {
@@ -281,12 +303,99 @@ mod tests {
     }
     const T: [Times; 2] = [[0, 17000, 34000, 134000, 151000, 168000]; 2];
     #[test]
+    fn compact_interactive_does_not_add_any_destination() {
+        let d = row(1, [22000, 22002, 22004, 22006, 22008, 22010]);
+        let r = block_row(2, 256);
+        for inputs in [[d, r], [r, d], [block_row(1, 256), r]] {
+            let run = |observers| {
+                compile_timed(
+                    inputs,
+                    T,
+                    400000,
+                    &Round::default(),
+                    30400,
+                    [2; 32],
+                    observers,
+                )
+                .unwrap()
+            };
+            let shared = run(ObserverSet::Shared);
+            let compact = run(ObserverSet::TcpV4Only);
+            assert_eq!(compact.batch.total_per_gateway, 249);
+            assert!(compact.batch.end_ms() + 1_000 <= WINDOW_US as u32 / 1_000);
+            assert_eq!(compact.batch.max_rounds, 1);
+            assert_eq!(compact.batch.step_ms, STEP_MS);
+            for (i, lane) in compact.lanes.iter().enumerate() {
+                let old = &shared.lanes[i];
+                assert_eq!(lane.len(), if old.len() == 240 { 249 } else { 1 });
+                for (j, c) in lane.iter().enumerate() {
+                    assert_eq!(c.peer, old[0].peer);
+                    assert_eq!(c.source_port, 30400 + j as u16);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_falls_back_before_overflow_motion_or_shared_capacity() {
+        let r = block_row(2, 256);
+        let pair = [block_row(1, 256), r];
+        let run = |samples, port, mode| {
+            compile_timed(
+                samples,
+                T,
+                418000,
+                &Round {
+                    mode,
+                    ..Round::default()
+                },
+                port,
+                [3; 32],
+                ObserverSet::TcpV4Only,
+            )
+            .unwrap()
+            .batch
+            .counts()
+        };
+        // Additional ports would cross 47984 or 65535. All 240 original
+        // ports remain permitted.
+        for p in [47744, 65295] {
+            assert_eq!(run(pair, p, Mode::Interactive), [240, 240]);
+        }
+        assert_eq!(run(pair, 30400, Mode::Background), [240, 240]);
+        assert_eq!(run(pair, 30400, Mode::PrePunch), [112, 112]);
+        assert_eq!(
+            run([block_row(1, 512), r], 30400, Mode::Interactive),
+            [240, 240]
+        );
+        let moving = row(1, [30000, 30001, 30002, 30005, 30006, 30007]);
+        assert_eq!(run([moving, r], 30400, Mode::Interactive)[1], 240);
+        assert_eq!(
+            run(
+                [block_row(1, 64), block_row(2, 128)],
+                30400,
+                Mode::Interactive
+            ),
+            [57, 121]
+        );
+    }
+
+    #[test]
     fn source_budget_and_egress_are_recomputed() {
         let a = row(1, [22000, 22002, 22004, 22006, 22008, 22010]);
         for width in WIDTHS {
             let b = block_row(2, width);
             for v in [[a, b], [b, a]] {
-                let q = compile_timed(v, T, 400000, &Round::default(), 30400, [2; 32]).unwrap();
+                let q = compile_timed(
+                    v,
+                    T,
+                    400000,
+                    &Round::default(),
+                    30400,
+                    [2; 32],
+                    ObserverSet::Shared,
+                )
+                .unwrap();
                 let i = q.batch.anchor as usize;
                 assert_eq!(q.lanes[i].len(), 1);
                 assert!(!b.contains(&q.lanes[i][0].peer));
@@ -321,25 +430,27 @@ mod tests {
                         ..Default::default()
                     },
                     30400,
-                    [3; 32]
+                    [3; 32],
+                    ObserverSet::Shared
                 )
                 .is_err()
             );
         }
-        let b = compile_timed(v, T, 400000, &r, 30400, [3; 32])
+        let b = compile_timed(v, T, 400000, &r, 30400, [3; 32], ObserverSet::Shared)
             .unwrap()
             .batch;
         assert_eq!(b.counts(), [112, 112]);
         assert!(b.step_ms >= 40 && b.cooldown_ms >= 130000 && b.end_ms() <= 10800);
         let next = b.next(&B64.encode([7; 32])).unwrap();
         assert!(next.valid());
-        assert!(compile_timed(v, T, 400000, &next, 30400, [4; 32]).is_ok());
+        assert!(compile_timed(v, T, 400000, &next, 30400, [4; 32], ObserverSet::Shared).is_ok());
         let mut other = v;
         other[1]
             .iter_mut()
             .for_each(|p| p.set_port(p.port() + 2048));
         assert_eq!(
-            compile_timed(other, T, 400000, &next, 30400, [4; 32]).unwrap_err(),
+            compile_timed(other, T, 400000, &next, 30400, [4; 32], ObserverSet::Shared)
+                .unwrap_err(),
             "allocation_changed"
         );
     }
@@ -349,7 +460,16 @@ mod tests {
         let e = row(2, [41200; 6]);
         let repair = Round::recheck(B64.encode([5u8; 32]));
         for samples in [[d, e], [e, d]] {
-            let q = compile_timed(samples, T, 418000, &repair, 30400, [2; 32]).unwrap();
+            let q = compile_timed(
+                samples,
+                T,
+                418000,
+                &repair,
+                30400,
+                [2; 32],
+                ObserverSet::Shared,
+            )
+            .unwrap();
             let i = usize::from(q.batch.anchor);
             assert_eq!(q.batch.total_per_gateway, 26);
             assert_eq!(q.lanes[i].len(), 1);
@@ -359,7 +479,18 @@ mod tests {
             assert!(q.batch.next("ignored").is_none());
         }
         for samples in [[d, block_row(2, 256)], [d, d], [block_row(1, 512), e]] {
-            assert!(compile_timed(samples, T, 418000, &repair, 30400, [2; 32]).is_err());
+            assert!(
+                compile_timed(
+                    samples,
+                    T,
+                    418000,
+                    &repair,
+                    30400,
+                    [2; 32],
+                    ObserverSet::Shared
+                )
+                .is_err()
+            );
         }
     }
     #[test]
@@ -370,7 +501,8 @@ mod tests {
         for samples in [[a, b], [b, a]] {
             let mut used = [BTreeSet::new(), BTreeSet::new()];
             for r in [Round::default(), repair.clone()] {
-                let q = compile_timed(samples, T, 418000, &r, 30400, [3; 32]).unwrap();
+                let q = compile_timed(samples, T, 418000, &r, 30400, [3; 32], ObserverSet::Shared)
+                    .unwrap();
                 assert_eq!(q.batch.strategy, Strategy::FixedPair);
                 assert_eq!(q.batch.total_per_gateway, 26);
                 assert!(q.batch.next("ignored").is_none());
@@ -383,14 +515,34 @@ mod tests {
                 }
             }
         }
-        assert!(compile_timed([a, b], T, 418000, &repair, 65530, [2; 32]).is_err());
+        assert!(
+            compile_timed(
+                [a, b],
+                T,
+                418000,
+                &repair,
+                65530,
+                [2; 32],
+                ObserverSet::Shared
+            )
+            .is_err()
+        );
     }
     #[test]
     fn moving_with_dependent_peers_never_changes_remote_port() {
         let a = row(1, [30000, 30001, 30002, 30005, 30006, 30007]);
         let b = row(2, [42000, 42001, 42002, 42005, 42006, 42007]);
         for inputs in [[a, b], [a, block_row(2, 256)], [block_row(2, 256), a]] {
-            let q = compile_timed(inputs, T, 418000, &Round::default(), 30400, [5; 32]).unwrap();
+            let q = compile_timed(
+                inputs,
+                T,
+                418000,
+                &Round::default(),
+                30400,
+                [5; 32],
+                ObserverSet::Shared,
+            )
+            .unwrap();
             assert_eq!(q.batch.strategy, Strategy::FixedPair);
             for (i, lane) in q.lanes.iter().enumerate() {
                 assert!((3..=240).contains(&lane.len()));
@@ -413,7 +565,18 @@ mod tests {
                 }
             }
         }
-        assert!(compile_timed([a, b], T, 1_640_000, &Round::default(), 30400, [5; 32]).is_err());
+        assert!(
+            compile_timed(
+                [a, b],
+                T,
+                1_640_000,
+                &Round::default(),
+                30400,
+                [5; 32],
+                ObserverSet::Shared
+            )
+            .is_err()
+        );
     }
     #[test]
     fn a_moving_anchor_opens_once_and_only_the_static_side_explores() {
@@ -421,11 +584,31 @@ mod tests {
             row(1, [30000, 30001, 30002, 30005, 30006, 30007]),
             row(2, [41000; 6]),
         ];
-        let q = compile_timed(v, T, 418000, &Round::default(), 30400, [3; 32]).unwrap();
+        let q = compile_timed(
+            v,
+            T,
+            418000,
+            &Round::default(),
+            30400,
+            [3; 32],
+            ObserverSet::Shared,
+        )
+        .unwrap();
         assert_eq!(q.batch.strategy, Strategy::MovingWindow);
         assert_eq!(q.lanes[0].len(), 1);
         assert_eq!(q.lanes[1][0].peer.port(), 30011);
         assert!((3..=13).contains(&q.lanes[1].len()));
-        assert!(compile_timed(v, T, 2000000, &Round::default(), 30400, [3; 32]).is_err());
+        assert!(
+            compile_timed(
+                v,
+                T,
+                2000000,
+                &Round::default(),
+                30400,
+                [3; 32],
+                ObserverSet::Shared
+            )
+            .is_err()
+        );
     }
 }
