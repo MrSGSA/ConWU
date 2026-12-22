@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "conwu"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "conwu-core"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "conwutun"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "conwutun-platform"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "base64 0.22.1",
  "hex",
