@@ -1,9 +1,16 @@
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
+#[path = "../../../projection_shortcuts.rs"]
+pub(crate) mod shortcuts;
+#[cfg(windows)]
 mod firewall;
 #[cfg(windows)]
 pub(crate) mod companion;
+#[cfg(windows)]
+pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod host_task;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
@@ -234,6 +241,7 @@ mod desktop {
         pending: Option<Launch>,
         open_desktop: Option<Instant>,
         moonlight: moonlight::Report,
+        host: host::Broker,
         hosts: BTreeMap<String, sunshine::Status>,
         stop_moonlight: bool,
         pending_file: Option<(companion::Job, Instant)>,
@@ -346,6 +354,7 @@ mod desktop {
                 "carrier": remote.as_ref().map(|route| route.carrier.as_str()),
                 "hostMessage": host.and_then(|status| status.message.as_ref()),
                 "video": network.projection.video,
+                "showStats": network.projection.show_stats,
                 "files": network.projection.files,
                 "fileBrowser": network.projection.file_browser,
                 "clipboard": network.projection.clipboard,
@@ -819,10 +828,27 @@ mod desktop {
                     }
                     Ok(json!({"ok":true}))
                 }
+                "projection-host" => {
+                    // Recompute the allowlist on every heartbeat. Neither the
+                    // tray nor the privileged process may supply a new route.
+                    let bindings = if self.projection_engines().is_some() {
+                        self.db.read().unwrap().networks.iter().filter_map(|network| {
+                            self.engine.current(&network.id)?.projection_route(network)?;
+                            Self::sunshine_binding(network)
+                        }).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.projection.0.lock().unwrap().host.report(input, bindings)
+                }
                 "projection-desktop" => {
                     let executable = self.projection_component();
                     let engines = self.projection_engines();
-                    let reports: Vec<sunshine::Report> = if input["sunshine"].is_null() {
+                    let forwarded = self.projection.0.lock().unwrap().host.tray(input)?;
+                    let managed = forwarded.is_some();
+                    let reports = if let Some(reports) = forwarded {
+                        reports
+                    } else if input["sunshine"].is_null() {
                         Vec::new()
                     } else {
                         serde_json::from_value(input["sunshine"].clone())?
@@ -935,7 +961,7 @@ mod desktop {
                         "sunshineExecutable":engines.as_ref().map(|(path, _)| path),
                         "moonlightExecutable":engines.as_ref().map(|(_, path)| path),
                         "desktopExecutable":component(&self.engine.components, DESKTOP),
-                        "bindings":bindings,"openDesktop":open_desktop,
+                        "bindings":bindings,"managedHost":managed,"openDesktop":open_desktop,
                         "companions":companions,"sendFile":send_file,"stopFiles":stop_files,"fileQueries":file_queries,
                     }))
                 }

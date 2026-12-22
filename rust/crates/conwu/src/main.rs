@@ -58,6 +58,9 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ProjectionHost,
     /// 启动 Conwutun 桌面承载、读取独立配置或生成直连密钥
     #[command(disable_help_flag = true)]
     Conwutun {
@@ -268,6 +271,8 @@ async fn run(command: Command) -> Result<()> {
     match command {
         #[cfg(all(windows, feature = "lab-api"))]
         Command::LabWintun { .. } => unreachable!("handled before normal commands"),
+        #[cfg(windows)]
+        Command::ProjectionHost => projection::host::run().await?,
         #[cfg(windows)]
         Command::Msi { action, arguments } => installer::execute(&action, &arguments).await?,
         #[cfg(windows)]

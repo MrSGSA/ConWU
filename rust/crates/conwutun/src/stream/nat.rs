@@ -75,7 +75,7 @@ impl Args {
                 k.starts_with("--") && !v.contains_key(&k),
                 "duplicate or malformed argument"
             );
-            let x = if matches!(k.as_str(), "--probe" | "--json" | "--auto-map") {
+            let x = if matches!(k.as_str(), "--probe" | "--json" | "--auto-map" | "--tcp-only") {
                 String::new()
             } else {
                 args.next()
@@ -227,7 +227,7 @@ pub(super) fn command(
         let json_only = a.0.remove("--json").is_some();
         a.end()?;
         let ctl = Client::open(&file, generation, source)?;
-        let sample = ctl.sample_nat(hops).context("mapping")?;
+        let sample = ctl.sample_nat(hops, true).context("mapping")?;
         let mut v = sample.report();
         v["clock_rtt_us"] = ctl.clock.rtt_us.into();
         v["total_us"] = (start.elapsed().as_micros() as u64).into();
@@ -277,6 +277,7 @@ pub(super) fn command(
         ..Round::default()
     };
     let auto_map = a.0.remove("--auto-map").is_some();
+    let allow_udp = a.0.remove("--tcp-only").is_none();
     ensure!(!auto_map || !probe, "probe cannot acquire a gateway lease");
     let seconds = a.opt("--seconds", if probe { 3u64 } else { 0 })?;
     ensure!(
@@ -310,7 +311,7 @@ pub(super) fn command(
             source,
             authority.observers[0].ip(),
             d.base_port,
-            authority.udp_observers.is_some(),
+            allow_udp && authority.udp_observers.is_some(),
         )
     } else {
         None
@@ -328,7 +329,7 @@ pub(super) fn command(
         if round.index > 0 {
             ctl.refresh()?;
         }
-        let sample = ctl.sample_nat(hops).context("mapping")?;
+        let sample = ctl.sample_nat(hops, allow_udp).context("mapping")?;
         event("OBSERVED", sample.report())?;
         let mut ev = sample.data;
         ev.round = round.clone();
@@ -362,7 +363,7 @@ pub(super) fn command(
         let g = approval.context("two-party approval")?;
         ensure!(
             g.selected() == profile
-                && matches!(g.plan()["carrier"].as_str(), Some("raw-ct1" | "udp-ct1"))
+                && (g.plan()["carrier"] == "raw-ct1" || allow_udp && g.plan()["carrier"] == "udp-ct1")
                 && g.version() == 1
         );
         let plan: Decision = serde_json::from_value(g.plan()["nat"].clone())?;

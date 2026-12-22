@@ -148,7 +148,7 @@ mod windows {
             })
         } else if matches!(
             input["method"].as_str(),
-            Some("projection-access" | "projection-listeners")
+            Some("projection-access" | "projection-listeners" | "projection-host")
         ) {
             panel.app.projection_local(&input)
         } else if input["method"] == "panel-origin" {
@@ -182,6 +182,9 @@ mod windows {
         })
         .await??;
         let input: Value = serde_json::from_slice(&bytes)?;
+        if input["method"] == "projection-host" {
+            crate::projection::host::verify_client(io.as_raw_handle())?;
+        }
         let stop = input["method"] == "stop";
         let reply = if stop {
             // Same bootstrap authorization as /api/stop. No DB, listener,

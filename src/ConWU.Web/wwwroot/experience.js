@@ -43,7 +43,7 @@ unavailable=function(message){if(holdAutomaticPaint()){online=false;previousTraf
 const all=()=>workspaceState?.networks||[],row=id=>all().find(n=>n.id===id);
 const ctMode=p=>p?.pathSelection==='conwutun-only';
 const protocolOf=p=>({'conwutun-only':'Conwutun','tcp-only':'纯 TCP','phantun-only':'Phantun','mimic-only':'Mimic'}[p?.pathSelection]||'未知协议');
-const strategyOf=p=>ctMode(p)?(p.conwutun.connection.mode==='direct'?'双机直连':'双签协调'):p?.connectionSource==='existing'?'只使用已有入口':'自主打洞';
+const strategyOf=p=>(ctMode(p)?ctExisting(p):p?.connectionSource==='existing')?'只使用已有入口':'自主打洞';
 const deviceSettings=()=>workspaceState?.deviceSettings||newConfigurationSettings();
 const privateFields=[['network','连接方式','link'],['discovery','配对与发现方式','globe'],['entry','已有入口','globe'],['virtual','虚拟 IP','laptop'],['port','端口设置','port'],['stun','STUN 服务器','globe']];
 const uiToggle=(scope,key,value,label)=>`<label class="switch"><input type="checkbox" data-ui-scope="${scope}" data-ui-key="${key}" ${value?'checked':''} aria-label="${label}"><span class="switch-track"></span></label>`;
@@ -69,66 +69,69 @@ function normalizedJoinCoordinator(value){
  try{const url=new URL(value.trim());if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash)throw Error();if(!url.pathname.endsWith('/'))url.pathname+='/';return url.href;}
  catch{throw Error('请填写有效的 HTTPS 协调服务器地址。');}
 }
-// Only the name of a local file is persisted. Keep secrets out of browser state.
-function ctDraft(cfg={}){
- const c=cfg.connection||{};
+const ctExisting=p=>p?.conwutun?.connection?.mode==='direct'||p?.connectionSource==='existing';
+function ctSelection(d) {
+ const existing=d.mode==='existing',local=d.ctEntry.trim();
  return {
-  ctMode:c.mode||'direct',ctRole:cfg.role||'client',ctProfile:cfg.profile||'d-fast',
-  ctCredential:cfg.credential||'ct-pair.key',ctLocal:c.local||'',ctPeer:c.peer||'',
-  ctBaseUrl:c.baseUrl||'',ctOwner:c.owner||'',ctTag:c.tag||'desktop',
-  ctRounds:(c.pre_punch||c.prePunch)?'pre-punch':c.background?'background':'interactive',
-  ctMapping:c.autoMap?'auto':'off',
-  ctBase:String(cfg.base||47989),ctRate:cfg.pacingMbps||60,ctOriginal:cfg,
+  pathSelection:'conwutun-only',ctProfile:d.ctProfile,connectionSource:d.mode,
+  service:existing?'':d.ctService.trim(),discoveryMode:existing?'existing':'coordinator',
+  pkarrPublish:false,pkarrGateways:[],tcpStun:[],directMode:existing,
+  existingEntries:existing&&local?[{peerSlot:0,source:local}]:[]
  };
 }
-function ctSettings(d){
- const old=d.ctOriginal||{},c=old.connection||{};
- const connection=d.ctMode==='direct'?
-  {mode:'direct',local:d.ctLocal.trim(),peer:d.ctPeer.trim(),vip:c.vip,peerVip:c.peerVip}:
-  {mode:'coordinator',baseUrl:d.ctBaseUrl.trim(),owner:d.ctOwner.trim(),tag:d.ctTag.trim(),
-   natExitHops:c.natExitHops,background:d.ctRounds==='background',pre_punch:d.ctRounds==='pre-punch',autoMap:d.ctMapping==='auto'};
- return {pathSelection:'conwutun-only',directMode:d.ctMode==='direct',discoveryMode:'direct',
-   pkarrPublish:false,tcpStun:[],pkarrGateways:[],
-   conwutun:{...old,role:d.ctRole,credential:d.ctCredential.trim(),profile:d.ctProfile,
-    connection,base:Number(d.ctBase),pacingMbps:d.ctRate}};
+function ctProfileFields(d) {
+ const modes=[['d-fast','快速模式','传输开销低，适合日常游戏串流。'],['d-stealth','隐蔽模式','额外校验传输路径，开销略高。']];
+ return `<h3>Conwutun 模式</h3><div class="radio-cards profile-cards">${modes.map(([key,title,description])=>`
+  <label class="radio-card"><input type="radio" name="ctProfile" data-key="ctProfile" value="${key}" ${d.ctProfile===key?'checked':''}>
+   <strong>${title}</strong><small>${description}</small></label>`).join('')}</div>`;
 }
-function ctEditor(d){
- const choice=(key,title,values)=>`<label class="field"><span>${title}</span><select data-key="${key}">${values.map(([k,text])=>`<option value="${k}" ${d[key]===k?'selected':''}>${text}</option>`).join('')}</select></label>`;
- const field=(key,title,tip)=>`<label class="field"><span>${title}</span><input class="mono" data-key="${key}" value="${esc(d[key])}" placeholder="${tip}" spellcheck="false" autocomplete="off"></label>`;
- const direct=d.ctMode==='direct', profiles=[['d-fast','D-Fast'],['d-stealth','D-Stealth']];
- if(direct)profiles.push(['udp','UDP'],['t-dual','T-Dual']);
- return `<h3>Conwutun 双机串流</h3>
-  ${choice('ctMode','连接方式',[['direct','局域网或 IPv6 直连'],['coordinator','自建 HTTPS 协调器']])}
-  ${choice('ctRole','本机角色',[['client','客户端 · Moonlight'],['server','服务端 · Sunshine']])}
-  ${choice('ctProfile','传输档位',profiles)}
-  ${field('ctCredential','后台数据目录内的凭据文件名',direct?'ct-pair.key':'ct-client.json')}
-  <p class="hint">仅填写文件名。请提前将${direct?'两端共享的随机密钥':'本机角色的签发文件'}放入本机后台数据目录。</p>
-  ${direct?field('ctLocal','本机地址与端口','192.168.1.20:39400')+field('ctPeer','对端地址与端口','192.168.1.21:39400')+
-    '<p class="hint">IPv6 请用 [地址]:端口。Sunshine 端同时需要下一位 TCP 端口。</p>':
-    field('ctBaseUrl','签发时的 HTTPS 基址','https://host.example:24443/stream')+
-    field('ctOwner','Owner Pin · 独立核对后填写','P-256 所有者公钥')+
-    field('ctTag','双方一致的会话标识','desktop')+
-    choice('ctRounds','双端打洞策略',[['interactive','按需连接'],['background','后台重试'],['pre-punch','空闲时预打洞并保活']])+
-    choice('ctMapping','本地网关临时映射',[['off','关闭'],['auto','自动尝试 PCP、NAT-PMP 和 UPnP']])+
-    '<p class="hint">两端请选择同一打洞策略。自动映射仅适用于你有权管理的网关，关闭网络时会请求撤销租约。</p>'}
-  ${choice('ctBase','Sunshine 基准端口',[['47989','47989'],['48289','48289']])}
-  <label class="field"><span>发送速率上限（Mbps）</span><input type="number" data-key="ctRate" min="1" max="1000" value="${esc(String(d.ctRate))}"></label>
-  <p class="hint">两端的档位、速率和基准端口须一致。默认虚拟地址为 Sunshine 10.233.0.1 和 Moonlight 10.233.0.2。</p>`;
+function ctSection(d){
+ const p=configuration()?.settings,connection=p?.conwutun?.connection;
+ const matched=ctMode(p)&&connection&&ctExisting(p)===(d.mode==='existing');
+ const auto='按本机授权自动匹配';
+ switch(section){
+ case 'profile':return ctProfileFields(d);
+ case 'discovery':
+  return `<h3>配对与发现方式</h3><section class="discovery-settings"><label class="field"><span>协调服务器地址</span><input data-key="ctService" value="${esc(d.ctService)}" placeholder="${auto}" maxlength="2113" spellcheck="false"></label></section>`;
+ case 'entry':
+  return `<h3>本机已有入口</h3><label class="field"><span>IP 地址与端口</span><input class="mono" data-key="ctEntry" placeholder="${auto}" maxlength="128" spellcheck="false" value="${esc(d.ctEntry)}"></label>`;
+ case 'virtual':
+  return '<h3>本机在此网络中的虚拟 IP</h3>'+readRows([['虚拟 IP',row(ui.editor.id)?.status.virtualIp||(matched?connection.vip||p.conwutun.role==='client'&&'10.233.0.2'||'10.233.0.1':auto)]]);
+ case 'port':{
+  const port=matched&&(connection.mode==='direct'?connection.local.split(':').at(-1):p.ctProfile&&p.tcpStun?.length?p.listenPort:'');
+  return '<h3>接收端口</h3>'+readRows([['ConWU 接收端口',port?String(port):auto]]);
+ }
+ case 'stun':{
+  const observers=matched&&p.ctProfile?p.tcpStun?.join('\n'):'';
+  return '<h3>打洞服务器</h3>'+readRows([['TCP 观测地址',observers||'由已授权的协调服务器提供']]);
+ }
+ }
+ return '';
 }
-function validateCt(d){
- if(!/^ct-[A-Za-z0-9_.-]+\.(key|json)$/.test(d.ctCredential.trim()))return '请输入 ct- 开头的 .key 或 .json 文件名。';
- if(!Number.isInteger(d.ctRate)||d.ctRate<1||d.ctRate>1000)return '发送速率应为 1 至 1000 Mbps。';
- if(d.ctMode==='direct'){
-  if(!d.ctLocal.trim()||!d.ctPeer.trim())return '请输入两端的地址与端口。';
- }else if(!d.ctBaseUrl.trim().startsWith('https://')||!d.ctOwner.trim()||!d.ctTag.trim())return '请填写 HTTPS 基址、Owner Pin 和会话标识。';
+function validateCtSection(key,d) {
+ if(key==='profile'&&!['d-fast','d-stealth'].includes(d.ctProfile))return '请选择快速模式或隐蔽模式。';
+ if(key==='entry'&&d.ctEntry.trim()&&!/^(\[[\da-f:.]+\]|(?:\d+\.){3}\d+):\d{1,5}$/i.test(d.ctEntry.trim()))return '请输入本机已授权的 IP:端口。';
+ if(key==='discovery'&&d.ctService.trim()){
+  try{normalizedJoinCoordinator(d.ctService);}catch{return '请填写有效的 HTTPS 协调服务器地址。';}
+ }
  return '';
 }
 const inheritedPairConfig=configFromStatus;
 configFromStatus=function(s){
  const c=inheritedPairConfig(s),p=s.settings||{},d=workspaceState?.networkDefaults;
- Object.assign(c.network,ctDraft(p.conwutun));if(ctMode(p))c.network.protocol='conwutun';
+ const cfg=p.conwutun,src=cfg?.connection;
+ c.network.ctProfile=p.ctProfile||cfg?.profile||'d-fast';
+ c.network.ctEntry=ctMode(p)?src?.local||p.existingEntries?.find(x=>x.peerSlot===0)?.source||'':'';
+ c.network.ctService=ctMode(p)?src?.baseUrl||p.service||'':'';
+ if(ctMode(p)){
+  c.network.protocol='conwutun';
+  c.network.mode=ctExisting(p)?'existing':'custom';
+  c.network.route='server';
+  c.coordination.url='';
+  c.network.entries.local=[''];
+ }
  c.network.pkarrGateways=(p.pkarrGateways||d?.pkarrGateways||['https://pkarr.pubky.app','https://pkarr.pubky.org']).join('\n');
- c.stun.tcp=(p.tcpStun??d?.tcpStun??[]).join('\n');
+ c.stun.tcp=((ctMode(p)?d?.tcpStun:p.tcpStun)??d?.tcpStun??[]).join('\n');
  return c;
 };
 function directGroups(value,placeholder=false){
@@ -184,7 +187,7 @@ createPage=function(){
 function invitationCode(){const p=row(ui.codeId)?.status.pairing;return p?.active&&p.expires*1000>Date.now()&&p.format==='compact'&&validCompactCode(p.code)?compactCodeValue(p.code):'';}
 function updateInvitationDialog(){
  if(holdAutomaticPaint())return;
- const dialog=$('invitation-dialog');if(!dialog.open)return;
+ const dialog=$('invitation-dialog');if(!dialog.open||closingDialogs.has(dialog))return;
  const n=row(ui.codeId);if(!n||!n.status.isOwner){closeInvitation();return;}
  $('invitation-title').textContent=n.name;
  const code=invitationCode(),display=$('invitation-code');
@@ -214,7 +217,7 @@ function openInvitation(id){
  $('invitation-family').value='';
  const dialog=$('invitation-dialog');if(!dialog.open)dialog.showModal();updateInvitationDialog();controls();
 }
-function closeInvitation(){ui.codeId='';$('invitation-dialog').close();$('invitation-error').textContent='';}
+function closeInvitation(){ui.codeId='';void dismissDialog($('invitation-dialog'));$('invitation-error').textContent='';}
 
 function pendingJoin(){
  return row(ui.joinId)||all().find(n=>!n.status.networkId&&!n.status.networkRevoked&&n.status.pairing?.active&&!n.status.pairing.owner);
@@ -275,7 +278,7 @@ const normalUnavailable=unavailable;
 unavailable=function(message){if(installingLocally()){online=false;notice('正在本机安装 ConWU，暂时断开属于更新过程。安装后会自动恢复后台和组网，并重新打开面板。',false,'update');controls();return;}normalUnavailable(message);};
 function openUpdateSources(){
  const u=workspaceState?.update,l=workspaceState?.localUpdate;
- if(!u?.updateAvailable||!u.package||!/^\d+\.\d+\.\d+$/.test(u.latestVersion))throw Error('请先检查适合本机的正式版更新。');
+ if(!u?.updateAvailable||!u.package||!/^\d+\.\d+\.\d+(?:\.\d+)?$/.test(u.latestVersion))throw Error('请先检查适合本机的正式版更新。');
  const github=new URL(u.releaseUrl);
  if(github.origin!=='https://github.com'||!github.pathname.startsWith('/MrSGSA/ConWU/releases/tag/'))throw Error('正式版来源无效。');
  const tag=github.pathname.split('/').pop(),gitee='https://gitee.com/space4sgsa/ConWU/releases/tag/'+encodeURIComponent(tag);
@@ -286,7 +289,7 @@ function openUpdateSources(){
  $('update-source-dialog').showModal();controls();
 }
 async function downloadFromSource(source){
- try{if(ui.updateVersion!==workspaceState?.update?.latestVersion)throw Error('可更新版本已改变，请关闭后重新选择。');await localUpdate(false,source);$('update-source-dialog').close();}
+ try{if(ui.updateVersion!==workspaceState?.update?.latestVersion)throw Error('可更新版本已改变，请关闭后重新选择。');await localUpdate(false,source);await dismissDialog($('update-source-dialog'));}
  catch(error){$('update-source-error').textContent=error.message;}
 }
 async function localUpdate(install,source='github'){
@@ -440,8 +443,11 @@ function queueProjectionBandwidth(){
 function openProjectionSettings(id){
  const network=row(id),p=network?.status.projection;if(!p)return;
  const video={width:1920,height:1080,fps:60,bitrateMbps:20,codec:'auto',scalePercent:100,resolutionMode:'custom',...p.video};
- ui.projectionEditor={id,wire:network.status.networkId,previous:{allowed:p.authorized,port:p.port,files:!!p.files,fileBrowser:!!p.fileBrowser,clipboard:!!p.clipboard,video}};
+ projectionKeys.hydrate(workspaceState?.deviceSettings?.projectionShortcuts);
+ ui.projectionEditor={id,wire:network.status.networkId,previousHotkeys:projectionKeys.values.slice(),previous:{allowed:p.authorized,showStats:!!p.showStats,port:p.port,files:!!p.files,fileBrowser:!!p.fileBrowser,clipboard:!!p.clipboard,video}};
  $('projection-network').textContent=network.name;
+ $('projection-stats').checked=projectionMode.statsEnabled(id);
+ projectionKeys.edit();
  $('projection-legacy-port').hidden=!!workspaceState?.projectionBundled;
  $('projection-port').value=p.port;$('projection-allowed').checked=p.authorized;
  $('projection-files').checked=!!p.files&&!!p.fileBrowser;
@@ -463,13 +469,16 @@ async function saveProjectionSettings(){
   if(!Number.isInteger(fps)||fps<15||fps>240)throw Error('帧率须为 15–240 FPS。');
   const filePermission=$('projection-files');
   const projection={port,allowed:$('projection-allowed').checked,files:filePermission.checked||filePermission.indeterminate,
-   fileBrowser:filePermission.checked,clipboard:$('projection-clipboard').checked,video};
-  await command('network',{networkId:editor.id,network:{action:'projection-settings',expectedNetwork:editor.wire,previous:editor.previous,projection}},true);
-  if(ui.projectionEditor===editor){$('projection-dialog').close();ui.projectionEditor=null;notify('Projection 设置已保存');}
+   fileBrowser:filePermission.checked,clipboard:$('projection-clipboard').checked,showStats:$('projection-stats').checked,video};
+  await command('network',{networkId:editor.id,network:{action:'projection-settings',expectedNetwork:editor.wire,previous:editor.previous,previousHotkeys:editor.previousHotkeys,hotkeys:projectionKeys.pending,projection}},true);
+  if(ui.projectionEditor===editor){
+    projectionKeys.hydrate(projectionKeys.pending);
+    projectionMode.setStats(editor.id,projection.showStats);
+    await dismissDialog($('projection-dialog'));ui.projectionEditor=null;notify('Projection 设置已保存');}
  },'projection-dialog','projection-error',()=>ui.projectionEditor===editor,$('projection-width'));
 }
 function fadeSection(element){
- if(element&&!matchMedia('(prefers-reduced-motion: reduce)').matches)element.animate([{opacity:.72},{opacity:1}],{duration:140});
+ if(element&&!matchMedia('(prefers-reduced-motion: reduce)').matches)element.animate([{opacity:.66,transform:'translateY(4px)'},{opacity:1,transform:'none'}],{duration:155,easing:'ease-out'});
 }
 function drawPage(){const pages={overview:overviewPage,create:createPage,join:joinPage,exit:exitPage,requests:requestsPage,settings:liveSettingsPage,coordination:coordinationPage,uu:()=>heading('UU远程','自动使用已直连的 ConWU 网络，无需选择网络。')+uuTakeoverUi.section(workspaceState),logs:logsPage,projection:()=>projectionMode.view(all(),projectionReady)};return pages[page]();}
 function pageSignature(){return JSON.stringify([page,ui.joinId,newNetworkName,newNetworkIp,all().map(n=>[n.id,n.name,n.configurationId,n.status.networkId,n.status.networkRevoked,n.status.settingsRevision,n.status.networkEnabled,ctMode(n.status.settings)?n.status.state:null,n.status.directPeers,n.status.pairing,n.status.pairing?.expires*1000>Date.now(),n.status.entryPreparation,n.status.projection,n.status.peers.map(p=>[p.deviceId,p.name,p.virtualIp,p.connected,p.connection?.phase])]),workspaceState?.deviceName,workspaceState?.projectionAvailable,workspaceState?.projectionMoonlight,page==='projection'?[online,projectionMode.phase()]:null,workspaceState?.coordinator?.state,page==='coordination'?[workspaceState?.coordinator?.clients,workspaceState?.coordinator?.punchAssist]:null,ui.coordinationBase]);}
@@ -493,7 +502,7 @@ render=function(next){
   const currentPage=ui.renderedPage===page,scroll=document.scrollingElement;
   const scrollTop=currentPage?scroll.scrollTop:0;
   const tableLeft=currentPage?$('content').querySelector('.table-scroll')?.scrollLeft:0;
-  $('content').innerHTML=drawPage();ui.signature=signature;ui.renderedPage=page;
+  const markup=drawPage();if(markup!==null)$('content').innerHTML=markup;ui.signature=signature;ui.renderedPage=page;
   if(currentPage){scroll.scrollTop=scrollTop;const table=$('content').querySelector('.table-scroll');if(table&&tableLeft)table.scrollLeft=tableLeft;}
   for(const d of $('content').querySelectorAll('details[id]'))if(ui.disclosures.has(page+'|'+d.id))d.open=ui.disclosures.get(page+'|'+d.id);
   if(page==='join')bindJoinInput();if(page==='create'&&$('create-form'))$('create-form').onsubmit=e=>{e.preventDefault();void run(create).catch(()=>{});};if(page==='logs')updateLogView();
@@ -501,7 +510,7 @@ render=function(next){
  }else if(page==='logs')updateLogView();else if(page==='overview')updateOverviewTraffic();
  updateInvitationDialog();if(ui.editor&&section==='discovery')refreshPkarrStatus();controls();projectionMode.afterRender();
 };
-navigate=function(next){const previous=page;page=titles[next]?next:'overview';ui.signature='';render();if(page!==previous)fadeSection($('page-title'));window.scrollTo({top:0,behavior:'instant'});};
+navigate=function(next){const previous=page;page=titles[next]?next:'overview';ui.signature='';render();if(page!==previous&&page!=='projection')fadeSection($('content'));window.scrollTo({top:0,behavior:'instant'});};
 updateShell=function(){
  projectionMode.updateBrand();
  document.querySelectorAll('.nav[data-page]').forEach(b=>{const active=b.dataset.page===page;b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
@@ -527,7 +536,7 @@ controls=function(){
   else if(['range-60','range-3600'].includes(action))b.disabled=false;
   else if(action==='projection-moonlight'){
    const player=workspaceState?.projectionMoonlight,status=row(b.dataset.network)?.status;
-   b.disabled=!ready||!player?.available||!!projectionMode.sessionId()||!projectionReady(status?.projection,status?.peers?.[0]);
+   b.disabled=!ready||!workspaceState?.projectionEmbedded||!player?.available||!!projectionMode.sessionId()||!projectionReady(status?.projection,status?.peers?.[0]);
   }
   else if(action==='projection-settings')b.disabled=expired;
   else if(action==='projection-fullscreen')b.disabled=!panelReady||projectionMode.phase()!=='playing';
@@ -586,21 +595,19 @@ inputChange=function(el){
  }else{
   const key=el.dataset.key;if(!key||el.type==='radio'&&!el.checked)return;
   const value=el.type==='checkbox'?el.checked:el.type==='number'?el.value===''?'':Number(el.value):el.value;
-  if(section==='discovery'){
+  if(['ctProfile','ctService','ctEntry'].includes(key))drafts.network[key]=value;
+  else if(section==='discovery'){
    if(key==='url')drafts.coordination.url=value;else if(key==='pin')drafts.certificate.pin=value;else drafts.network[key]=value;
   }else if(section==='entry'){drafts.network.refresh=value;drafts.network.unit=1;}
   else if(section==='virtual'&&key==='virtualMode'){
    if(value==='auto'){ui.editor.customIp=newNetworkIp;newNetworkIp='';}else newNetworkIp=ui.editor.customIp||'';
    ui.editor.ipMode=value;
   }else drafts[section][key]=value;
-  if(key==='ctMode'||key==='ctRole'){
-   const d=drafts.network;
-   if(d.ctMode==='coordinator'&&!d.ctProfile.startsWith('d-'))d.ctProfile='d-fast';
-   if(['ct-pair.key','ct-client.json','ct-server.json'].includes(d.ctCredential))
-    d.ctCredential=d.ctMode==='direct'?'ct-pair.key':'ct-'+d.ctRole+'.json';
+  if(key==='protocol'&&!ui.editor.id){
+   if(value==='conwutun')newNetworkIp='';
+   else newNetworkIp=ui.editor.ipMode==='custom'?ui.editor.customIp:'';
   }
-  if(key==='protocol'&&value==='conwutun'&&!ui.editor.id)newNetworkIp='';
-  if(['mode','route','protocol','virtualMode','ctMode','ctRole'].includes(key)){renderEditor();return;}
+  if(['mode','route','protocol','virtualMode'].includes(key)){renderEditor();return;}
  }
  if($('settings-error'))$('settings-error').textContent='';
  if($('stun-count-tcp'))$('stun-count-tcp').textContent=drafts.stun.tcp.split(/\n/).filter(v=>v.trim()).length+' 个地址';
@@ -612,11 +619,11 @@ renderFields=function(){if(ui.editor)renderEditor();else oldRenderFields();};
 function editorFields(){
  const d=drafts.network;
  if(section==='network'){
-  const protocols=[['phantun','Phantun','使用 TCP 格式传输数据报，支持协调打洞。'],['mimic','Mimic','使用用户态 TCP 数据报承载，支持协调打洞。'],['tcp','纯 TCP','使用系统 TCP 连接，适合已有可达入口。'],['conwutun','Conwutun','使用独立双机凭据传输 Sunshine 串流。']];
+  const protocols=[['phantun','Phantun','使用 TCP 格式传输数据报，支持协调打洞。'],['mimic','Mimic','使用用户态 TCP 数据报承载，支持协调打洞。'],['tcp','纯 TCP','使用系统 TCP 连接，适合已有可达入口。'],['conwutun','Conwutun','适合低延迟串流，支持自主打洞和已有入口。']];
   const cards=`<h3>连接协议</h3><div class="radio-cards">${protocols.map(([v,t,h])=>`<label class="radio-card ${ui.editor?.id&&v!==d.protocol?'unavailable':''}"><input type="radio" name="protocol" data-key="protocol" value="${v}" ${d.protocol===v?'checked':''} ${ui.editor?.id&&v!==d.protocol?'disabled':''}><strong>${t}</strong><small>${h}</small></label>`).join('')}</div>`;
-  if(d.protocol==='conwutun')return cards+ctEditor(d);
-  return cards+`${d.protocol==='tcp'?`<div class="stream-flow-setting"><div><strong>按流分离连接</strong><p class="hint">将不同数据流分到独立连接，减少大流量阻塞控制与音频。对端不支持时使用单连接。</p></div>${switchControl('streamFlowLanes',d.streamFlowLanes===true,'按流分离连接')}</div>`:''}<h3>连接策略</h3><div class="radio-cards">${[['custom','自主打洞','由 ConWU 准备入口并尝试穿透。'],['existing','只使用已有入口','公网、端口转发或第三方已打通的入口。']].map(([v,t,h])=>`<label class="radio-card"><input type="radio" name="mode" data-key="mode" value="${v}" ${d.mode===v?'checked':''}><strong>${t}</strong><small>${h}</small></label>`).join('')}</div><div class="note strategy-note">${icon('info')}<span>${d.mode==='existing'?'仅通过已有入口连接。':'首次使用直连码配对；后续入口更新可在左侧“配对与发现方式”中设置。'}</span></div>`;
+  return cards+`${d.protocol==='tcp'?`<div class="stream-flow-setting"><div><strong>按流分离连接</strong><p class="hint">将不同数据流分到独立连接，减少大流量阻塞控制与音频。对端不支持时使用单连接。</p></div>${switchControl('streamFlowLanes',d.streamFlowLanes===true,'按流分离连接')}</div>`:''}<h3>连接策略</h3><div class="radio-cards">${[['custom','自主打洞','由 ConWU 准备入口并尝试穿透。'],['existing','只使用已有入口','公网、端口转发或第三方已打通的入口。']].map(([v,t,h])=>`<label class="radio-card"><input type="radio" name="mode" data-key="mode" value="${v}" ${d.mode===v?'checked':''}><strong>${t}</strong><small>${h}</small></label>`).join('')}</div><div class="note strategy-note">${icon('info')}<span>${d.mode==='existing'?'仅通过已有入口连接。':d.protocol==='conwutun'?'自动匹配本机已授权的配对设备。':'首次使用直连码配对；后续入口更新可在左侧“配对与发现方式”中设置。'}</span></div>`;
  }
+ if(d.protocol==='conwutun')return ctSection(d);
  if(section==='discovery'){
   const tips={pkarr:'适用于NAT1 NAT2等宽松网络环境。首次通过直连码配对，之后经由 PKARR 发布和查询最新地址。',server:'适用于NAT3、NAT4等封闭网络环境，利用同样安装了ConWU的协调服务器进行配对。',direct:'适用于NAT1 NAT2等宽松网络环境。通过主机公布的入口配对。入口变化后重新生成直连码。'};
   let fields='';
@@ -645,9 +652,10 @@ function pkarrRows(status){return status?.source?[['本机发现地址',status.s
 function pkarrDetails(status){return status?.source?readRows(pkarrRows(status)):'';}
 function refreshPkarrStatus(){if(holdAutomaticPaint())return;const status=row(ui.editor?.id)?.status.pkarr;if($('pkarr-live-state'))$('pkarr-live-state').textContent=status?.state||'创建并启动网络后开始发布';if($('pkarr-live-details'))$('pkarr-live-details').innerHTML=pkarrDetails(status);}
 function editorSections(){
- if(drafts.network.protocol==='conwutun')return privateFields.filter(([key])=>key==='network');
  const p=ui.editor?.readOnly?row(ui.editor.id)?.status.settings:null,existing=p?p.connectionSource==='existing':drafts.network.mode==='existing';
- return privateFields.filter(([key])=>key==='entry'?existing:['discovery','stun'].includes(key)?!existing:true);
+ const fields=privateFields.filter(([key])=>key==='entry'?existing:['discovery','stun'].includes(key)?!existing:true);
+ if(drafts.network.protocol==='conwutun')fields.splice(1,0,['profile','Conwutun 模式','settings']);
+ return fields;
 }
 function renderEditor(){
  if(!ui.editor)return;const ro=ui.editor.readOnly,fields=editorSections();if(!fields.some(f=>f[0]===section))section='network';
@@ -655,14 +663,14 @@ function renderEditor(){
  $('network-settings-body').innerHTML=ro?readOnlyEditor():`<div id="settings-fields">${editorFields()}</div><div id="settings-error" class="field-error" role="status"></div>`;controls();
 }
 settingsDto=function(){
- if(drafts.network.protocol==='conwutun')return ctSettings(drafts.network);
+ if(drafts.network.protocol==='conwutun')return ctSelection(drafts.network);
  const n=drafts.network,active=n.mode!=='existing'&&n.route==='server',lines=v=>String(v||'').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
  let service=drafts.coordination.url.trim();if(active&&service)service=normalizedJoinCoordinator(service.includes('://')?service:'https://'+service);
- return {...(configuration()?.settings||newConfigurationSettings()),service,certificatePin:drafts.certificate.pin.trim(),pairingService:'',pairingCertificatePin:'',manualEndpoint:'',streamFlowLanes:n.streamFlowLanes===true,pathSelection:({tcp:'tcp-only',phantun:'phantun-only',mimic:'mimic-only'})[n.protocol],connectionSource:n.mode,directMode:!active,discoveryMode:n.mode==='existing'?'existing':n.route==='pkarr'?'pkarr':active?'coordinator':'direct',pkarrPublish:n.mode!=='existing'&&n.route==='pkarr',pkarrGateways:lines(n.pkarrGateways),coordinatorBackup:false,existingEntries:Object.entries(n.entries).flatMap(([key,values])=>values.map(v=>v.trim()).filter(Boolean).map(source=>({peerSlot:key==='local'?0:-1,source}))),entryRefreshSeconds:Number(n.refresh)*Number(n.unit),listenPort:Number(drafts.port.listen),sourcePort:configuration()?.settings.sourcePort||44691,requestedVirtualIp:'',tcpStun:lines(drafts.stun.tcp),coordinator:{...defaults.host},ddns:null};
+ return {...(configuration()?.settings||newConfigurationSettings()),conwutun:undefined,ctProfile:undefined,service,certificatePin:drafts.certificate.pin.trim(),pairingService:'',pairingCertificatePin:'',manualEndpoint:'',streamFlowLanes:n.streamFlowLanes===true,pathSelection:({tcp:'tcp-only',phantun:'phantun-only',mimic:'mimic-only'})[n.protocol],connectionSource:n.mode,directMode:!active,discoveryMode:n.mode==='existing'?'existing':n.route==='pkarr'?'pkarr':active?'coordinator':'direct',pkarrPublish:n.mode!=='existing'&&n.route==='pkarr',pkarrGateways:lines(n.pkarrGateways),coordinatorBackup:false,existingEntries:Object.entries(n.entries).flatMap(([key,values])=>values.map(v=>v.trim()).filter(Boolean).map(source=>({peerSlot:key==='local'?0:-1,source}))),entryRefreshSeconds:Number(n.refresh)*Number(n.unit),listenPort:Number(drafts.port.listen),sourcePort:configuration()?.settings.sourcePort||44691,requestedVirtualIp:'',tcpStun:lines(drafts.stun.tcp),coordinator:{...defaults.host},ddns:null};
 };
 validateSection=function(key,configuration=drafts){
  const n=configuration.network;
- if(n.protocol==='conwutun')return validateCt(n);
+ if(n.protocol==='conwutun')return validateCtSection(key,n);
  if(key==='network'&&!['phantun','mimic','tcp'].includes(n.protocol))return '请选择有效的传输协议。';
  if(key==='entry'&&n.mode==='existing'){
   const interval=Number(n.refresh)*Number(n.unit);if(!Number.isInteger(interval)||interval<1||interval>86400)return '自动更新间隔应为 1 秒至 24 小时。';
@@ -707,7 +715,7 @@ function editorDefaults(){
  return value;
 }
 function editorChanged(){return !!ui.editor&&(!same(saved,drafts)||newNetworkIp!==ui.editor.baseIp||!ui.editor.id&&ui.editor.ipMode!==ui.editor.baseIpMode||configurationName.trim()!==baseConfigurationName);}
-async function closeEditor(){if(!ui.editor||ui.editor.saving)return;if(!ui.editor.readOnly){configurationDrafts.delete(selectedConfiguration||'new');newNetworkIp=ui.editor.baseIp;drafts=clone(saved);configurationName=baseConfigurationName;}$('network-dialog').close();ui.editor=null;render();}
+async function closeEditor(){if(!ui.editor||ui.editor.saving)return;if(!ui.editor.readOnly){configurationDrafts.delete(selectedConfiguration||'new');newNetworkIp=ui.editor.baseIp;drafts=clone(saved);configurationName=baseConfigurationName;}await dismissDialog($('network-dialog'));ui.editor=null;render();}
 function showDialogError(dialogId,errorId,error,focus){
  const dialog=$(dialogId),target=$(errorId);if(!dialog.open||!target)return;
  target.textContent=error.message||String(error);
@@ -743,7 +751,7 @@ async function saveEditor(){
   if(write){const reply=await command('configuration',{networkId:target?.id||'',configuration:{action:'save',id:fork?'':selectedConfiguration,name:configurationName.trim()||newNetworkName||'网络设置',expectedRevision:fork?0:configurationRevision,settings:settingsDto(),confirmReconnect:true,independent:true}},true);selectedConfiguration=reply.configurationId||selectedConfiguration;if(!selectedConfiguration)throw Error('后台未返回独立设置编号，请保留当前草稿并重试。');ui.editor.configurationId=selectedConfiguration;configurationRevision=configuration()?.revision||1;saved=clone(drafts);baseConfigurationName=configurationName;}
   if(target&&target.configurationId!==selectedConfiguration)await command('configuration',{networkId:target.id,configuration:{action:'assign',id:selectedConfiguration,expectedRevision:configurationRevision,confirmReconnect:true,independent:true}},true);
   if(!ui.editor.id){ui.newConfig=selectedConfiguration;try{localStorage.setItem('conwu-create-configuration-draft',ui.newConfig);localStorage.setItem('conwu-create-ip-draft',newNetworkIp.trim());}catch{}}
-  configurationDrafts.delete(previous);configurationDrafts.delete(selectedConfiguration);$('network-dialog').close();ui.editor=null;settingsHydrated=false;render();notify('网络设置已保存');
+  configurationDrafts.delete(previous);configurationDrafts.delete(selectedConfiguration);await dismissDialog($('network-dialog'));ui.editor=null;settingsHydrated=false;render();notify('网络设置已保存');
  }finally{if(ui.editor)ui.editor.saving=false;controls();}
 }
 async function create(){
@@ -761,7 +769,7 @@ async function create(){
    ui.newConfig=reply.configurationId||'';try{localStorage.setItem('conwu-create-configuration-draft',ui.newConfig);}catch{}c=workspaceState.configurations.find(c=>c.id===ui.newConfig);
    if(!c)throw Error('后台未返回本次独立设置，请稍后重试。');
   }
-  const p=c.settings;if(p.connectionSource==='existing'&&!p.existingEntries.some(e=>e.peerSlot===0))throw Error('请在网络设置中填写本机已有入口。');
+  const p=c.settings;if(!ctMode(p)&&p.connectionSource==='existing'&&!p.existingEntries.some(e=>e.peerSlot===0))throw Error('请在网络设置中填写本机已有入口。');
   selectedConfiguration=c.id;
   const reply=await command('network',{networkId:'',network:{action:p.directMode?'create-direct':'create',localEnrollment:true,configurationId:c.id,service:p.service,certificatePin:p.certificatePin,mode:({'conwutun-only':'conwutun','tcp-only':'tcp','phantun-only':'phantun','mimic-only':'mimic'})[p.pathSelection]||'phantun',name:newNetworkName.trim(),requestedVirtualIp:newNetworkIp.trim(),expectedNetwork:''}});
   const createdId=reply.status?.selectedNetworkId||selectedNetwork;ui.newConfig='';newNetworkName='';newNetworkIp='';
@@ -884,12 +892,12 @@ document.addEventListener('input',e=>{
 });
 document.addEventListener('click',e=>{
  const b=e.target.closest('[data-ui-action],[data-ui-section]');if(!b||b.disabled)return;e.preventDefault();
- if(b.dataset.uiSection){section=b.dataset.uiSection;renderEditor();fadeSection($('network-settings-body').querySelector('h2,h3'));$('network-settings-body').scrollTop=0;return;}
+ if(b.dataset.uiSection){section=b.dataset.uiSection;renderEditor();fadeSection($('network-settings-body'));$('network-settings-body').scrollTop=0;return;}
  void run(async()=>{const id=b.dataset.network;switch(b.dataset.uiAction){
-  case 'help-create':openHelp('create');break;case 'help-join':openHelp('join');break;case 'close-help':$('help-dialog').close();break;
+  case 'help-create':openHelp('create');break;case 'help-join':openHelp('join');break;case 'close-help':await dismissDialog($('help-dialog'));break;
   case 'open-editor':openEditor(id||'');break;case 'close-editor':await editorAction(closeEditor);break;case 'save-editor':await editorAction(saveEditor);break;
  case 'projection-settings':openProjectionSettings(id);break;
- case 'close-projection-settings':$('projection-dialog').close();ui.projectionEditor=null;break;
+ case 'close-projection-settings':await dismissDialog($('projection-dialog'));ui.projectionEditor=null;break;
  case 'save-projection-settings':await saveProjectionSettings();break;
  case 'projection-file-browser':projectionFiles.open(id);break;
  case 'projection-open-desktop':await projectionMode.openDesktop();break;
@@ -914,13 +922,13 @@ document.addEventListener('click',e=>{
    break;
   }case 'save-device':await lockedSave('savingDevice',saveDevice);break;
   case 'open-coordination-settings':ui.coordinationBase=coordinatorValue();ui.coordination=clone(ui.coordinationBase);ui.coordinationEditor={};renderCoordinatorEditor();$('coordination-dialog').showModal();break;
-  case 'close-coordination-settings':if(!ui.savingCoordination){$('coordination-dialog').close();ui.coordinationEditor=null;}break;
+  case 'close-coordination-settings':if(!ui.savingCoordination){await dismissDialog($('coordination-dialog'));ui.coordinationEditor=null;}break;
   case 'restore-coordination':ui.coordination=coordinatorValue(true);renderCoordinatorEditor();break;
   case 'save-coordination':{const editor=ui.coordinationEditor;await dialogAction(()=>lockedSave('savingCoordination',saveCoordinator),'coordination-dialog','coordination-error',()=>ui.coordinationEditor===editor,editor?.focus);break;}
   case 'default-device':ui.device=defaultDevice();render();break;
   case 'register-service':await command('register-service',{networkId:''});break;
   case 'check-update':{const reply=await api('/api/command',{method:'update-check',operationId:crypto.randomUUID()});if(!reply.ok)throw Error(reply.error||'暂时无法开始更新检查');if(reply.status)render(reply.status);break;}
-   case 'download-update':openUpdateSources();break;case 'download-from-source':await downloadFromSource(b.dataset.source);break;case 'close-update-source':$('update-source-dialog').close();break;case 'install-update':await localUpdate(true);break;case 'dismiss-update':await command('update-dismiss',{localUpdate:{receiptId:b.dataset.receipt}});break;
+   case 'download-update':openUpdateSources();break;case 'download-from-source':await downloadFromSource(b.dataset.source);break;case 'close-update-source':await dismissDialog($('update-source-dialog'));break;case 'install-update':await localUpdate(true);break;case 'dismiss-update':await command('update-dismiss',{localUpdate:{receiptId:b.dataset.receipt}});break;
   case 'refresh-pkarr':await command('network',{networkId:id,network:{action:'refresh-pkarr',expectedNetwork:row(id).status.networkId}});notify('已请求刷新发现信息');break;
   case 'range-60':ui.range=60;render();break;case 'range-3600':ui.range=3600;render();break;case 'test-entry':await editorAction(testEntry,true);break;
  }}).catch(()=>{});
@@ -928,7 +936,17 @@ document.addEventListener('click',e=>{
 $('network-dialog').addEventListener('cancel',e=>{e.preventDefault();void run(()=>editorAction(closeEditor)).catch(()=>{});});
 $('invitation-dialog').addEventListener('cancel',e=>{e.preventDefault();closeInvitation();});
 $('coordination-dialog').addEventListener('cancel',e=>{if(ui.savingCoordination)e.preventDefault();else ui.coordinationEditor=null;});
-// Passive pairing observation has its own cancellable operation. It must not
+// Registered after the domain-specific cancel handlers so unsaved state,
+ // validation locks and confirmations can veto or own the close.
+ for(const dialog of document.querySelectorAll('dialog')){
+  dialog.addEventListener('cancel',event=>{
+   if(event.defaultPrevented)return;
+   event.preventDefault();
+   if(dialog.id==='projection-dialog')ui.projectionEditor=null;
+   void dismissDialog(dialog);
+  });
+ }
+ // Passive pairing observation has its own cancellable operation. It must not
 // acquire the UI's foreground busy flag or make Cancel/Exit unclickable.
 const foregroundCommand=command;
 command=async function(method,extra={},quiet=false){

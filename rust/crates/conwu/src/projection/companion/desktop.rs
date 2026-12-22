@@ -186,7 +186,7 @@ pub(crate) fn inbox() -> Option<PathBuf> {
     known_folder(&FOLDERID_Downloads).map(|dir| dir.join("ConWU Projection"))
 }
 
-pub(super) fn known_folder(folder: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(folder: &GUID) -> Option<PathBuf> {
     let mut path = ptr::null_mut();
     let status = unsafe { SHGetKnownFolderPath(folder, 0, ptr::null_mut(), &mut path) };
     if status < 0 || path.is_null() {

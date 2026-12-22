@@ -6,20 +6,22 @@ ConWU是一款专注于在TCP环境下，利用phantun，mimic，TCP协议来进
 
 用户可以复用已有入口（公网地址，第三方打洞地址等）直接组网，也可以经由ConWU本身的打洞功能（目前支持到NAT3-可预测NAT4以及热点）进行打洞组网。
 
-**1.6.4 新增第四种承载 `conwutun`。** 使用固定端点或自建的签名协调器连接两台已授权设备。协调器只处理信令和观测，媒体由双端直送。原有网络继续使用原来的承载和设置。详见 [双机部署手册](docs/conwutun-m2-desktop.md) 和 [协议与实测边界](docs/rfcs/conwutun-protocol-design.md)。
+**1.6.4.1 更新了 Windows Projection。** 在设备旁开始串流，窗口会按画面比例缩放。按 `Ctrl+Alt+Shift+Z` 释放键鼠，即可展开控制栏、拖动性能统计或互传文件。快捷键可在设备设置中修改。旧版更新器只识别三段版本号，请直接下载本次安装包升级。
 
-[下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.4.md) · [使用文档](docs/README.md)
+**第四种承载 `conwutun`** 现在可以在新建网络时选择自主打洞或已有入口，再选择快速或隐蔽。 使用固定端点或自建的签名协调器连接两台已授权设备。协调器只处理信令和观测，媒体由双端直送。原有网络继续使用原来的承载和设置。详见 [双机部署手册](docs/conwutun-m2-desktop.md) 和 [协议与实测边界](docs/rfcs/conwutun-protocol-design.md)。
+
+[下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.4.1.md) · [使用文档](docs/README.md)
 
 | 系统 | 下载与安装 |
 | --- | --- |
 | Windows x64 | 下载 Release 中的 `.msi`，安装后从托盘打开 WebUI |
-| Linux x86_64 | 下载静态 musl 包 `ConWU-1.6.4-linux-x64.tar.gz`，解压后执行 `sudo ./install.sh`。安装需要 Python 3 与 systemd，提供 WebUI 和 CLI |
+| Linux x86_64 | 下载静态 musl 包 `ConWU-1.6.4.1-linux-x64.tar.gz`，解压后执行 `sudo ./install.sh`。安装需要 Python 3 与 systemd，提供 WebUI 和 CLI |
 
 ## 原有三种承载怎么连接
 
 1. 主机打开“创建网络”，填写名称和网络设置，生成直连码。（直连码显示为 `XXXX-XXXX-XXXX-XXXX`，不区分大小写，有效五分钟。）
 2. 另一台设备在“加入网络”输入直连码，核对双方校验码，由主机批准。
-3. 直连成功后，Windows 上可在 ConWU 左上角切换到 Projection，选择设备并点击「串流」。使用独立串流软件时，可以填写对方的虚拟 IP。
+3. 直连成功后，Windows 上可在 ConWU 左上角切换到 Projection，选择设备并点击「开始」。使用独立串流软件时，可以填写对方的虚拟 IP。
 
 ## 选哪种入口
 

@@ -177,8 +177,12 @@ def projection_runtime(directory, embedded):
             for required in ("ConWU-Moonlight.exe", "platforms/qwindows.dll", "SDL2.dll", "SDL3.dll", "AntiHooking.dll"):
                 if component + required not in files:
                     raise ValueError(f"Embedded Moonlight runtime missing {required}")
-            if b"CONWU_PROJECTION_CARRIER" not in files[component + "ConWU-Moonlight.exe"][0]:
-                raise ValueError("Rebuild embedded Moonlight with the current Projection statistics patch")
+            player = files[component + "ConWU-Moonlight.exe"][0]
+            required_props = ("KeyCapture", "KeyStats", "VideoWidth", "SessionEnded", "Files")
+            if b"CONWU_PROJECTION_CARRIER" not in player or any(
+                ("ConWU.Projection." + prop).encode("utf-16-le") not in player for prop in required_props
+            ):
+                raise ValueError("Rebuild embedded Moonlight with the current Projection patch")
             # Reuse the compiler runtimes the pinned portable Windows release redistributes.
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 for entry in archive.infolist():
@@ -205,7 +209,7 @@ def projection_runtime(directory, embedded):
     # Upstream expects a config directory beside sunshine.exe. All writable
     # configuration paths used by Projection point to the user's own directory.
     files["app/components/projection/sunshine/config/README.txt"] = (
-        b"Projection runtime. Per-user configuration is stored in LocalAppData.\n", 0o644
+        b"Projection runtime. Per-user data uses LocalAppData. The managed host uses protected ProgramData.\n", 0o644
     )
     licenses = ROOT / "third-party/projection"
     for name in ("Sunshine-GPL-3.0.txt", "Sunshine-NOTICE.txt", "Moonlight-GPL-3.0.txt", "SDL3-LICENSE.txt"):

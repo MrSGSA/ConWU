@@ -11,13 +11,14 @@ const projectionFiles = (() => {
   local:{element:$('projection-local-files'),label:'本机'},
   remote:{element:$('projection-remote-files'),label:'对机'},
  };
+ let copied=null,activeSide='local';
  let session=null,drag=null,copying=false,transfers=[],signature='';
  const network=id=>workspaceState?.networks?.find(network=>network.id===id);
 
  function available(){
   if(!session||expired||!online)return false;
   const n=network(session.id)?.status;
-  return n?.projection?.authorized&&n.projection.files&&n.projection.companionReady&&
+  return !n?.networkRevoked&&n?.projection?.authorized&&n.projection.files&&n.projection.companionReady&&
     n.peers[0]?.connected&&n.peers[0]?.deviceId===session.device;
  }
 
@@ -138,7 +139,7 @@ const projectionFiles = (() => {
  function open(id){
   const device=network(id)?.status.peers[0];
   if(!device?.deviceId||!device.connected)throw Error('等待对机直连。');
-  session={id,device:device.deviceId};
+  session={id,device:device.deviceId};copied=null;activeSide='local';
   const picker=$('projection-send-files');
   picker.dataset.network=id;
   picker.dataset.ready=String(!!available());
@@ -150,6 +151,7 @@ const projectionFiles = (() => {
     history:[],historyIndex:-1,query:'',selected:new Set(),location:starts[side],data:null,problem:'',loading:false});
   }
   dialog.showModal();
+  panes.local.element.focus({preventScroll:true});
   update(transfers);
   for(const side of Object.keys(panes))void load(side,panes[side].location);
  }
@@ -158,7 +160,7 @@ const projectionFiles = (() => {
   const previous=transfers;
   transfers=jobs;
   if(!dialog.open||!session)return;
-  if(!available())error.textContent=unavailable;
+  if(!available()){$('projection-copy-state').textContent='';copied=null;drag=null;error.textContent=unavailable;}
   else if(error.textContent===unavailable)error.textContent='';
   const relevant=jobs.filter(job=>job.job.record===session.id);
   const finished=relevant.find(job=>!job.active&&job.message==='文件传输完成'&&
@@ -191,6 +193,16 @@ const projectionFiles = (() => {
 
  for(const [side,pane] of Object.entries(panes)){
   const otherSide=side==='local'?'remote':'local';
+  pane.element.tabIndex=0;
+  const activate=()=>{
+   activeSide=side;
+   for(const [id,p] of Object.entries(panes))p.element.classList.toggle('active-pane',side===id);
+  };
+  pane.element.addEventListener('focusin',activate);
+  pane.element.addEventListener('pointerdown',event=>{
+   activate();
+   if(!event.target.closest('button,input,select,label'))pane.element.focus({preventScroll:true});
+  });
   pane.element.addEventListener('click',event=>{
    const button=event.target.closest('[data-file-action]');
    if(!button)return;
@@ -270,8 +282,32 @@ const projectionFiles = (() => {
   });
  }
 
- $('projection-file-close').addEventListener('click',()=>dialog.close());
- dialog.addEventListener('close',()=>{session=null;drag=null;});
+ // Keep copied rows scoped to this one paired device. Never pull paths
+ // from text or a webpage's DataTransfer. Address/search fields retain
+ // standard Windows clipboard shortcuts.
+ dialog.addEventListener('keydown',event=>{
+  if(!event.ctrlKey||event.altKey||event.shiftKey||event.metaKey||event.repeat||event.isComposing||
+     !['KeyA','KeyC','KeyV'].includes(event.code)||event.target.closest('input:not([type=checkbox]),textarea,select,[contenteditable]'))return;
+  const pane=panes[activeSide];
+  if(!available()||copying||pane.loading||pane.problem)return;
+  event.preventDefault();
+  if(event.code==='KeyA'){
+   const all=pane.element.querySelector('[data-file-all]');
+   if(all&&!all.disabled){all.checked=true;all.dispatchEvent(new Event('change',{bubbles:true}));}
+  }else if(event.code==='KeyC'){
+   copied=null;
+   if(!pane.selected.size){error.textContent='请先选择文件。';return;}
+   if(pane.selected.size>64){error.textContent='每次可传输最多 64 个文件。';return;}
+   copied={session,from:activeSide,paths:[...pane.selected]};
+   error.textContent='';
+   $('projection-copy-state').textContent='已复制 '+copied.paths.length+' 个文件';
+  }else if(copied?.session===session){
+   if(copied.from===activeSide||!pane.data?.path){error.textContent='请在另一侧打开目标文件夹后粘贴。';return;}
+   void transfer(copied.from,copied.paths,pane.data.path);
+  }
+ });
+ $('projection-file-close').addEventListener('click',()=>dismissDialog(dialog));
+ dialog.addEventListener('close',()=>{session=null;drag=null;copied=null;$('projection-copy-state').textContent='';});
  $('projection-file-clear').addEventListener('click',async ()=>{
   const expected=session;if(!available())return;
   try{await request(expected,{action:'clear'});}

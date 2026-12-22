@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DISPLAY_VERSION: &str = env!("CONWU_DISPLAY_VERSION");
 pub const PROJECTION_PORT: u16 = 46424;
 pub const TCP_STUN: &[&str] = &[
@@ -68,6 +67,8 @@ pub struct Settings {
     pub path_selection: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conwutun: Option<Box<crate::ct_desktop::Config>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ct_profile: Option<crate::ct_desktop::Profile>,
     pub listen_port: u16,
     pub source_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,6 +103,7 @@ impl Default for Settings {
             manual_endpoint: String::new(),
             path_selection: "phantun-only".into(),
             conwutun: None,
+            ct_profile: None,
             listen_port: 44680,
             source_port: 44691,
             local_port_range: None,
@@ -153,8 +155,15 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<()> {
         if self.is_ct() {
+            if self.ct_profile.is_some() {
+                crate::ct_desktop::validate_selection(self)?;
+                if self.conwutun.is_none() {
+                    return Ok(());
+                }
+            }
             return self.ct_config()?.validate();
         }
+        ensure!(self.ct_profile.is_none(), "当前网络没有选择 Conwutun");
         self.mode()?;
         ensure!(
             self.listen_port >= 1024
@@ -326,6 +335,7 @@ pub struct ProjectionSettings {
     pub files: bool,
     pub file_browser: bool,
     pub clipboard: bool,
+    pub show_stats: bool,
     pub video: ProjectionVideo,
 }
 impl Default for ProjectionSettings {
@@ -336,6 +346,7 @@ impl Default for ProjectionSettings {
             files: false,
             file_browser: false,
             clipboard: false,
+            show_stats: false,
             video: ProjectionVideo::default(),
         }
     }

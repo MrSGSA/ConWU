@@ -81,7 +81,7 @@ pub(crate) struct Status {
     pub message: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Report {
     pub binding: Binding,
     pub status: Status,
@@ -90,6 +90,40 @@ pub(crate) struct Report {
 #[derive(Default)]
 pub(crate) struct Hosts {
     sessions: BTreeMap<String, Session>,
+    delegated: BTreeMap<String, Delegated>,
+}
+
+struct Delegated {
+    binding: Binding,
+    sender: mpsc::Sender<String>,
+    receiver: mpsc::Receiver<String>,
+}
+
+enum Storage {
+    User(PathBuf),
+    Protected(PathBuf),
+}
+
+impl Storage {
+    fn directory(&self, identity: &str) -> Result<PathBuf> {
+        let root = match self {
+            Self::User(data) => return super::state_dir(data, "Sunshine", identity),
+            Self::Protected(data) => data.join("projection-host"),
+        };
+        // Inherit the service's SYSTEM/Administrators ACL. Never read, copy
+        // or run a user's Sunshine configuration in an elevated process.
+        let instance = root.join(identity);
+        for path in [&root, &instance] {
+            match fs::create_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            crate::store::reject_link(path)?;
+            ensure!(path.is_dir(), "被控端数据路径无效");
+        }
+        Ok(crate::platform::filesystem_argument(&instance)?.into())
+    }
 }
 
 struct Session {
@@ -122,6 +156,27 @@ impl Hosts {
                     && !session.task.is_finished()
             })
             .map(|session| session.approval.clone())
+            .or_else(|| self.delegated.get(record)
+                .filter(|entry| entry.binding.local == local && entry.binding.remote == remote)
+                .map(|entry| entry.sender.clone()))
+    }
+
+    pub(crate) fn synchronize_managed(&mut self, bindings: &[Binding]) {
+        self.sessions.clear();
+        self.delegated.retain(|_, entry| bindings.contains(&entry.binding));
+        for binding in bindings {
+            self.delegated.entry(binding.record.clone()).or_insert_with(|| {
+                let (sender, receiver) = mpsc::channel(1);
+                Delegated { binding: binding.clone(), sender, receiver }
+            });
+        }
+    }
+
+    pub(crate) fn drain_pins(&mut self) -> Vec<super::host::Approval> {
+        self.delegated.values_mut().filter_map(|entry| {
+            let pin = entry.receiver.try_recv().ok()?;
+            Some(super::host::Approval { binding: entry.binding.clone(), pin })
+        }).collect()
     }
 
     pub(crate) fn reports(&self) -> Vec<Report> {
@@ -134,7 +189,8 @@ impl Hosts {
             .collect()
     }
 
-    pub(crate) fn synchronize(&mut self, data: &Path, program: &Path, bindings: Vec<Binding>) {
+    pub(crate) fn synchronize(&mut self, data: &Path, program: &Path, bindings: Vec<Binding>, protected: bool) {
+        self.delegated.clear();
         self.sessions.retain(|_, session| {
             session.program == program
                 && !session.task.is_finished()
@@ -148,7 +204,7 @@ impl Hosts {
                     let (approval, pending) = mpsc::channel(1);
                     let stop = CancellationToken::new();
                     let task = tokio::spawn(serve(
-                        data.to_owned(),
+                        if protected { Storage::Protected(data.into()) } else { Storage::User(data.into()) },
                         program.to_owned(),
                         binding.clone(),
                         status,
@@ -245,7 +301,7 @@ impl Admin {
 }
 
 async fn serve(
-    data: PathBuf,
+    storage: Storage,
     program: PathBuf,
     binding: Binding,
     report: watch::Sender<Status>,
@@ -253,7 +309,7 @@ async fn serve(
     stop: CancellationToken,
 ) {
     loop {
-        let result = serve_once(&data, &program, &binding, &report, &mut approvals, &stop).await;
+        let result = serve_once(&storage, &program, &binding, &report, &mut approvals, &stop).await;
         if stop.is_cancelled() {
             break;
         }
@@ -270,7 +326,7 @@ async fn serve(
 }
 
 async fn serve_once(
-    data: &Path,
+    storage: &Storage,
     program: &Path,
     binding: &Binding,
     report: &watch::Sender<Status>,
@@ -278,7 +334,7 @@ async fn serve_once(
     stop: &CancellationToken,
 ) -> Result<()> {
     let identity = hex::encode(crypto::hash(binding.network.as_bytes()));
-    let state = super::state_dir(data, "Sunshine", &identity)?;
+    let state = storage.directory(&identity)?;
     let password = Zeroizing::new(hex::encode(crypto::random::<24>()));
     let salt = hex::encode(crypto::random::<16>());
     let salted = Zeroizing::new(format!("{}{salt}", password.as_str()));
@@ -378,7 +434,13 @@ async fn monitor(
     let mut message = None;
     let mut queued_pin = None;
     loop {
-        interval.tick().await;
+        tokio::select! {
+            _ = interval.tick() => {}
+            pin = approvals.recv() => {
+                let Some(pin) = pin else { return Ok(()) };
+                queued_pin = Some((Zeroizing::new(pin), Instant::now() + Duration::from_secs(8)));
+            }
+        }
         let pairing = match admin.pending(binding.remote).await {
             Ok(pairing) => pairing,
             Err(error) => {
@@ -392,9 +454,6 @@ async fn monitor(
             }
         };
         last_response = Some(Instant::now());
-        if let Ok(pin) = approvals.try_recv() {
-            queued_pin = Some((Zeroizing::new(pin), Instant::now() + Duration::from_secs(8)));
-        }
         if let Some((_, deadline)) = queued_pin.as_ref() {
             if Instant::now() >= *deadline {
                 queued_pin = None;

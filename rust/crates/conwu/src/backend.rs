@@ -283,6 +283,10 @@ impl App {
         out["workspaceVersion"] = json!(1);
         out["selectedNetworkId"] = json!(selection.map_or("", |_| selected));
         out["networks"] = json!(rows);
+        #[cfg(windows)]
+        if device["projectionShortcuts"].is_null() {
+            device["projectionShortcuts"] = json!(crate::projection::shortcuts::default_hotkeys());
+        }
         out["deviceSettings"] = device;
         out["deviceDefaults"] = crate::model::default_device_settings();
         out["deviceDefaults"]["name"] = json!(crate::model::default_device_name());
@@ -901,7 +905,7 @@ impl App {
         let kind = action["action"].as_str().unwrap_or("");
         let out = match kind {
             "save" | "copy" => {
-                let settings: Settings = if kind == "copy" {
+                let mut settings: Settings = if kind == "copy" {
                     let original = &next.configurations[index.context("找不到要复制的设置")?];
                     match action.get("settings") {
                         Some(value) => serde_json::from_value(value.clone())?,
@@ -919,6 +923,11 @@ impl App {
                     }
                     settings
                 };
+                if settings.ct_profile.is_some() {
+                    let original = index.map(|i| &next.configurations[i].settings);
+                    let bound = next.networks.iter().any(|n| n.configuration_id == id);
+                    crate::ct_desktop::bind_selection(&self.store, &mut settings, original, bound)?;
+                }
                 settings.validate()?;
                 let id = if let Some(i) = index.filter(|_| kind == "save") {
                     ensure!(
@@ -1102,6 +1111,18 @@ impl App {
                 !next.networks.iter().any(|n| n.configuration_id == cid),
                 "请为新网络保存独立设置"
             );
+            if settings.is_ct() && settings.ct_profile.is_some() {
+                let original = settings.clone();
+                crate::ct_desktop::bind_selection(&self.store, &mut settings, Some(&original), true)?;
+                let requested = action["requestedVirtualIp"].as_str().unwrap_or("");
+                ensure!(requested.is_empty() || requested == settings.ct_config()?.pair()[0].to_string(),
+                    "虚拟 IP 必须与本机授权一致");
+                if settings != original {
+                    let entry = next.configurations.iter_mut().find(|c| c.id == cid).unwrap();
+                    entry.settings = settings.clone();
+                    entry.revision += 1;
+                }
+            }
             settings.validate()?;
             if settings.is_ct() {
                 let n = Network {
@@ -1409,9 +1430,22 @@ impl App {
                 let mut requested: crate::model::ProjectionSettings = serde_json::from_value(action["projection"].clone())?;
                 if action["previous"].get("video").is_none() { expected.video = n.projection.video; }
                 if action["projection"].get("video").is_none() { requested.video = n.projection.video; }
+                if action["previous"].get("showStats").is_none() { expected.show_stats = n.projection.show_stats; }
+                if action["projection"].get("showStats").is_none() { requested.show_stats = n.projection.show_stats; }
                 ensure!(n.projection == expected, "远控设置已修改，请刷新后重试");
                 requested.validate(&n.settings)?;
                 let mut next = self.db.read().unwrap().clone();
+                if let Some(raw) = action.get("hotkeys") {
+                    use crate::projection::shortcuts::{default_hotkeys, valid_hotkeys};
+                    let keys: [u16; 5] = serde_json::from_value(raw.clone())?;
+                    ensure!(valid_hotkeys(&keys), "快捷键无效或重复");
+                    let stored = next.device_settings.get("projectionShortcuts").cloned()
+                        .unwrap_or_else(|| json!(default_hotkeys()));
+                    ensure!(stored == action["previousHotkeys"], "快捷键已修改，请重新打开设置");
+                    if stored != *raw {
+                        next.device_settings["projectionShortcuts"] = json!(keys);
+                    }
+                }
                 next.networks.iter_mut().find(|network| network.id == id).unwrap().projection = requested;
                 self.commit(next)?;
                 if let Some(running) = self.engine.current(id) {

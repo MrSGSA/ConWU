@@ -34,6 +34,50 @@ async fn projection_requires_a_desktop_playback_surface() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn idle_projection_shortcuts_and_stats_are_saved_atomically() -> Result<()> {
+    let app = app().await?;
+    let _shutdown = app.engine.cancel.clone().drop_guard();
+    let id = create(&app, "快捷键测试", "tcp", false).await?;
+    let initial = app.db.read().unwrap().networks[0].projection;
+    let mut changed = initial;
+    changed.show_stats = true;
+    let defaults = projection::shortcuts::default_hotkeys();
+    let save = |before, after, previous_keys, hotkeys| {
+        json!({"method":"network", "networkId":id, "network":{
+            "action":"projection-settings", "previous":before, "projection":after,
+            "previousHotkeys":previous_keys, "hotkeys":hotkeys
+        }})
+    };
+    assert_eq!(app.status("")["deviceSettings"]["projectionShortcuts"], json!(defaults));
+    assert!(cmd(&app, save(initial, changed, defaults, [119; 5])).await.is_err());
+    assert!(!app.store.load()?.networks[0].projection.show_stats);
+    let mut updated = defaults;
+    updated[4] = 119;
+    cmd(&app, save(initial, changed, defaults, updated)).await?;
+    let saved = app.store.load()?;
+    assert_eq!(saved.device_settings["projectionShortcuts"], json!(updated));
+    assert!(saved.networks[0].projection.show_stats);
+    assert!(cmd(&app, save(changed, initial, defaults, defaults)).await.is_err());
+    assert!(app.store.load()?.networks[0].projection.show_stats);
+    // An older page changing another field must not reset either new setting.
+    let mut legacy = save(changed, changed, updated, updated);
+    let fields = legacy["network"].as_object_mut().unwrap();
+    fields.remove("hotkeys");
+    fields.remove("previousHotkeys");
+    for field in ["previous", "projection"] {
+        fields[field].as_object_mut().unwrap().remove("showStats");
+    }
+    cmd(&app, legacy).await?;
+    let saved = app.store.load()?;
+    assert_eq!(saved.device_settings["projectionShortcuts"], json!(updated));
+    assert!(saved.networks[0].projection.show_stats);
+    assert!(app.projection_moonlight_status()["networkId"].is_null());
+    app.engine.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn configuration_capacity_is_recoverable_and_reserves_pending_joins() -> Result<()> {
     let root = project().join("out/lab").join(conwu_core::id());
@@ -1616,6 +1660,84 @@ fn desktop_transport_is_typed_and_rejects_unsafe_endpoints() -> Result<()> {
         conn["peer"] = json!(peer);
         assert!(!check(v), "{peer}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_short_form_preserves_the_authorization_boundary() -> Result<()> {
+    let app = app().await?;
+    let _shutdown = app.engine.cancel.clone().drop_guard();
+    let direct = json!({
+        "pathSelection":"conwutun-only","ctProfile":"d-stealth",
+        "connectionSource":"existing","discoveryMode":"existing","pkarrPublish":false,
+        "existingEntries":[],"tcpStun":[]
+    });
+    let save = |settings: &Value| json!({"method":"configuration","configuration":{
+        "action":"save","id":"","expectedRevision":0,"name":"自主匹配","settings":settings}});
+    let draft = cmd(&app, save(&direct)).await?;
+    let cid = draft["configurationId"].as_str().unwrap();
+    let failed = cmd(&app, json!({"method":"network","network":{
+        "action":"create-direct","configurationId":cid,"name":"无授权测试"}})).await;
+    assert!(failed.unwrap_err().to_string().contains("没有匹配的 Conwutun 授权"));
+    assert!(app.db.read().unwrap().networks.is_empty());
+    for profile in ["udp","t-dual","unknown"] {
+        let mut invalid = direct.clone();
+        invalid["ctProfile"] = json!(profile);
+        assert!(cmd(&app, save(&invalid)).await.is_err());
+    }
+    let approved = desktop_settings();
+    app.store.write("ct-direct.json", &serde_json::to_vec(&approved)?, false)?;
+    cmd(&app, save(&direct)).await?;
+    let config = app.db.read().unwrap().configurations.last().unwrap().settings.clone();
+    assert_eq!(config.listen_port, 30400);
+    assert_eq!(config.existing_entries[0].source, "192.0.2.2:30400");
+    assert_eq!(json!(&config)["conwutun"]["profile"], "d-stealth");
+    let mut forged = direct.clone();
+    forged["existingEntries"] = json!([{"peerSlot":0,"source":"192.0.2.99:30400"}]);
+    assert!(cmd(&app, save(&forged)).await.is_err());
+    let old: model::Settings = serde_json::from_value(approved)?;
+    let mut edited: model::Settings = serde_json::from_value(direct)?;
+    ct_desktop::bind_selection(&app.store, &mut edited, Some(&old), true)?;
+    assert_eq!(edited.ct_config()?.pair(), old.ct_config()?.pair());
+    assert_eq!(json!(edited)["conwutun"]["role"], "server");
+    app.engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_coordinator_selection_uses_only_signed_observers() -> Result<()> {
+    use conwutun::coord::Kit;
+    let app = app().await?;
+    let _shutdown = app.engine.cancel.clone().drop_guard();
+    let base = "https://test.invalid:24443/ct";
+    let kit = Kit::issue_nat(base, ["192.0.2.21".parse()?, "192.0.2.22".parse()?], 24501,
+        ["10.1.0.1".parse()?, "10.2.0.1".parse()?], 30400, false)?;
+    let member = &kit.members[0];
+    app.store.write("ct-client.json", &serde_json::to_vec(member)?, false)?;
+    let mut template = json!({"pathSelection":"conwutun-only","conwutun":{
+        "role":"client","credential":"ct-client.json","connection":{
+            "mode":"coordinator","baseUrl":base,"tag":"desktop","owner":member.public.owner
+        }
+    }});
+    let draft = json!({"pathSelection":"conwutun-only","ctProfile":"d-fast","connectionSource":"custom",
+        "discoveryMode":"coordinator","pkarrPublish":false,"service":"","tcpStun":["untrusted.invalid:1234"]});
+    let mut settings: model::Settings = serde_json::from_value(draft.clone())?;
+    // A valid member cannot self-certify without an independently approved binding.
+    assert!(ct_desktop::bind_selection(&app.store, &mut settings, None, true).is_err());
+    app.store.write("ct-coordinator.json", &serde_json::to_vec(&template)?, false)?;
+    ct_desktop::bind_selection(&app.store, &mut settings, None, true)?;
+    assert_eq!(settings.tcp_stun.len(), 6);
+    assert_eq!(settings.listen_port, 30400);
+    assert!(settings.tcp_stun.iter().all(|v| v.starts_with("192.0.2.")));
+    assert_eq!(settings.service, base);
+    settings.service = "https://other.invalid/ct".into();
+    assert!(ct_desktop::bind_selection(&app.store, &mut settings, None, true).is_err());
+    template["conwutun"]["connection"]["owner"] = json!(member.public.directory.members[0].key);
+    app.store.write("ct-coordinator.json", &serde_json::to_vec(&template)?, false)?;
+    let mut forged = serde_json::from_value(draft)?;
+    assert!(ct_desktop::bind_selection(&app.store, &mut forged, None, true).is_err());
+    app.engine.shutdown().await?;
+    std::fs::remove_file(app.store.checked_file("ct-client.json")?)?;
     Ok(())
 }
 

@@ -123,8 +123,8 @@ fn launch(url: Url) -> Result<(), Box<dyn Error>> {
         window = window.disable_drag_drop_handler().window_classname(class).initialization_script(format!(
             r#"if (location.origin === "{}") {{
                 Object.defineProperty(window, "conwuProjectionSurface", {{
-                    value: (placement, closeEnded = false, fullscreen = null, toggleStats = false) =>
-                        window.__TAURI_INTERNALS__.invoke("projection_surface", {{placement, closeEnded, fullscreen, toggleStats}})
+                    value: (placement, closeEnded = false, fullscreen = null) =>
+                        window.__TAURI_INTERNALS__.invoke("projection_surface", {{placement, closeEnded, fullscreen}})
                 }});
             }}"#,
             surface_origin
@@ -138,12 +138,32 @@ fn launch(url: Url) -> Result<(), Box<dyn Error>> {
     {
         app.manage(projection::Surface::new(&window, surface_origin)?);
         let handle = app.handle().clone();
+        let closing = std::sync::atomic::AtomicBool::new(false);
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::Focused(focused) = event {
                 handle.state::<projection::Surface>().focus_changed(*focused);
             }
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                handle.state::<projection::Surface>().close();
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if closing.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    api.prevent_close();
+                    return;
+                }
+                // Release immediately. Never uncover the old WebView poster
+                // under a still-playing native child just to animate closing.
+                if handle.state::<projection::Surface>().close() {
+                    return;
+                }
+                if let Some(view) = handle.get_webview_window("conwu")
+                    && view.is_visible().unwrap_or(false)
+                    && !view.is_minimized().unwrap_or(true)
+                    && view.eval("document.body.classList.add('desktop-exiting')").is_ok()
+                {
+                    api.prevent_close();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        let _ = view.destroy();
+                    });
+                }
             }
         });
     }

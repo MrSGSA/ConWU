@@ -230,7 +230,7 @@ impl Sample {
     }
 }
 impl Client {
-    pub(crate) fn sample_nat(&self, hops: Option<u8>) -> Result<Sample> {
+    pub(crate) fn sample_nat(&self, hops: Option<u8>, allow_udp: bool) -> Result<Sample> {
         ensure!(
             hops.is_none_or(|n| (2..=5).contains(&n)),
             "nat_exit_hops must be 2..5"
@@ -241,6 +241,7 @@ impl Client {
             .directory
             .nat
             .as_ref()
+            .filter(|_| allow_udp)
             .and_then(|a| a.udp_observers)
         else {
             return self.sample_tcp(hops, &gate, None);

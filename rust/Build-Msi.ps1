@@ -57,6 +57,7 @@ $xml=[xml]@'
   <CustomAction Id="CloseClients" BinaryRef="InstallerActions" DllEntry="CloseClients" Execute="deferred" Impersonate="no" Return="check" />
   <CustomAction Id="RollbackAuthorization" FileRef="ServiceUiExe" ExeCommand="ARGS--msi-rollback &quot;[STREAMLINK_TRANSACTION]&quot;" Execute="rollback" Impersonate="no" Return="check" />
   <CustomAction Id="ConfigureAuthorization" FileRef="ServiceUiExe" ExeCommand="ARGS--msi-configure &quot;[UserSID]&quot; &quot;[STREAMLINK_TRANSACTION]&quot;" Execute="deferred" Impersonate="no" Return="check" />
+  <CustomAction Id="RemoveProjectionHost" BinaryRef="RustMaintenance" ExeCommand="ARGS--msi-remove-projection-host" Execute="commit" Impersonate="no" Return="ignore" />
   <CustomAction Id="CommitAuthorization" FileRef="ServiceUiExe" ExeCommand="ARGS--msi-commit &quot;[STREAMLINK_TRANSACTION]&quot;" Execute="commit" Impersonate="no" Return="ignore" />
   <CustomAction Id="VerifyReady" FileRef="ServiceUiExe" ExeCommand="ARGS--msi-ready" Execute="deferred" Impersonate="no" Return="check" />
   <CustomAction Id="LaunchApp" FileRef="LauncherExe" ExeCommand="ARGS" Execute="immediate" Impersonate="yes" Return="asyncNoWait" />
@@ -72,6 +73,7 @@ $xml=[xml]@'
    <Custom Action="SnapshotPrevious" Before="InstallFiles" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
    <Custom Action="SetClose" Before="CloseClients" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
    <Custom Action="CloseClients" Before="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+   <Custom Action="RemoveProjectionHost" After="StopServices" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
    <Custom Action="RollbackAuthorization" After="InstallServices" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
    <Custom Action="ConfigureAuthorization" After="RollbackAuthorization" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
    <Custom Action="SetRepairService" Before="RepairUpgradeService" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />

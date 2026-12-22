@@ -28,6 +28,50 @@ const TOGGLE_FULLSCREEN: u32 = WM_APP + 87;
 const SYNC_INPUT: u32 = WM_APP + 88;
 const TOGGLE_STATS: u32 = WM_APP + 89;
 
+const CAPTURED: &str = "ConWU.Projection.Captured";
+const FILES: &str = "ConWU.Projection.Files";
+const SHOW_STATS: &str = "ConWU.Projection.ShowStats";
+const PENDING_DOCK: &str = "ConWU.Projection.PendingDock";
+const SHORTCUTS: [&str; 5] = [
+    "ConWU.Projection.KeyCapture", "ConWU.Projection.KeyDock", "ConWU.Projection.KeyFullscreen",
+    "ConWU.Projection.KeyStop", "ConWU.Projection.KeyStats",
+];
+const TOGGLE_DOCK: u32 = WM_APP + 90;
+const CAPTURE_INPUT: u32 = WM_APP + 91;
+const ENDING_JPEG: usize = 0x43574631;
+
+// Only one desktop surface per process. Do not put private display pixels on
+// disk, in the global status payload, or in a clipboard. The frozen viewer
+// sends one bounded thumbnail before it sets SessionEnded.
+static LAST_FRAME: Mutex<Option<(usize, usize, String)>> = Mutex::new(None);
+
+#[path = "../../projection_shortcuts.rs"]
+mod shortcuts;
+use shortcuts::{default_hotkeys, valid_hotkeys};
+
+unsafe fn receive_frame(hwnd: HWND, child: HWND, data: LPARAM) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    unsafe {
+        if data == 0 || GetParent(child) != hwnd || !is_moonlight(child)
+            || GetPropW(child, wide(STOPPING).unwrap().as_ptr()).is_null() {
+            return false;
+        }
+        // Windows marshals WM_COPYDATA for the lifetime of the call.
+        let packet = &*(data as *const COPYDATASTRUCT);
+        if packet.dwData != ENDING_JPEG || packet.lpData.is_null() || !(8..=196_608).contains(&packet.cbData) {
+            return false;
+        }
+        let bytes = std::slice::from_raw_parts(packet.lpData.cast::<u8>(), packet.cbData as usize);
+        if !bytes.starts_with(b"/9j/") || !bytes.len().is_multiple_of(4)
+            || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b)) {
+            return false;
+        }
+        let Ok(frame) = std::str::from_utf8(bytes) else { return false; };
+        *LAST_FRAME.lock().unwrap() = Some((hwnd as usize, child as usize, frame.to_owned()));
+        true
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 struct Cutout { left: i32, top: i32, right: i32, bottom: i32 }
 
@@ -46,6 +90,14 @@ pub struct Placement {
     show_viewer: bool,
     #[serde(default = "default_visible")]
     accept_input: bool,
+    #[serde(default)]
+    capture: bool,
+    #[serde(default)]
+    show_stats: bool,
+    #[serde(default)]
+    files: bool,
+    #[serde(default = "default_hotkeys")]
+    hotkeys: [u16; 5],
 }
 fn default_visible() -> bool { true }
 
@@ -93,7 +145,7 @@ mod tests {
             let hwnd = CreateWindowExW(0, wide("STATIC").unwrap().as_ptr(), ptr::null(), WS_POPUP,
                 0, 0, 200, 100, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null());
             assert!(!hwnd.is_null());
-            let mut p = Placement { x:0, y:0, width:200, height:100, radius:0, show_viewer:true, accept_input:true, cutouts:vec![
+            let mut p = Placement { x:0, y:0, width:200, height:100, radius:0, show_viewer:true, accept_input:true, capture:false, files:false, show_stats:false, hotkeys:default_hotkeys(), cutouts:vec![
                 Cutout {left:40, top:-20, right:90, bottom:80}, Cutout {left:220, top:0, right:245, bottom:100},
             ] };
             clip_dialogs(hwnd, &p).unwrap();
@@ -141,6 +193,24 @@ mod tests {
             set_flag(frozen, WAIT_FOR_FRAME, false);
             assert_eq!(viewer(host), frozen);
             assert_eq!(viewer_size(frozen), Some([1920, 1080]));
+            use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+            let mut image = *b"/9j/AA==";
+            let mut packet = COPYDATASTRUCT {
+                dwData: ENDING_JPEG, cbData: image.len() as u32, lpData: image.as_mut_ptr().cast(),
+            };
+            let lp = (&raw mut packet) as LPARAM;
+            assert!(!receive_frame(host, frozen, lp));
+            set_flag(frozen, STOPPING, true);
+            assert!(!receive_frame(parent, frozen, lp));
+            packet.cbData = 196_609;
+            assert!(!receive_frame(host, frozen, (&raw mut packet) as LPARAM));
+            packet.cbData = image.len() as u32;
+            image[0] = b'!';
+            assert!(!receive_frame(host, frozen, (&raw mut packet) as LPARAM));
+            image[0] = b'/';
+            packet.lpData = image.as_mut_ptr().cast();
+            assert_eq!(surface_proc(host, WM_COPYDATA, frozen as WPARAM, (&raw mut packet) as LPARAM), 1);
+            assert_eq!(LAST_FRAME.lock().unwrap().take(), Some((host as usize, frozen as usize, "/9j/AA==".into())));
             set_flag(frozen, SESSION_ENDED, true);
             SetWindowLongPtrW(host, GWLP_USERDATA, 1);
             surface_proc(host, SYNC_SURFACE, 0, 0);
@@ -160,6 +230,11 @@ pub struct ViewerState {
     stopping: bool,
     fullscreen: bool,
     video: Option<[u32; 2]>,
+    captured: bool,
+    stats: bool,
+    dock: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame: Option<String>,
 }
 
 #[derive(Default)]
@@ -288,11 +363,18 @@ unsafe extern "system" fn surface_proc(
                 || !viewer_ready(viewer(hwnd)) => {
                 return HTTRANSPARENT as LRESULT;
             }
-            TOGGLE_FULLSCREEN => {
+            WM_COPYDATA => return receive_frame(hwnd, wp as HWND, lp) as LRESULT,
+            TOGGLE_FULLSCREEN | TOGGLE_DOCK | TOGGLE_STATS => {
                 let child = wp as HWND;
                 if GetParent(child) == hwnd && is_moonlight(child) && IsWindowVisible(hwnd) != 0 {
-                    let pending = GetPropW(hwnd, wide(PENDING_FULLSCREEN).unwrap().as_ptr()).is_null();
-                    set_flag(hwnd, PENDING_FULLSCREEN, pending);
+                    let flag = match message {
+                        TOGGLE_DOCK => PENDING_DOCK,
+                        TOGGLE_STATS => SHOW_STATS,
+                        _ => PENDING_FULLSCREEN,
+                    };
+                    let pending = GetPropW(hwnd, wide(flag).unwrap().as_ptr()).is_null();
+                    set_flag(hwnd, flag, pending);
+                    if message == TOGGLE_STATS { PostMessageW(child, SYNC_INPUT, 0, 0); }
                 }
                 return 0;
             }
@@ -305,6 +387,11 @@ unsafe extern "system" fn surface_proc(
                     PostMessageW(child, WM_CANCELMODE, 0, 0);
                     PostMessageW(child, WM_CLOSE, 0, 0);
                 }
+                LAST_FRAME.lock().unwrap().take();
+                for key in SHORTCUTS { set_flag(hwnd, key, false); }
+                set_flag(hwnd, PENDING_DOCK, false);
+                set_flag(hwnd, FILES, false);
+                set_flag(hwnd, SHOW_STATS, false);
                 set_flag(hwnd, PENDING_FULLSCREEN, false);
                 set_flag(hwnd, FULLSCREEN, false);
                 set_flag(hwnd, INPUT_BLOCKED, false);
@@ -356,7 +443,7 @@ impl Surface {
         }
     }
 
-    pub fn close(&self) {
+    pub fn close(&self) -> bool {
         let child = viewer(self.hwnd as HWND);
         if !child.is_null() {
             unsafe {
@@ -364,6 +451,7 @@ impl Surface {
                 PostMessageW(child, WM_CLOSE, 0, 0);
             }
         }
+        !child.is_null()
     }
 
     pub fn focus_changed(&self, focused: bool) {
@@ -383,7 +471,6 @@ impl Surface {
         placement: Option<Placement>,
         close_ended: bool,
         fullscreen: Option<bool>,
-        toggle_stats: bool,
     ) -> Result<ViewerState, String> {
         let hwnd = self.hwnd as HWND;
         unsafe {
@@ -398,9 +485,15 @@ impl Surface {
             let ended = attached && !GetPropW(child, wide(SESSION_ENDED).unwrap().as_ptr()).is_null();
             let stopping = attached && !GetPropW(child, wide(STOPPING).unwrap().as_ptr()).is_null();
             let visible = placement.as_ref().is_some_and(|p| p.show_viewer) && !(close_ended && ended);
+            if placement.as_ref().is_some_and(|p| !valid_hotkeys(&p.hotkeys)) {
+                return Err("Projection 快捷键无效或重复".into());
+            }
             let interactive = ready && !stopping && !ended && visible
-                && placement.as_ref().is_some_and(|p| p.accept_input && p.cutouts.is_empty());
+                && placement.as_ref().is_some_and(|p| p.accept_input);
             let input_changed = interactive != last.interactive;
+            if input_changed || placement != last.bounds {
+                set_flag(hwnd, FILES, interactive && placement.as_ref().is_some_and(|p| p.files));
+            }
             if input_changed {
                 set_flag(hwnd, INPUT_BLOCKED, !interactive);
                 last.interactive = interactive;
@@ -414,7 +507,8 @@ impl Surface {
             }
 
             let toggle = !RemovePropW(hwnd, wide(PENDING_FULLSCREEN).unwrap().as_ptr()).is_null();
-            let fullscreen = visible && placement.as_ref().is_some_and(|p| p.cutouts.is_empty())
+            let dock = !RemovePropW(hwnd, wide(PENDING_DOCK).unwrap().as_ptr()).is_null();
+            let fullscreen = visible && !ended
                 && is_moonlight(child) && ready
                 && fullscreen.unwrap_or(last.fullscreen ^ toggle);
             let mode_changed = fullscreen != last.fullscreen;
@@ -423,12 +517,10 @@ impl Surface {
                 last.fullscreen = fullscreen;
                 set_flag(hwnd, FULLSCREEN, fullscreen);
             }
-            let placement = if fullscreen {
-                Some(Placement { x: 0, y: 0, width: bounds.right, height: bounds.bottom, radius:0, cutouts: vec![], show_viewer:true, accept_input:interactive })
-            } else {
-                placement
-            };
+            // The WebView fits the same video rectangle to both windowed and
+            // full-screen bounds. Never expand it into the themed margins.
             let changed = last.bounds != placement;
+            let capture = placement.as_ref().is_some_and(|p| p.capture);
             if changed {
                 if let Some(ref p) = placement {
                     if !(1..=32768).contains(&p.width) || !(1..=32768).contains(&p.height)
@@ -439,6 +531,16 @@ impl Surface {
                         ShowWindow(hwnd, SW_HIDE);
                         last.bounds = None;
                         return Err("Projection 播放区已超出窗口".into());
+                    }
+                    if last.bounds.as_ref().is_none_or(|old| old.show_stats != p.show_stats) {
+                        set_flag(hwnd, SHOW_STATS, p.show_stats);
+                    }
+                    if last.bounds.as_ref().is_none_or(|old| old.hotkeys != p.hotkeys) {
+                        for (name, key) in SHORTCUTS.iter().zip(p.hotkeys) {
+                            if SetPropW(hwnd, wide(name).unwrap().as_ptr(), key as usize as _) == 0 {
+                                return Err("无法应用 Projection 快捷键".into());
+                            }
+                        }
                     }
                     clip_dialogs(hwnd, p)?;
                     if SetWindowPos(hwnd, if visible && ready { HWND_TOP } else { HWND_BOTTOM },
@@ -454,13 +556,23 @@ impl Surface {
             if close_ended && ended && PostMessageW(child, WM_CLOSE, 0, 0) == 0 {
                 return Err("无法关闭已结束的 Projection 会话".into());
             }
-            if toggle_stats && interactive && is_moonlight(child) {
-                PostMessageW(child, TOGGLE_STATS, 0, 0);
-            }
             if changed || mode_changed || input_changed || window_shown(hwnd) != (ready && visible) {
                 PostMessageW(hwnd, SYNC_SURFACE, 0, 0);
             }
-            Ok(ViewerState { attached, ended, stopping, fullscreen, video: viewer_size(child) })
+            if capture && interactive && is_moonlight(child) {
+                PostMessageW(child, CAPTURE_INPUT, 0, 0);
+            }
+            let captured = interactive && !GetPropW(child, wide(CAPTURED).unwrap().as_ptr()).is_null();
+            let stats = !GetPropW(hwnd, wide(SHOW_STATS).unwrap().as_ptr()).is_null();
+            let frame = if ended && visible {
+                LAST_FRAME.lock().unwrap().as_ref()
+                    .filter(|(host, window, _)| (*host, *window) == (hwnd as usize, child as usize))
+                    .map(|(_, _, image)| image.clone())
+            } else {
+                if close_ended || !visible { LAST_FRAME.lock().unwrap().take(); }
+                None
+            };
+            Ok(ViewerState { attached, ended, stopping, fullscreen, video: viewer_size(child), captured, stats, dock, frame })
         }
     }
 }
@@ -472,7 +584,6 @@ pub fn projection_surface(
     placement: Option<Placement>,
     close_ended: Option<bool>,
     fullscreen: Option<bool>,
-    toggle_stats: Option<bool>,
 ) -> Result<ViewerState, String> {
     let url = window.url().map_err(|error| error.to_string())?;
     if window.label() != "conwu"
@@ -482,5 +593,5 @@ pub fn projection_surface(
         return Err("非法 Projection 播放区来源".into());
     }
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-    surface.place(&window, hwnd.0 as HWND, placement, close_ended.unwrap_or(false), fullscreen, toggle_stats.unwrap_or(false))
+    surface.place(&window, hwnd.0 as HWND, placement, close_ended.unwrap_or(false), fullscreen)
 }

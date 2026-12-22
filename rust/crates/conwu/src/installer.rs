@@ -106,7 +106,7 @@ pub(crate) fn legacy_root() -> PathBuf {
         root.join("StreamLink-PersonalFeature")
     }
 }
-fn validate_sid(sid: &str) -> Result<()> {
+pub(crate) fn validate_sid(sid: &str) -> Result<()> {
     ensure!(
         sid.len() <= 192
             && (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-"))
@@ -311,11 +311,19 @@ fn commit(attempt: &str) -> Result<()> {
         crate::store::reject_link(ancestor)?;
     }
     let file = root.join(transaction(attempt)?);
-    if file.exists() {
-        crate::store::reject_link(&file)?;
-        std::fs::remove_file(file)?;
+    if !file.exists() {
+        return crate::maintenance::commit(attempt);
     }
-    crate::maintenance::commit(attempt)
+    crate::store::reject_link(&file)?;
+    let auth: Authorization = serde_json::from_slice(&std::fs::read(&file)?)?;
+    ensure!(auth.transaction == attempt, "安装授权事务不符");
+    std::fs::remove_file(file)?;
+    crate::maintenance::commit(attempt)?;
+    // Only the committed installation can enable its on-demand desktop host.
+    let saved = root.join("ui-user.sid");
+    crate::store::reject_link(&saved)?;
+    ensure!(std::fs::read_to_string(saved)?.trim() == auth.after, "安装用户已变更");
+    crate::projection::host_task::provision(&auth.after)
 }
 async fn ready() -> Result<()> {
     let service = service(ServiceAccess::START | ServiceAccess::QUERY_STATUS)?;
@@ -362,6 +370,7 @@ pub async fn execute(action: &str, args: &[String]) -> Result<()> {
         ("rollback", [attempt]) => rollback(attempt).await,
         ("commit", [attempt]) => commit(attempt),
         ("ready", []) => ready().await,
+        ("remove-projection-host", []) => crate::projection::host_task::remove(),
         _ => anyhow::bail!("安装参数无效"),
     };
     if let Err(error) = &result {

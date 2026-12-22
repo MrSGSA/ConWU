@@ -85,7 +85,7 @@ def projection_interactions(page, feed, original):
     player = dict(available=True, networkId=None, opened=False)
     snapshot.update(projectionEmbedded=True, projectionBundled=True, projectionMoonlight=player)
     feed['status'] = snapshot
-    cover_reads = []
+    cover_reads, operations = [], []
     def projection_request(route):
         body = route.request.post_data_json
         assert body['deviceId'] == peer['deviceId'] and body['networkId'] == n['id']
@@ -101,7 +101,13 @@ def projection_interactions(page, feed, original):
             action = body['request']
             kind = action['action']
             value = None
-            if kind == 'list': value = dict(entries=[], path='C:\\', parent=dict(kind='drives'))
+            if kind == 'list':
+                side = action['side']
+                item = dict(directory=False, name=side+'.txt', path='C:\\'+side+'.txt', size=128)
+                value = dict(entries=[item], path='C:\\'+side, parent=dict(kind='drives'))
+            elif kind == 'copy':
+                action['from_'] = action.pop('from')
+                operations.append(action)
             else: raise AssertionError(kind)
         route.fulfill(json=dict(ok=True, value=value))
     pattern = control['origin']+'/api/projection/**'
@@ -117,70 +123,133 @@ def projection_interactions(page, feed, original):
     peer['connected'] = False
     paint()
     assert cover.is_hidden() and cover.get_attribute('src') is None
-    assert page.get_by_role('button', name='未在线', exact=True).is_disabled()
-    assert not page.get_by_text('等待 ConWU 直连', exact=True).count()
+    start = page.locator('[data-ui-action="projection-moonlight"]')
+    assert start.is_disabled()
+    assert page.locator('#projection-handle').is_hidden()
+    assert not page.locator('[data-ui-action="projection-fullscreen"]').count()
     peer['connected'] = True
+    peer['name'] = '测试桌面的超长名称不应挤出开始按钮' * 6
     p['coverRevision'] = 'reconnect'
     paint()
     page.wait_for_function("() => !$('projection-cover').hidden")
-    toolbar = page.locator('.projection-device-actions')
+    toolbar = page.locator('.projection-actions')
     fixed = toolbar.get_by_role('button', name='设置', exact=True)
-    initial_position = fixed.bounding_box()
+    assert toolbar.get_by_role('button').all_text_contents() == ['设置', '文件互传']
+    assert start.is_enabled() and start.inner_text() == '开始'
+    assert page.locator('.peer-choose').get_attribute('title') == peer['name']
+    assert page.locator('.peer-choose strong').evaluate('e=>e.scrollWidth>e.clientWidth')
+    assert page.locator('.projection-peer').evaluate('e=>e.scrollWidth<=e.clientWidth')
+    assert not page.locator('.projection-placeholder,.projection-header,.projection-hotkeys').count()
+    # Shortcuts and the overlay can be configured before a stream exists.
+    fixed.click()
+    assert page.locator('#projection-stats').is_enabled()
+    page.locator('#projection-stats').check()
+    page.locator('.projection-keys summary').click()
+    key_buttons = page.locator('#projection-key-list button')
+    key_buttons.first.click()
+    page.keyboard.press('Control+Alt+Shift+X')
+    assert '已用于' in page.locator('#projection-key-message').inner_text()
+    page.keyboard.press('Control+v')
+    assert '避开' in page.locator('#projection-key-message').inner_text()
+    page.keyboard.press('Control+Alt+R')
+    assert key_buttons.first.inner_text() == 'Ctrl + Alt + R'
+    key_buttons.nth(4).click()
+    page.keyboard.press('F8')
+    save_path = control['origin']+'/api/command'
+    def save(route):
+        payload = route.request.post_data_json
+        request = payload['network']
+        assert request['action']=='projection-settings' and request['projection']['showStats']
+        assert request['previousHotkeys']==[0x75a,0x744,0x758,0x751,0x553]
+        assert request['hotkeys']==[0x352,0x744,0x758,0x751,119]
+        snapshot.setdefault('deviceSettings',{})['projectionShortcuts']=request['hotkeys']
+        p['showStats']=True
+        route.fulfill(json=dict(ok=True,status=snapshot))
+    page.route(save_path,save)
+    page.locator('[data-ui-action="save-projection-settings"]').click()
+    page.locator('#projection-dialog').wait_for(state='hidden')
+    page.unroute(save_path,save)
+    assert page.evaluate('projectionKeys.values') == [0x352,0x744,0x758,0x751,119]
     player.update(networkId=n['id'], opened=False)
     paint()
-    assert cover.is_visible()
-    assert page.get_by_role('button', name='串流', exact=True).is_disabled()
+    assert cover.is_visible() and start.is_disabled()
+    assert page.locator('#projection-handle').is_hidden()
+    assert not page.locator('[data-ui-action="projection-fullscreen"]').count()
     assert page.locator('#projection-stage-status').inner_text().startswith('正在准备串流')
     assert page.locator('.projection-progress-dots').evaluate("e=>getComputedStyle(e).animationName==='projection-progress-dots'")
+    # The service is ready and the native child just presented a frame. Do
+    # not call render() here. The panel must notice ahead of its 2s heartbeat.
     player['opened'] = True
-    paint()
-    assert cover.is_visible()
-    page.evaluate('window.projectionVideo=[1280,1024]')
-    page.wait_for_function("() => Math.abs($('projection-stage').offsetWidth/$('projection-stage').offsetHeight-1.25)<.015")
-    page.wait_for_function("""() => {
-        const stage = $('projection-stage');
-        const rect = stage.getBoundingClientRect(), scale = devicePixelRatio;
-        const edge = n => Math.round(n * scale), area = window.surfaceArea;
-        const style = getComputedStyle(stage);
-        return area?.showViewer && area.x === edge(rect.left) && area.y === edge(rect.top) &&
-            area.x + area.width === edge(rect.right) && area.y + area.height === edge(rect.bottom) &&
-            area.radius === 0 && style.borderTopLeftRadius === '0px' && style.borderLeftWidth === '0px' && style.boxShadow !== 'none';
-    }""")
+    started = time.monotonic()
+    page.evaluate('window.projectionVideo=[1920,1200];window.captured=true')
+    page.wait_for_function("() => document.body.classList.contains('projection-captured') && !surfaceArea?.cutouts.length",timeout=1700)
+    print('First-frame presentation fixture: %.0f ms' % ((time.monotonic()-started)*1000),flush=True)
+    assert page.locator('#projection-handle').is_disabled()
+    assert page.locator('#projection-device-list').evaluate('e=>e.inert')
+    assert page.evaluate('surfaceArea.showStats && surfaceArea.hotkeys[4]===119')
+    viewport = page.viewport_size
+    for w,h in ((760,540),(1260,940),(1600,690),(840,1000),(viewport['width'],viewport['height'])):
+        page.set_viewport_size(dict(width=w,height=h))
+        page.wait_for_function("""() => {
+            const stage = $('projection-stage');
+            const rect = stage.getBoundingClientRect(), scale = devicePixelRatio;
+            const edge = n => Math.round(n * scale), area = window.surfaceArea;
+            return area?.showViewer && area.x === edge(rect.left) && area.y === edge(rect.top) &&
+              area.x + area.width === edge(rect.right) && area.y + area.height === edge(rect.bottom) &&
+              area.radius === 0 && Math.abs(rect.width/rect.height - 1.6)<.002 &&
+              Math.abs(rect.right+rect.left-innerWidth)<1 && Math.abs(rect.bottom+rect.top-innerHeight)<1 &&
+              Math.min(innerHeight-rect.height, innerWidth-rect.width)<1 &&
+              getComputedStyle(stage.parentElement).backgroundColor===getComputedStyle(document.body).backgroundColor;
+        }""")
     size = page.locator('#projection-stage').evaluate('e=>[e.offsetWidth,e.offsetHeight]')
-    playback = toolbar
-    assert playback.get_by_role('button').all_text_contents() == ['设置', '文件互传', '全屏', '结束串流']
-    assert fixed.bounding_box() == initial_position
-    assert page.locator('.projection-hotkeys kbd').all_text_contents() == [
-        'Ctrl+Alt+Shift+X', 'Ctrl+Alt+Shift+Z', 'Ctrl+Alt+Shift+Q', 'Ctrl+Shift+S',
-    ]
+    page.evaluate('window.captured=false')
+    handle = page.locator('#projection-handle')
+    page.wait_for_function("() => !$('projection-handle').disabled")
+    handle.click()
+    page.wait_for_function("() => $('projection-handle').getAttribute('aria-expanded')==='true' && surfaceArea.cutouts.length===2")
+    assert toolbar.get_by_role('button').all_text_contents() == ['设置','文件互传','全屏']
+    assert page.locator('.projection-session').inner_text()=='停止'
+    assert page.locator('#projection-stage').evaluate('e=>[e.offsetWidth,e.offsetHeight]') == size
     page.keyboard.press('Control+Shift+S')
-    page.wait_for_function('() => statsToggles === 1')
+    assert page.evaluate('surfaceArea.showStats')
+    page.keyboard.press('F8')
+    page.wait_for_function('() => !surfaceArea.showStats')
     page.evaluate("busy=true;controls()")
     try:
-        page.locator('[data-ui-action="projection-settings"]').click()
+        fixed.click()
         assert page.locator('#projection-dialog').is_visible()
-        page.locator('#projection-dialog [data-ui-action="close-projection-settings"]').click()
+        page.locator('[data-ui-action="close-projection-settings"]').click()
+        page.locator('#projection-dialog').wait_for(state='hidden')
     finally:
         page.evaluate("busy=false;controls()")
-    selected_text = select_text(page, '#page-title')
     page.evaluate("online=false;controls()")
-    assert page.locator('[data-ui-action="projection-settings"]').is_enabled()
-    page.evaluate("window.dispatchEvent(new Event('blur'));window.dispatchEvent(new Event('focus'))")
+    assert fixed.is_enabled()
     paint()
-    retained(page, selected_text)
-    assert page.locator('[data-ui-action="projection-settings"]').is_enabled()
-    clear_selection(page)
     for button, dialog in [('projection-settings','projection-dialog'), ('projection-file-browser','projection-file-dialog')]:
         page.locator('[data-ui-action="'+button+'"]').click()
-        page.wait_for_function("() => window.surfaceArea?.showViewer && surfaceArea.cutouts.length===1")
+        page.wait_for_function("() => window.surfaceArea?.showViewer && !surfaceArea.acceptInput && surfaceArea.cutouts.length===3")
         if dialog == 'projection-dialog':
             permissions = page.locator('#projection-dialog fieldset').filter(has_text='设备权限')
             assert permissions.get_by_role('checkbox').count() == 3
             assert permissions.get_by_role('checkbox', name='允许对机浏览并互传文件').is_checked()
             page.wait_for_function("() => $('projection-bandwidth').textContent.includes('20 Mb/s')")
             assert page.locator('#projection-scale').count() == 0
+            assert not page.locator('#projection-stats').is_checked()
+        else:
+            for source,target in [('local','remote'),('remote','local')]:
+                src = page.locator('#projection-'+source+'-files')
+                dst = page.locator('#projection-'+target+'-files')
+                src.locator('[data-file-select]').first.check()
+                page.keyboard.press('Control+c')
+                dst.locator('.projection-pane-heading').click()
+                page.keyboard.press('Control+v')
+                page.wait_for_function("() => !$('projection-file-error').textContent")
+                page.wait_for_timeout(60)
+                assert operations[-1] == dict(action='copy',from_=source,paths=['C:\\'+source+'.txt'],destination='C:\\'+target)
         page.locator('#'+dialog).press('Escape')
-        page.wait_for_function("() => window.surfaceArea?.showViewer && !surfaceArea.cutouts.length")
+        page.locator('#'+dialog).wait_for(state='hidden')
+        page.wait_for_function("() => window.surfaceArea?.showViewer && surfaceArea.acceptInput && surfaceArea.cutouts.length===2")
+    assert len(operations)==2
     assert not page.get_by_role('button', name='端口映射', exact=True).count()
     command_path = control['origin']+'/api/command'
     def request_stop(route):
@@ -193,30 +262,40 @@ def projection_interactions(page, feed, original):
     page.wait_for_function("() => $('projection-stage-status')?.textContent.startsWith('正在结束') && !busy")
     page.wait_for_function("() => surfaceArea?.showViewer && surfaceArea.acceptInput===false")
     page.unroute(command_path, request_stop)
-    assert cover.is_visible() and cover.get_attribute('src').startswith('data:image/')
-    assert playback.get_by_role('button', name='结束串流', exact=True).is_disabled()
+    assert cover.is_hidden() and cover.get_attribute('src') is None
+    assert page.locator('.projection-session').is_disabled() and not toolbar.get_by_text('全屏').count()
     assert page.locator('#projection-stage-status').inner_text().startswith('正在结束')
     # The native window completes before the next backend status update.
-    page.evaluate('window.projectionEnded=true')
+    page.evaluate("""() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 160; canvas.height = 100;
+        window.frozenJpeg = canvas.toDataURL('image/jpeg').split(',')[1];
+        window.projectionEnded=true;
+    }""")
     page.wait_for_function('() => window.projectionEndingHandoffs.length===1')
     assert page.evaluate('window.projectionEndingHandoffs[0]') == dict(visibleCover=True, endingLabel=False)
-    assert page.get_by_role('button', name='串流', exact=True).is_disabled()
+    assert start.is_disabled() and page.locator('#projection-handle').is_hidden()
     player.update(networkId=None, opened=False, stopping=False)
     paint()
     assert cover.is_visible()
     assert len(cover_reads) == 2
     p['coverRevision'] = 'stopped'
-    with page.expect_response(lambda response: response.url.endswith('/api/projection/cover')):
-        paint()
-    page.wait_for_function("() => !$('projection-cover').hidden")
+    paint()
+    page.wait_for_function("() => !$('projection-cover').hidden && $('projection-cover').naturalWidth===160")
+    assert page.evaluate("$('projection-cover').src.endsWith(frozenJpeg)")
     page.wait_for_function('() => !surfaceArea?.showViewer')
     settings = page.locator('[data-ui-action="projection-settings"]')
     settings.hover()
     assert settings.evaluate("e=>getComputedStyle(e).cursor==='pointer'")
     settings.click()
     assert page.locator('#projection-dialog').is_visible()
+    page.locator('.projection-keys summary').click()
+    page.locator('#projection-keys-reset').click()
+    assert key_buttons.first.inner_text() == 'Ctrl + Alt + Shift + Z'
     page.locator('#projection-dialog').press('Escape')
-    assert len(cover_reads) == 3
+    page.locator('#projection-dialog').wait_for(state='hidden')
+    assert page.evaluate('projectionKeys.values[0]') == 0x352
+    assert len(cover_reads) == 2
     peer['connected'] = False
     paint()
     assert cover.is_hidden()
@@ -224,10 +303,10 @@ def projection_interactions(page, feed, original):
     assert all(abs(a-b)<=1 for a,b in zip(size, offline_size))
     stored = page.evaluate("""key=>JSON.parse(localStorage.getItem('conwu-projection-size-'+JSON.stringify(key)))""",
                            [n['id'], peer['deviceId']])
-    assert stored['video'] == [1280, 1024] and stored['window'] == size
+    assert stored == {'video': [1920, 1200]}
     viewport = page.viewport_size
     page.set_viewport_size({'width': viewport['width'], 'height': viewport['height'] + 150})
-    assert page.locator('#projection-stage').evaluate('e=>[e.offsetWidth,e.offsetHeight]') == offline_size
+    assert page.locator('#projection-stage').evaluate('e=>Math.abs(e.offsetWidth/e.offsetHeight-1.6)<0.005')
     page.set_viewport_size(viewport)
     other = copy.deepcopy(n)
     other['id'] = uuid.uuid4().hex
@@ -236,7 +315,7 @@ def projection_interactions(page, feed, original):
     snapshot['networks'] = [other]
     player.update(networkId=n['id'], opened=False, stopping=True)
     paint()
-    assert page.locator('#page-title').inner_text() == '另一台设备'
+    assert page.locator('.peer-choose strong').inner_text() == '另一台设备'
     assert not page.locator('#projection-stage-status').count()
     assert cover.is_hidden()
     page.locator('#mode-switch').click()
@@ -260,11 +339,10 @@ try:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='msedge', headless=True)
         page = browser.new_page(viewport={'width': 1240, 'height': 850}, device_scale_factor=1.25)
-        page.add_init_script('''window.statsToggles=0;window.projectionVideo=null;
+        page.add_init_script('''window.projectionVideo=null;
 window.projectionEnded=false;window.projectionEndingHandoffs=[];
-window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
+window.conwuProjectionSurface=async (area, closeEnded, fullscreen)=>{
     window.surfaceArea=area;
-    if (stats) window.statsToggles++;
     if (closeEnded) {
         if (area || !window.projectionEnded) throw Error('Unexpected native ending acknowledgement');
         window.projectionEndingHandoffs.push({
@@ -273,7 +351,7 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         });
         window.projectionEnded=false;
     }
-    return {fullscreen:false,video:window.projectionVideo,ended:window.projectionEnded};
+    return {fullscreen:false,attached:!!window.projectionVideo,video:window.projectionVideo,ended:window.projectionEnded,captured:window.captured,frame:window.frozenJpeg};
 }''')
         page.set_default_timeout(10000)
         page.on('pageerror', lambda error: errors.append(str(error)))
@@ -385,7 +463,8 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         assert page.locator('#settings-fields input[type=checkbox]').count() == 0
         stun.fill('stun.example.com:3478')
         page.locator('#network-dialog [data-ui-action="close-editor"]').first.click()
-        assert page.locator('#network-dialog').is_hidden() and page.locator('#confirm-dialog').is_hidden()
+        page.locator('#network-dialog').wait_for(state='hidden')
+        assert page.locator('#confirm-dialog').is_hidden()
         page.locator('button[data-ui-action="open-editor"][data-network=""]').click()
         page.locator('button[data-ui-section="stun"]').click()
         assert stun.input_value().splitlines() == page.evaluate('workspaceState.networkDefaults.tcpStun')
@@ -395,6 +474,39 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen, stats)=>{
         protocols = page.locator('input[name="protocol"]')
         assert protocols.evaluate_all('(inputs) => inputs.map(input => input.value)') == ['phantun', 'mimic', 'tcp', 'conwutun']
         assert page.locator('input[name="protocol"][value="phantun"]').is_checked()
+        sections = lambda: page.locator('#network-settings-nav button').evaluate_all('buttons=>buttons.map(b=>b.dataset.uiSection)')
+        def section(name):
+            page.locator(f'button[data-ui-section="{name}"]').click()
+        original_sections = sections()
+        page.locator('input[name="protocol"][value="conwutun"]').check()
+        assert sections() == ['network', 'profile', 'discovery', 'virtual', 'port', 'stun']
+        assert sections()[2:] == original_sections[1:]
+        assert page.locator('input[name="mode"][value="custom"]').is_checked()
+        assert not page.locator('[data-key="ctRole"],[data-key="ctCredential"],[data-key="ctBase"]').count()
+        section('profile')
+        assert page.locator('#settings-fields .radio-card strong').all_text_contents() == ['快速模式', '隐蔽模式']
+        assert page.locator('[data-key="ctProfile"][value="d-fast"]').is_checked()
+        page.locator('[data-key="ctProfile"][value="d-stealth"]').check()
+        section('discovery')
+        page.locator('[data-key="ctService"]').fill('https://test.invalid/ct')
+        carrier_settings = page.evaluate('settingsDto()')
+        assert carrier_settings['ctProfile']=='d-stealth' and 'conwutun' not in carrier_settings and carrier_settings['tcpStun']==[]
+        assert carrier_settings['service']=='https://test.invalid/ct' and carrier_settings['discoveryMode']=='coordinator'
+        section('stun')
+        assert '观测地址' in page.locator('#settings-fields').inner_text()
+        section('network')
+        page.locator('input[name="mode"][value="existing"]').check()
+        assert sections() == ['network', 'profile', 'entry', 'virtual', 'port']
+        section('entry')
+        page.locator('[data-key="ctEntry"]').fill('192.0.2.4:30400')
+        carrier_settings = page.evaluate('settingsDto()')
+        assert carrier_settings['ctProfile']=='d-stealth' and carrier_settings['existingEntries']==[{'peerSlot':0,'source':'192.0.2.4:30400'}]
+        assert carrier_settings['service']=='' and carrier_settings['directMode']
+        section('profile')
+        assert page.locator('[data-key="ctProfile"][value="d-stealth"]').is_checked()
+        section('network')
+        page.locator('input[name="protocol"][value="phantun"]').check()
+        assert 'profile' not in sections() and page.evaluate('!settingsDto().ctProfile && !settingsDto().conwutun')
         assert page.locator('[data-key="streamFlowLanes"]').count() == 0
         page.locator('input[name="mode"][value="existing"]').check()
         page.locator('button[data-ui-section="entry"]').click()

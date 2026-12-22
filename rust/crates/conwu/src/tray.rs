@@ -131,6 +131,18 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
     let mut external: Option<Moonlight> = None;
     let mut external_error = None;
     let mut bundled_path = None;
+    #[derive(Clone, Copy)]
+    enum HostMode {
+        Idle,
+        Request,
+        Starting(Instant),
+        Managed,
+        Local,
+    }
+
+    let installed = cfg!(all(feature = "production", feature = "local-install"))
+        && data == crate::cli::default_data() && windows::has_split_administrator_token();
+    let mut mode = HostMode::Idle;
     let mut sunshine_hosts = sunshine::Hosts::default();
     let mut companion_hosts = companion::Hosts::default();
     let inbox = companion::inbox();
@@ -159,6 +171,7 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
             error: external_error.clone(),
         };
         let host_reports = sunshine_hosts.reports();
+        let requested = matches!(mode, HostMode::Request | HostMode::Starting(_) | HostMode::Managed);
         while file_replies.len() < 2 {
             let Ok(reply) = completed_queries.try_recv() else { break };
             file_replies.push(reply);
@@ -166,10 +179,11 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
         let request = json!({
             "method":"projection-desktop",
             "moonlight":report,"sunshine":host_reports,
+            "hostRequested":requested,"hostPins":sunshine_hosts.drain_pins(),
             "companions":companion_hosts.reports(),"files":files.reports(),"fileResults":file_replies,
         });
         let mut delay = Duration::from_secs(3);
-        if external.is_some() || !host_reports.is_empty() {
+        if requested || external.is_some() || !host_reports.is_empty() {
             delay = Duration::from_millis(400);
         }
         let work = tokio::time::timeout(Duration::from_millis(900), crate::control::call(&data, &request))
@@ -196,11 +210,39 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
                 }
             if let Some(program) = work["sunshineExecutable"].as_str() {
                 delay = Duration::from_millis(400);
-                if let Ok(bindings) = serde_json::from_value(work["bindings"].clone()) {
-                    sunshine_hosts.synchronize(&data, std::path::Path::new(program), bindings);
+                if let Ok(bindings) = serde_json::from_value::<Vec<sunshine::Binding>>(work["bindings"].clone()) {
+                    // Announce the request to the service before starting the
+                    // host. A failed or disabled task uses the ordinary tray.
+                    mode = match mode {
+                        _ if bindings.is_empty() => HostMode::Idle,
+                        _ if !installed => HostMode::Local,
+                        _ if requested && work["managedHost"] == true => HostMode::Managed,
+                        HostMode::Idle => HostMode::Request,
+                        HostMode::Request => {
+                            let launch = tokio::task::spawn_blocking(projection::host_task::start);
+                            match tokio::time::timeout(Duration::from_secs(2), launch).await {
+                                Ok(Ok(Ok(()))) => HostMode::Starting(Instant::now()),
+                                _ => {
+                                    tracing::warn!("管理员被控端不可用，使用当前用户权限");
+                                    HostMode::Local
+                                }
+                            }
+                        }
+                        HostMode::Starting(since) if since.elapsed() < Duration::from_secs(5) => mode,
+                        _ => HostMode::Local,
+                    };
+                    match mode {
+                        HostMode::Idle => sunshine_hosts = sunshine::Hosts::default(),
+                        HostMode::Local => sunshine_hosts.synchronize(&data, std::path::Path::new(program), bindings, false),
+                        HostMode::Managed => sunshine_hosts.synchronize_managed(&bindings),
+                        HostMode::Request | HostMode::Starting(_) => {
+                            delay = Duration::from_millis(100);
+                        }
+                    }
                     sunshine_valid_until = Instant::now() + Duration::from_secs(3);
                 }
             } else {
+                mode = HostMode::Idle;
                 sunshine_hosts = sunshine::Hosts::default();
             }
             let routes: Vec<companion::Route> = serde_json::from_value(work["companions"].clone()).unwrap_or_default();
@@ -326,12 +368,22 @@ async fn projection_desktop(data: std::path::PathBuf, owner: usize) {
             }
         }
         if Instant::now() >= sunshine_valid_until {
+            mode = HostMode::Idle;
             sunshine_hosts = sunshine::Hosts::default();
             companion_hosts = companion::Hosts::default();
             files.reconcile(&[], &[]);
             clipboard_task = None;
         }
-        tokio::time::sleep(delay).await;
+        // Wake immediately on a first frame, stop or exit. The background
+        // desktop heartbeat keeps its existing cadence.
+        if let Some(session) = &mut external {
+            tokio::select! {
+                _ = session.progress.changed() => {},
+                _ = tokio::time::sleep(delay) => {},
+            }
+        } else {
+            tokio::time::sleep(delay).await;
+        }
     }
 }
 #[cfg(windows)]
@@ -438,7 +490,7 @@ mod windows {
                 .eq_ignore_ascii_case(&installed.join(entry).to_string_lossy())
         })
     }
-    fn has_split_administrator_token() -> bool {
+    pub(super) fn has_split_administrator_token() -> bool {
         let mut token = std::ptr::null_mut();
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
             return false;

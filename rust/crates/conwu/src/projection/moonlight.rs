@@ -272,16 +272,29 @@ pub(crate) async fn play(
     let address = format!("{}:{}", target.remote, target.port);
     let applications = || async {
         tokio::time::timeout(Duration::from_secs(12), async {
-            super::sunshine::game_stream_busy(target.local, target.remote, target.port).await?;
-            list_apps(&job, &program, directory, &address).await
+            // The read-only busy check and paired app listing are independent.
+            // Neither pairing nor playback can start until both succeed.
+            let (_, names) = tokio::try_join!(
+                super::sunshine::game_stream_busy(target.local, target.remote, target.port),
+                list_apps(&job, &program, directory, &address),
+            )?;
+            Ok::<_, anyhow::Error>(names)
         })
         .await
         .context("等待 Projection 对端响应超时")?
     };
-    let mut names = tokio::select! {
+    let display = DisplayMode::read(Some(surface));
+    let dimensions = async {
+        match video.resolution_mode {
+            ProjectionResolution::Local => display.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?.stream_size(),
+            ProjectionResolution::Peer => companion::display(&companion).await?.stream_size(),
+            ProjectionResolution::Custom => Ok((video.width, video.height)),
+        }
+    };
+    let (mut names, (width, height)) = tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(()),
-        result = applications() => result?,
+        result = async { tokio::try_join!(applications(), dimensions) } => result?,
     };
     if names.is_none() {
         tokio::select! {
@@ -300,12 +313,6 @@ pub(crate) async fn play(
     if stop.is_cancelled() {
         return Ok(());
     }
-    let display = DisplayMode::read(Some(surface));
-    let (width, height) = match video.resolution_mode {
-        ProjectionResolution::Local => display.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?.stream_size()?,
-        ProjectionResolution::Peer => companion::display(&companion).await?.stream_size()?,
-        ProjectionResolution::Custom => (video.width, video.height),
-    };
     let resolution = format!("{width}x{height}");
     let fps = video.fps.to_string();
     let bitrate = video.bitrate_kbps(width, height).to_string();
@@ -319,7 +326,6 @@ pub(crate) async fn play(
         &fps,
         "--bitrate",
         &bitrate,
-        "--performance-overlay",
         "--packet-size",
         VIDEO_PACKET_SIZE,
         "--video-codec",
@@ -336,7 +342,7 @@ pub(crate) async fn play(
     }
     ensure!(surface_open(surface), "ConWU 桌面播放区已关闭");
     let carrier = match target.carrier.as_str() {
-        "mimic" => "Mimic", "phantun" => "Phantun", "tcp" => "TCP", _ => "Unknown",
+        "mimic" => "Mimic", "phantun" => "Phantun", "tcp" => "TCP", "conwutun" => "Conwutun", _ => "Unknown",
     };
     let mut player = job.spawn(
         &program, directory, &arguments, Stdio::piped(),
@@ -347,7 +353,7 @@ pub(crate) async fn play(
         tokio::spawn(read_file_drops(output, target.clone(), drops));
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
-    let mut window_check = tokio::time::interval(Duration::from_millis(100));
+    let mut window_check = tokio::time::interval(Duration::from_millis(25));
     window_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut started = false;
     let mut ending = false;
@@ -372,6 +378,8 @@ pub(crate) async fn play(
                         progress.send_replace(Stage::Stopping);
                     } else if !started && !window_flag(window, "ConWU.Projection.WaitForFrame") {
                         started = true;
+                        window_check = tokio::time::interval(Duration::from_millis(150));
+                        window_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         progress.send_replace(Stage::Playing);
                     }
                 }

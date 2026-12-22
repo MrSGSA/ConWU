@@ -1,4 +1,34 @@
 'use strict';
+ // Keep the modal in the top layer, with its original flex/grid layout and the
+ // native player's cutout, until the fade has finished. Never defer a second
+ // close for the same dialog (double clicks and a repeated Esc are common).
+ const closingDialogs = new WeakMap();
+ function dismissDialog(dialog) {
+  if(closingDialogs.has(dialog))return closingDialogs.get(dialog);
+  if(!dialog.open)return Promise.resolve();
+  dialog.classList.add('leaving');
+  const animations=dialog.getAnimations().filter(animation=>animation.transitionProperty==='opacity');
+  const finish=()=>{
+   if(dialog.open)dialog.close();
+   dialog.classList.remove('leaving');
+   closingDialogs.delete(dialog);
+  };
+  if(!animations.length||document.hidden){finish();return Promise.resolve();}
+  const pending=Promise.allSettled(animations.map(animation=>animation.finished)).then(finish);
+  closingDialogs.set(dialog,pending);
+  return pending;
+ }
+ // The backdrop remains modal until native close(), including during rapid
+ // keyboard activation. Do not allow an extra save, transfer or confirmation.
+ for(const type of ['click','keydown','submit']){
+  document.addEventListener(type,event=>{
+   if(event.target.closest?.('dialog.leaving')){
+    event.preventDefault();
+    event.stopImmediatePropagation();
+   }
+  },true);
+ }
+
 const $=id=>document.getElementById(id),esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),icon=name=>`<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`,clone=x=>JSON.parse(JSON.stringify(x)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const titles={overview:'概况',create:'创建网络',join:'加入网络',logs:'日志',settings:'设置'},sectionNames={system:'启动与服务',identity:'本机设置',network:'连接设置',coordination:'协调服务器',port:'端口设置',certificate:'证书设置',stun:'STUN 服务器',logging:'日志设置'},sectionIcons={system:'monitor',identity:'laptop',network:'link',coordination:'server',port:'port',certificate:'shield',stun:'globe',logging:'log'};
 const defaults={system:{startup:true},identity:{name:'',ipMode:'auto',ip:''},network:{streamFlowLanes:false,protocol:'phantun',mode:'custom',route:'server',existingRoute:'server',owner:'local',entries:{local:[''],target:['']},refresh:60,unit:1},coordination:{url:''},port:{listen:44680,portControlMapping:false},certificate:{pin:''},stun:{tcp:'',udp:''},logging:{level:'info',terminal:'auto'}};
@@ -22,7 +52,7 @@ function notify(message){clearTimeout(toastTimer);$('toast').innerHTML=icon('che
 
 function ask(title,description,label,callback){$('dialog-title').textContent=title;$('dialog-description').textContent=description;$('dialog-confirm').textContent=label;modalCallback=callback;$('confirm-dialog').showModal();$('dialog-cancel').focus();}
 
-function closeDialog(confirmed){const callback=modalCallback;modalCallback=null;$('confirm-dialog').close();if(confirmed)callback?.();}
+async function closeDialog(confirmed){const callback=modalCallback;modalCallback=null;await dismissDialog($('confirm-dialog'));if(confirmed)callback?.();}
 
 function navigate(next){page=titles[next]?next:'overview';render();window.scrollTo({top:0,behavior:'instant'});}
 
@@ -358,7 +388,7 @@ function resetDefaults(){ask('恢复全部默认设置？','将全部分区填�
 function confirmAction(title,text,label,tone='neutral'){return new Promise(resolve=>ask(title,text,label,()=>resolve(true),resolve,tone));}
 function ask(title,text,label,callback,cancel,tone='neutral'){if(modalCallback)throw Error('请先处理当前确认窗口');$('dialog-title').textContent=title;$('dialog-description').textContent=text;$('dialog-confirm').textContent=label;$('dialog-confirm').classList.toggle('danger',tone==='danger');$('dialog-confirm').classList.toggle('positive',tone==='positive');modalCallback=callback;modalCancel=cancel||null;$('confirm-dialog').showModal();$('dialog-cancel').focus();}
 let modalCancel=null;
-function closeDialog(yes){const callback=modalCallback,cancel=modalCancel;modalCallback=modalCancel=null;$('confirm-dialog').close();if(yes)callback?.();else cancel?.(false);}
+async function closeDialog(yes){const callback=modalCallback,cancel=modalCancel;modalCallback=modalCancel=null;await dismissDialog($('confirm-dialog'));if(yes)callback?.();else cancel?.(false);}
 function requireApplied(){if(dirtyCount())throw Error('设置有未保存的更改，请先保存全部设置，或恢复刚才设置。');}
 function coordination(){const p=state.settings;if(!p?.service){openSettings('coordination');throw Error('请先填写并保存 HTTPS 协调服务器地址。');}return {service:p.service,certificatePin:p.certificatePin};}
 async function createNetwork(){requireApplied();if(networkActive)throw Error('需要退出当前网络后才能创建。');const direct=activeRoute()==='direct';await network(direct?'create-direct':'create',{...(direct?{}:coordination()),mode:saved.network.protocol,expectedNetwork:state.networkId});notify('网络已创建');}

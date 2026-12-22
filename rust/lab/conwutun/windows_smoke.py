@@ -219,103 +219,82 @@ def browser_smoke(control):
         def field(key):
             return page.locator('#network-dialog [data-key="' + key + '"]')
 
-        require(field("ctProfile").input_value() == "d-fast", "missing default profile")
-        require(
-            field("ctProfile").locator("option").count() == 4, "missing direct profile"
-        )
-        field("ctProfile").select_option("t-dual")
-        field("ctMode").select_option("coordinator")
-        require(
-            field("ctProfile").input_value() == "d-fast"
-            and field("ctProfile").locator("option").count() == 2,
-            "coordinator permitted unrelated transport",
-        )
-        require(
-            field("ctRounds").input_value() == "interactive"
-            and field("ctMapping").input_value() == "off",
-            "unexpected automatic mapping or background traffic",
-        )
+        def section(name):
+            page.locator(f'#network-settings-nav [data-ui-section="{name}"]').click()
 
-        # Exercise the actual save path. The form helpers are private to
-        # the presentation closure, while settingsDto is the editor entry.
-        def connection():
-            return page.evaluate("() => settingsDto().conwutun.connection")
-
-        for strategy in ("interactive", "background", "pre-punch"):
-            field("ctRounds").select_option(strategy)
-            draft = connection()
+        def choose(profile):
+            section("profile")
+            cards = field("ctProfile")
             require(
-                draft["pre_punch"] is (strategy == "pre-punch")
-                and draft["background"] is (strategy == "background")
-                and draft["autoMap"] is False,
-                "round policy changed or gateway opted in implicitly",
+                cards.evaluate_all("items=>items.map(n=>n.value)") == ["d-fast", "d-stealth"],
+                "unexpected desktop profile",
             )
-        field("ctMapping").select_option("auto")
-        saved = connection()
+            page.locator(f'[data-key="ctProfile"][value="{profile}"]').check()
+
+        def save():
+            page.locator('[data-ui-action="save-editor"]').click()
+            page.locator("#network-dialog").wait_for(state="hidden")
+            page.locator("#open-network-settings").click()
+
+        require(page.locator('input[name="mode"][value="custom"]').is_checked(), "default strategy")
+        section("profile")
+        require(field("ctProfile").first.is_checked(), "missing default profile")
+        choose("d-stealth")
+        section("discovery")
+        field("ctService").fill("https://coord.example.invalid:24443/owner/stream")
+        draft = page.evaluate("settingsDto()")
         require(
-            saved["pre_punch"] and not saved["background"] and saved["autoMap"],
-            "M2 settings",
+            draft["connectionSource"] == "custom" and draft["tcpStun"] == []
+            and "conwutun" not in draft and draft["ctProfile"] == "d-stealth",
+            "the editor must not create credentials or enable gateway mapping",
         )
-        field("ctRole").select_option("server")
+        # Only save to the private backend. No connection to the fixture is made.
+        save()
+        section("profile")
+        require(field("ctProfile").last.is_checked(), "coordinator profile was lost")
+        section("discovery")
         require(
-            field("ctCredential").input_value() == "ct-server.json",
-            "role credential mismatch",
+            field("ctService").input_value() == draft["service"],
+            "signed coordinator address was lost",
         )
+        bound = page.evaluate("""() => workspaceState.configurations.find(
+            c=>c.settings.ctProfile==='d-stealth')?.settings.conwutun""")
+        require(
+            bound and bound["connection"]["pre_punch"] and bound["connection"]["autoMap"]
+            and not bound["connection"]["background"] and bound["role"] == "server"
+            and bound["credential"] == "ct-server.json" and bound["profile"] == "d-stealth",
+            "the local template's authorization or policy was overwritten",
+        )
+        section("network")
+        page.locator('input[name="mode"][value="existing"]').check()
+        choose("d-fast")
+        section("entry")
+        field("ctEntry").fill("192.0.2.99:30400")
         page.locator('[data-ui-action="save-editor"]').click()
+        page.get_by_text("已有入口与本机授权不符", exact=False).first.wait_for()
+        field("ctEntry").fill("192.0.2.2:30400")
+        save()
         require(
-            page.locator("#settings-error").inner_text(), "missing fields not detected"
+            page.locator('input[name="mode"][value="existing"]').is_checked(),
+            "existing entry strategy was lost",
         )
-        # Only save an unconnected profile. This public SEC1 test point
-        # has no credentials and the reserved name must never be contacted.
-        field("ctBaseUrl").fill("https://coord.example.invalid:24443/owner/stream")
-        field("ctOwner").fill("A2sX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKW")
-        field("ctTag").fill("m2-form")
-        page.locator('[data-ui-action="save-editor"]').click()
-        page.wait_for_function(
-            """() => !document.getElementById('network-dialog').open &&
-            workspaceState.configurations.some(c=>{
-              const cfg=c.settings.conwutun?.connection;
-              return cfg?.mode==='coordinator' && cfg.tag==='m2-form' &&
-                cfg.pre_punch===true && cfg.autoMap===true && !cfg.background;
-            })"""
-        )
-        page.locator("#open-network-settings").click()
+        section("profile")
+        require(field("ctProfile").first.is_checked(), "direct profile was lost")
+        section("entry")
+        require(field("ctEntry").input_value() == "192.0.2.2:30400", "direct entry was lost")
+        bound = page.evaluate("""() => workspaceState.configurations.find(
+            c=>c.settings.ctProfile==='d-fast')?.settings.conwutun""")
         require(
-            field("ctRounds").input_value() == "pre-punch"
-            and field("ctMapping").input_value() == "auto"
-            and field("ctCredential").input_value() == "ct-server.json"
-            and field("ctTag").input_value() == "m2-form",
-            "coordinator settings did not persist",
-        )
-        field("ctMode").select_option("direct")
-        require(
-            not field("ctRounds").count()
-            and not field("ctMapping").count()
-            and {"pre_punch", "prePunch", "background", "autoMap"}.isdisjoint(
-                connection()
-            ),
-            "direct settings leaked",
-        )
-        field("ctPeer").fill("192.0.2.1:30400")
-        field("ctLocal").fill("192.0.2.2:30400")
-        field("ctRate").fill("72")
-        field("ctProfile").select_option("udp")
-        page.locator('[data-ui-action="save-editor"]').click()
-        page.wait_for_function(
-            "() => !document.getElementById('network-dialog').open && workspaceState.configurations.some(c=>c.settings.pathSelection==='conwutun-only' && c.settings.conwutun?.connection.mode==='direct')"
-        )
-        page.locator("#open-network-settings").click()
-        require(
-            field("ctProfile").input_value() == "udp"
-            and field("ctRate").input_value() == "72"
-            and field("ctLocal").input_value() == "192.0.2.2:30400",
-            "lost edited profile",
+            bound and bound["credential"] == "ct-pair.key"
+            and bound["connection"]["mode"] == "direct" and bound["profile"] == "d-fast"
+            and {"pre_punch", "prePunch", "background", "autoMap"}.isdisjoint(bound["connection"]),
+            "coordinator or unrelated profile leaked to direct setup",
         )
         page.locator('#network-dialog [aria-label="关闭网络设置"]').click()
         browser.close()
     require(not errors, f"panel errors {errors}")
     return {
-        "direct_profiles": 4,
+        "direct_profiles": 2,
         "signed_profiles": 2,
         "gateway_and_pre_punch_persistence": True,
         "persistence": True,
@@ -383,6 +362,18 @@ def smoke(exe, backend, root):
                 old["pathSelection"] == mode + "-only" and "conwutun" not in old,
                 "legacy config changed",
             )
+        templates = Path(__file__).resolve().parents[2] / "deploy" / "conwutun"
+        coordinator = json.loads((templates / "server.example.json").read_bytes())
+        coordinator["conwutun"]["connection"].update(
+            owner="A2sX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKW",
+            pre_punch=True, autoMap=True,
+        )
+        direct = json.loads((templates / "direct-server.example.json").read_bytes())
+        direct["conwutun"]["connection"].update(
+            local="192.0.2.2:30400", peer="192.0.2.1:30400"
+        )
+        for filename, template in (("ct-coordinator.json", coordinator), ("ct-direct.json", direct)):
+            (data / filename).write_text(json.dumps(template), encoding="utf-8")
         ui = browser_smoke(control)
         key = subprocess.check_output([*cmd, "conwutun", "keygen"], timeout=4)
         (data / "ct-pair.key").write_bytes(key)

@@ -244,3 +244,24 @@ button:disabled{cursor:not-allowed}
 @media (prefers-reduced-motion:no-preference) {
  .btn,.nav,.modal-nav button,.projection-peer {transition:background-color .14s,border-color .14s,color .14s}
 }
+/* Retain [open] and layout until the last frame, including on WebView2.
+   No transition of display/overlay and no scaling of text on exit. */
+dialog.leaving {pointer-events:none}
+@media (prefers-reduced-motion:no-preference) {
+ dialog[open] {opacity:1;transform:none;transition:opacity 155ms ease-out,transform 175ms cubic-bezier(.2,.8,.25,1)}
+ dialog[open]::backdrop {opacity:1;transition:opacity 120ms ease}
+ @starting-style {
+  dialog[open] {opacity:0;transform:translateY(5px) scale(.995)}
+  dialog[open]::backdrop {opacity:0}
+ }
+ dialog[open].leaving,dialog[open].leaving::backdrop {opacity:0;transition:opacity 125ms ease-in}
+ .nav,.modal-nav button,.radio-card,.settings-launch,.segmented button {transition:background-color .16s,color .16s,border-color .16s}
+ .btn:enabled:active,.nav:enabled:active,.modal-nav button:enabled:active {scale:.98}
+ .btn,.nav,.modal-nav button {transition:scale 105ms,background-color .16s,color .16s,border-color .16s}
+}
+body.desktop-exiting {pointer-events:none}
+@media (prefers-reduced-motion:no-preference) {
+ html:has(body.desktop-exiting) {background-color:var(--bg)}
+ body.desktop-exiting,body.desktop-exiting dialog[open],body.desktop-exiting dialog::backdrop {animation:desktop-out 125ms ease-in forwards}
+ @keyframes desktop-out {to {opacity:0}}
+}

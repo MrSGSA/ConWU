@@ -1,6 +1,6 @@
 # ConWU Rust 迁移与替换验收
 
-当前正式版为 1.6.4。 [隔离验证](VALIDATION.md)
+当前正式版为 1.6.4.1。 [隔离验证](VALIDATION.md)
 
 ConWU 自有核心、后台、配置存储、配对、发现、系统管理和更新逻辑已迁至 Rust，继续使用现有 HTML / CSS / JavaScript 界面。日常运行不启动 .NET；`compat/ConWU.DotnetOracle` 只用于开发时的协议对照。
 
@@ -8,7 +8,7 @@ XDP C++ API 适配层、Wintun、WinDivert 和 Microsoft XDP 保留各自实现�
 
 ## M2 桌面集成
 
-[部署手册](../docs/conwutun-m2-desktop.md)和 [CT-001](../docs/rfcs/conwutun-protocol-design.md) 覆盖 1.6.4 正式版和 Conwutun 独立工具包。`conwu` 复用设置、控制通道和 WebUI，`conwutun` 负责协议、计划、签名认证、调度与 `conwutun-coordinator`，`conwutun-platform` 在驱动入口复核许可并持有平台资源。旧设置没有 `conwutun` 字段时无需迁移。
+[部署手册](../docs/conwutun-m2-desktop.md)和 [CT-001](../docs/rfcs/conwutun-protocol-design.md) 覆盖 1.6.4.1 正式版和 Conwutun 独立工具包。`conwu` 复用设置、控制通道和 WebUI，`conwutun` 负责协议、计划、签名认证、调度与 `conwutun-coordinator`，`conwutun-platform` 在驱动入口复核许可并持有平台资源。旧设置没有 `conwutun` 字段时无需迁移。
 
 在 `rust/` 下执行 `cargo test --locked --workspace` 和 `cargo clippy --locked --workspace --all-targets -- -D warnings`，Release 同样加 `--release`。桌面生产构建使用 `--features production,local-install`，Windows 控制台版另加 `desktop-cli`。专用测试机的无驱动 Windows 检查和 Linux 隔离 TUN 检查见 [lab/conwutun](lab/conwutun)。在干净提交上用 `python -B package-conwutun.py --help` 查看独立 M2 打包入口。构建和发包均无需停止已有实例。
 
@@ -87,7 +87,7 @@ cargo build --locked --release --manifest-path transport/phantun/Cargo.toml --wo
 
 Windows 可从 `rust/desktop` 构建可选的 Tauri 桌面窗口。它使用系统 WebView2 显示原有本机面板，关闭窗口后组网后台继续运行。
 
-在桌面窗口中点击左上角标识，可切换 ConWU 组网和 Projection。Projection 左侧显示已配对设备，右侧是同一窗口的原生播放区和画质控件。切回组网会隐藏播放区并释放键鼠，返回 Projection 时沿用当前会话。
+在桌面窗口中点击左上角标识，可切换 ConWU 组网和 Projection。Projection 以整个窗口显示桌面，左侧控制栏列出已配对的设备。设备名旁的按钮控制开始和停止，串流后可展开或收起控制栏。切回组网会隐藏播放区并释放键鼠，返回 Projection 时沿用当前会话。
 
 ```powershell
 .\rust\dev.ps1 build --release --locked --manifest-path rust/desktop/Cargo.toml --target x86_64-pc-windows-msvc --target-dir out/desktop/target
@@ -95,9 +95,23 @@ Windows 可从 `rust/desktop` 构建可选的 Tauri 桌面窗口。它使用系�
 
 打包时将上述 EXE 路径交给 `package.py --platform windows --desktop <EXE>`，程序会从托盘优先打开桌面窗口。未打入桌面组件或 WebView2 初始化失败时，托盘可继续访问浏览器面板。Projection 包同时指定 `--desktop <EXE>`、`--projection-runtime <上游 ZIP 目录>` 和 `--projection-embedded-runtime <内嵌版运行目录>`。内嵌版运行目录由修改后的 Moonlight 构建并部署对应 Qt 库。 [构建步骤与上游源码](../third-party/projection/README.md)
 
-双方在 Projection 设置中允许已配对设备远控。内嵌版通过 ConWU 认证连接完成 Sunshine 首次配对。播放默认小窗，分辨率、帧率、码率按网络保存，从下一次远控起生效，小窗还可选择 50%、75% 和 100% 播放缩放。按 `Ctrl+Alt+Shift+X` 切换全屏，按 `Ctrl+Alt+Shift+Z` 切换键鼠捕捉，按 `Ctrl+Alt+Shift+Q` 结束远控。
+双方在 Projection 设置中允许已配对设备远控。内嵌版通过 ConWU 认证连接完成 Sunshine 首次配对。分辨率、帧率与码率按网络保存，从下次连接起生效。选定 1920×1200 后，拖动窗口不会重选分辨率。预览和播放始终按原比例显示，空余部分沿用背景色。性能统计可在连接之前启用。
 
-点击小窗画面即可操控，切回 ConWU 的其他区域时释放键鼠。文件与剪贴板分别在两端授权。「发送文件」在 ConWU 窗口上打开选取框，文件保存到对端的「下载」下的 `ConWU Projection`。把文件拖到远控画面中的桌面、资源管理器文件区域或其中的文件夹，可保存到对应位置。发送端会显示对端确认的目录。文件通过独立的认证 TCP 连接传输，默认发送上限约 16 Mb/s。传输中断后可向同一目录重发以续传，完整校验后才写入最终文件名。文本剪贴板随播放会话双向同步，使用独立的控制连接。
+| 操作 | 默认快捷键 |
+| --- | --- |
+| 释放或捕捉键鼠 | `Ctrl+Alt+Shift+Z` |
+| 展开或收起控制栏 | `Ctrl+Alt+Shift+D` |
+| 切换全屏 | `Ctrl+Alt+Shift+X` |
+| 结束串流 | `Ctrl+Alt+Shift+Q` |
+| 切换性能统计 | `Ctrl+Shift+S` |
+
+快捷键在 Projection 设置中修改，对本机生效。单击画面可重新捕捉键鼠。捕捉期间，鼠标被限制在实际视频区域内。释放后可以展开左栏，拖动性能统计框时可贴靠画面边缘。
+
+文件和文本剪贴板分别在两端授权。文件互传窗口沿用双栏资源管理器，选中文件后按 `Ctrl+C`，在另一侧打开目标目录，按 `Ctrl+V`。也可在本机资源管理器复制最多 64 个本地文件，回到已捕捉键鼠的画面并将鼠标移到目标位置后粘贴。拖放和粘贴共用授权与传输校验。传输中断后可向同一目录重发以续传，完整校验后才写入最终文件名。文本剪贴板随播放会话双向同步。
+
+Windows MSI 在安装授权成功后注册可见的按需任务 `ConWU Projection Host (StreamLink-PersonalFeature)`。任务仅运行安装目录中的固定被控端，限定原交互账户，未设置登录或定时触发器。后台逐次复核设备授权和直连状态。仅持有管理员权限的授权账户可使用提升后的被控端，普通账户和任务不可用时沿用当前权限。该机制无法操作 UAC 安全桌面。卸载时移除对应任务。
+
+正式版号由 `rust/release-version.txt` 提供。四段版本 1.6.4.1 在 Cargo 和 Tauri 中记作 `1.6.4+1`。MSI 用新 ProductCode、原 UpgradeCode 和 `-MsiVersion 1.6.4 -AllowSameVersionUpgrade` 支持从正式版 1.6.4 覆盖安装。
 
 `dev.ps1`、`dev-linux.sh`、`build-linux-musl.sh` 是本工作机的工具链包装，其他机器应使用自己的工具链。前两个开发包装默认将 Cargo 缓存写入当前仓库的 `out/cargo-home`，构建和临时目录也位于本仓库 `out/`。Windows 可用 `CONWU_CARGO_HOME`、`CONWU_CARGO_HTTP_PROXY` 为当前进程指定缓存和代理；Linux 使用下述 `CONWU_LINUX_*` 变量。已有工具链可以只读复用，不把本机工具链或缓存路径当作运行依赖，不修改系统全局临时目录。
 

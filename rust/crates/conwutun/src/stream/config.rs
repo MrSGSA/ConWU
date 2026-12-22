@@ -17,7 +17,7 @@ conwu conwutun server|client --local IP:PORT --peer IP:PORT --key-file FILE
 conwu conwutun --config FILE
 conwu nat-probe --coordinator HTTPS_URL --member FILE --owner PIN [--role client|server] [--json]
 conwu nat-connect --coordinator HTTPS_URL --member FILE --owner PIN --tag FRESH_NAME [--role client|server]
-  [--profile d-fast|d-stealth] [--rounds interactive|background|pre-punch] [--auto-map] [--nat-exit-hops 2..5]
+  [--profile d-fast|d-stealth] [--rounds interactive|background|pre-punch] [--auto-map] [--tcp-only] [--nat-exit-hops 2..5]
   [--base 47989|48289] [--probe] [--seconds N] [--path-mtu 1280..1500] [--pacing-mbps 60]
   [--history EXISTING_DIR --network-id LOCAL_LABEL] [--generation 1]
 conwutun-coordinator issue --config FILE --dir NEW

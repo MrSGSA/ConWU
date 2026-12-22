@@ -13,6 +13,10 @@
 <body>
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
 <symbol id="i-logo" viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#1a1b26"/><g transform="rotate(45 128 128)" fill="none" stroke="#7aa2f7" stroke-width="24" stroke-linecap="round"><path d="M96 76H76a52 52 0 0 0 0 104h20M160 76h20a52 52 0 0 1 0 104h-20M88 128h80"/></g></symbol>
+<symbol id="i-start" viewBox="0 0 24 24"><path d="M5 4a1.5 1.5 0 0 1 2.3-1.3l14 8a1.5 1.5 0 0 1 0 2.6l-14 8A1.5 1.5 0 0 1 5 20Z"/></symbol>
+<symbol id="i-stop" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/></symbol>
+<symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 7V5a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Zm0 2h20"/></symbol>
+<symbol id="i-expand" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6M9 21H3v-6"/></symbol>
 <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
 <symbol id="i-create" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4M12 8v5M9.5 10.5h5"/></symbol>
 <symbol id="i-join" viewBox="0 0 24 24"><path d="M13 4h6a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6M3 12h12m-4-4 4 4-4 4"/></symbol>
@@ -58,8 +62,10 @@
   <button class="nav" data-page="logs" title="日志"><svg class="icon"><use href="#i-log"/></svg><span class="nav-text">日志</span></button>
   <button class="nav" data-page="settings" title="设置"><svg class="icon"><use href="#i-settings"/></svg><span class="nav-text">设置</span><span id="settings-dirty-dot" class="count-dot" hidden></span></button>
  </nav>
+ <div id="projection-rail-title" hidden><h1>已配对设备</h1><span id="projection-count"></span></div>
  <nav class="projection-rail" id="projection-device-list" aria-label="已配对设备"></nav>
  <div class="sidebar-bottom"><div class="sidebar-tools"><div class="backend"><span class="dot" id="backend-dot"></span><span id="backend-state" class="small muted" role="status">正在读取后台</span></div><button class="btn icon-only" data-action="theme" id="theme-button" aria-label="切换浅色外观" title="切换界面外观"><svg class="icon"><use href="#i-sun"/></svg></button></div><div class="sidebar-device"><div class="avatar" id="sidebar-initials">AK</div><div class="grow"><div class="small" id="sidebar-name">正在读取</div><div class="small dim">本机设备</div></div></div></div>
+ <button id="projection-handle" type="button" aria-controls="projection-device-list" hidden><span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></span></button>
 </aside>
 <div class="workspace">
  <div id="notice" class="live-notice" role="status" hidden></div><main class="content" id="content" tabindex="-1"></main>
@@ -92,7 +98,7 @@
     <label class="field"><span>帧率（FPS）</span><input id="projection-fps" type="number" min="15" max="240" step="1"></label>
     <label class="field"><span>码率</span><select id="projection-bitrate" aria-describedby="projection-bandwidth"><option value="low">低 · 保帧优先</option><option value="medium">中 · 自动估算</option><option value="high">高 · 画质优先</option></select><span id="projection-bandwidth" class="hint" role="status"></span></label>
    </div>
-   <p class="hint">画面设置在下次串流开始时生效。</p>
+   <label class="projection-check"><input id="projection-stats" type="checkbox"><span>性能统计</span></label>
   </fieldset>
   <fieldset>
    <legend>设备权限</legend>
@@ -101,13 +107,18 @@
    <label class="projection-check"><input id="projection-clipboard" type="checkbox"><span>串流时同步文本剪贴板</span></label>
    <label class="field" id="projection-legacy-port"><span>监听端口（TCP）</span><input id="projection-port" type="number" min="1024" max="65535" step="1"></label>
   </fieldset>
+  <details class="projection-keys"><summary>快捷键</summary>
+   <div id="projection-key-list"></div>
+   <button class="btn compact" type="button" id="projection-keys-reset">恢复默认快捷键</button>
+   <span id="projection-key-message" class="danger-text" role="status"></span>
+  </details>
   <p id="projection-error" role="alert" class="danger-text"></p>
  </div>
  <div class="dialog-actions"><button class="btn" data-ui-action="close-projection-settings">取消</button><button class="btn primary" data-ui-action="save-projection-settings">保存设置</button></div>
 </dialog>
 <dialog id="projection-file-dialog" class="projection-file-dialog" aria-labelledby="projection-file-title">
  <header class="modal-header">
-  <h2 id="projection-file-title">文件互传</h2>
+  <h2 id="projection-file-title">文件互传</h2><span id="projection-copy-state" role="status"></span>
   <div class="row">
    <button class="btn compact" type="button" id="projection-send-files" data-ui-action="projection-files">选文件发送</button>
    <button class="btn icon-only" type="button" id="projection-file-close" aria-label="关闭文件互传"><svg class="icon"><use href="#i-x"/></svg></button>

@@ -1,4 +1,4 @@
-use crate::{backend::App, model::VERSION};
+use crate::{backend::App, model::DISPLAY_VERSION};
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -127,7 +127,7 @@ pub async fn check(source: &str) -> Result<Value> {
         .trim_start_matches('v');
     let (latest, stable) = version_key(version)?;
     ensure!(stable, "更新源没有返回正式版本");
-    let (current, current_stable) = version_key(VERSION)?;
+    let (current, current_stable) = version_key(DISPLAY_VERSION)?;
     let newer = latest > current || latest == current && !current_stable;
     ensure!(
         release["html_url"] == format!("https://github.com/MrSGSA/ConWU/releases/tag/{tag}"),
@@ -223,10 +223,10 @@ pub async fn check(source: &str) -> Result<Value> {
         }
     }
     Ok(
-        json!({"currentVersion":VERSION,"platform":std::env::consts::OS,"state":if compatible&&newer{"Available"}else{"UpToDate"},"message":if compatible&&newer{"发现新版本"}else{"暂无适用的更高正式版本"},"latestVersion":version,"releaseUrl":release["html_url"],"notes":release["body"],"updateAvailable":compatible&&newer,"checkedAt":conwu_core::unix_seconds(),"package":package,"downloadSource":source}),
+        json!({"currentVersion":DISPLAY_VERSION,"platform":std::env::consts::OS,"state":if compatible&&newer{"Available"}else{"UpToDate"},"message":if compatible&&newer{"发现新版本"}else{"暂无适用的更高正式版本"},"latestVersion":version,"releaseUrl":release["html_url"],"notes":release["body"],"updateAvailable":compatible&&newer,"checkedAt":conwu_core::unix_seconds(),"package":package,"downloadSource":source}),
     )
 }
-fn version_key(version: &str) -> Result<([u32; 3], bool)> {
+fn version_key(version: &str) -> Result<([u32; 4], bool)> {
     ensure!(version.len() <= 64, "版本号过长");
     let value = version
         .strip_prefix('v')
@@ -238,8 +238,8 @@ fn version_key(version: &str) -> Result<([u32; 3], bool)> {
         .split_once('-')
         .map_or((value, true), |(core, _)| (core, false));
     let parts = core.split('.').collect::<Vec<_>>();
-    ensure!(parts.len() == 3, "版本号格式无效");
-    let mut result = [0; 3];
+    ensure!(matches!(parts.len(), 3 | 4), "版本号格式无效");
+    let mut result = [0; 4];
     for (i, part) in parts.iter().enumerate() {
         ensure!(
             !part.is_empty()
@@ -440,6 +440,14 @@ mod tests {
         assert!(version_key("1.4.5")?.0 < version_key("1.5.0")?.0);
         assert!(!version_key("1.5.0-rc.1")?.1);
         assert!(version_key("1.05.0").is_err());
+        assert_eq!(version_key("1.6.4")?, version_key("1.6.4.0")?);
+        assert!(version_key("1.6.4.1")?.0 > version_key("1.6.4")?.0);
+        assert!(version_key("1.6.4.10")?.0 > version_key("1.6.4.9")?.0);
+        assert!(version_key("1.6.4.10")?.0 < version_key("1.6.5")?.0);
+        assert!(!version_key("1.6.4.1-rc.1")?.1);
+        for bad in ["1.6.4.01", "1.6.4.", "1.6.4.1.2", "1.6", "1.6.4.x"] {
+            assert!(version_key(bad).is_err());
+        }
         for url in [
             "https://github.com/MrSGSA/ConWU/releases/download/v1.5.0/ConWU-1.5.0-x64.msi",
             "https://gitee.com/space4sgsa/ConWU/releases/download/v1.5.0/ConWU-1.5.0-x64.msi",

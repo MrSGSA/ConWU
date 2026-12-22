@@ -6,7 +6,7 @@ fn main() -> Result<()> {
         Some("build-info") => {
             println!(
                 "{}",
-                serde_json::json!({"package":"conwutun-coordinator","version":env!("CARGO_PKG_VERSION"),
+                serde_json::json!({"package":"conwutun-coordinator","version":include_str!("../../../../release-version.txt").trim(),
                 "platform":std::env::consts::OS,"architecture":std::env::consts::ARCH})
             );
             return Ok(());

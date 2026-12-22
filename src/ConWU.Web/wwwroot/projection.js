@@ -1,5 +1,71 @@
 'use strict';
 
+ // Encoded as virtual key | Ctrl 0x100 | Alt 0x200 | Shift 0x400. The
+ // embedded player's SDL event loop reads the same five bindings.
+ const projectionKeys=(()=>{
+  const definitions=['释放或捕捉键鼠','展开或收起控制栏','切换全屏','停止串流','性能统计'];
+  const defaults=[0x75a,0x744,0x758,0x751,0x553];
+  const list=$('projection-key-list'),message=$('projection-key-message');
+  let saved=defaults.slice(),pending=defaults.slice(),recording=-1;
+  function valid(n){
+   if(!Number.isInteger(n)||n<0||n>0x7ff)return false;
+   const key=n&255,mod=n>>8;
+   if([0x143,0x156,0x158,0x141,0x15a,0x273,0x157,0x557,0x354,0x152].includes(n))return false;
+   return key>=112&&key<=123 || !!(mod&3)&&(key>=65&&key<=90||key>=48&&key<=57);
+  }
+  function chord(e){
+   const code=e.code;
+   const k=/^Key[A-Z]$|^Digit[0-9]$/.test(code)?code.charCodeAt(code.length-1):
+     /^F(?:[1-9]|1[0-2])$/.test(code)?111+Number(code.slice(1)):0;
+   return k&&!e.metaKey?k|(e.ctrlKey?256:0)|(e.altKey?512:0)|(e.shiftKey?1024:0):0;
+  }
+  function label(n){
+   const k=n&255;
+   return [n&256?'Ctrl':'',n&512?'Alt':'',n&1024?'Shift':'',k>=112?'F'+(k-111):String.fromCharCode(k)].filter(Boolean).join(' + ');
+  }
+  function hydrate(value){
+   if(Array.isArray(value)&&value.length===defaults.length&&value.every(valid)&&new Set(value).size===value.length)saved=value.slice();
+  }
+  function show(index=-1,warning=''){
+   recording=index;
+   message.textContent=warning;
+   for(const [i,button] of [...list.querySelectorAll('button')].entries()){
+    button.setAttribute('aria-pressed',String(i===recording));
+    button.textContent=i===recording?'请按快捷键…':label(pending[i]);
+   }
+  }
+  for(const [i,name] of definitions.entries()){
+   const row=document.createElement('div'),button=document.createElement('button');
+   row.textContent=name;
+   button.className='btn compact';
+   button.type='button';
+   button.setAttribute('aria-label','修改'+name+'快捷键');
+   button.onclick=()=>show(recording===i?-1:i);
+   button.onblur=()=>{if(i===recording)show();};
+   row.append(button);list.append(row);
+  }
+  $('projection-keys-reset').onclick=()=>{pending=defaults.slice();show();};
+  $('projection-dialog').addEventListener('close',()=>show());
+  window.addEventListener('keydown',e=>{
+   if(recording<0||!$('projection-dialog').open)return;
+   if(e.key==='Tab'){show();return;}
+   e.stopImmediatePropagation();
+   e.preventDefault();
+   if(e.key==='Escape'){show();return;}
+   if(e.repeat||['Shift','Alt','Control','Meta'].includes(e.key))return;
+   const n=chord(e),other=pending.indexOf(n);
+   if(!valid(n))return show(recording,'请用 Ctrl 或 Alt 搭配字母、数字，或使用 F1–F12。请避开系统和复制粘贴快捷键。');
+   if(other!==-1&&other!==recording)return show(recording,'已用于“'+definitions[other]+'”');
+   pending[recording]=n;
+   show();
+  },true);
+  return {
+   edit(){pending=saved.slice();list.closest('details').open=false;show();},
+   hydrate,get pending(){return pending.slice();},
+   match:e=>saved.indexOf(chord(e)),get values(){return saved;},hint:i=>label(saved[i])
+  };
+ })();
+
 const projectionMode = (() => {
  const switcher = $('mode-switch');
  const deviceList = $('projection-device-list');
@@ -7,12 +73,79 @@ const projectionMode = (() => {
  let lastNetworkPage = 'overview';
  let selected = '';
  let stage = null, frame = 0, poll = 0, fullscreen = false, transition = null, requests = Promise.resolve();
- let endingSession = '', endedSession = '';
+ let endingSession = '', endedSession = '', presentedSession='';
+ // Poll only across a first/last-frame notification. The native player can
+ // finish between two ordinary (2 s) service snapshots.
+ function catchUp(id,ended){
+  for(const delay of [45,210,640]){
+   setTimeout(()=>{
+    if(page!=='projection'||busy||document.hidden||sessionId()!==id)return;
+    if(ended?endedSession===id:presentedSession===id&&phase()==='starting')void refresh();
+   },delay);
+  }
+ }
  // The native host starts hidden. Retire its last placement once when leaving playback.
  let surfacePlaced = true;
  const completedJobs = new Set();
  let observedJobs = false;
- const mark = '<span class="projection-mark" aria-hidden="true"><span class="projection-lens"></span><span class="projection-beam"></span><span class="projection-screen"></span></span>';
+ const sidebar = switcher.closest('.sidebar'), handle=$('projection-handle');
+ let expanded=true,captured=false,playingId='',moving=0;
+ const stats = new Map();
+ function statsEnabled(id){
+  const n=device(id);
+  if(!n?.status.peers[0]?.deviceId)return false;
+  const key=keyFor(n);
+  return stats.get(key)??!!n.status.projection?.showStats;
+ }
+ function setStats(id,enabled){
+  const n=device(id);
+  if(!n?.status.peers[0]?.deviceId)return;
+  const key=keyFor(n);
+  stats.set(key,enabled);
+  schedule();
+ }
+ function paintDock(){
+  const projection=page==='projection',playing=projection&&phase()==='playing';
+  const visible=!playing||expanded;
+  $('projection-rail-title').hidden=!projection;
+  sidebar.dataset.dock=visible?'open':'closed';
+  for(const child of sidebar.children)if(child!==handle)child.inert=projection&&!visible;
+  handle.hidden=!playing;
+  handle.disabled=captured||!playing;
+  handle.setAttribute('aria-expanded',String(visible));
+  const title=(visible?'收起':'展开')+'控制栏';
+  handle.setAttribute('aria-label',title);
+  handle.title=title+' · '+projectionKeys.hint(1);
+  document.body.classList.toggle('projection-captured',playing&&captured);
+ }
+ function setDock(open){
+  if(captured||phase()!=='playing'||page!=='projection')return;
+  expanded=open;
+  paintDock();
+  schedule();
+ }
+ function followMotion(e){
+  if(page!=='projection'||!sessionId()||e.propertyName!=='transform'||(e.target!==sidebar&&e.target.tagName!=='DIALOG'))return;
+  const until=performance.now()+390;
+  cancelAnimationFrame(moving);
+  const tick=()=>{
+   schedule();
+   if(performance.now()<until&&page==='projection'&&sessionId()&&
+      [sidebar,...document.querySelectorAll('dialog[open]')].some(el=>el.getAnimations().some(a=>a.transitionProperty==='transform'&&a.playState==='running'))){
+    moving=requestAnimationFrame(tick);
+   }
+  };
+  tick();
+ }
+ function dockState(){
+  const id=page==='projection'&&phase()==='playing'?sessionId():'';
+  if(id!==playingId){
+   playingId=id;
+   expanded=!id;
+   captured=false;
+  }
+  paintDock();
+ }
 
  const covers = new Map();
  const playbackSizes = new Map();
@@ -34,7 +167,7 @@ const projectionMode = (() => {
    let record=null;
    try{
     const saved=JSON.parse(localStorage.getItem(sizeSetting(key)));
-    if(validSize(saved?.video)&&validSize(saved?.window))record=saved;
+    if(validSize(saved?.video))record=saved;
    }catch{}
    playbackSizes.set(key,record);
   }
@@ -44,26 +177,23 @@ const projectionMode = (() => {
  function sizeStage() {
   if(!stage?.isConnected)return;
   const n=device(selected), saved=lastSize(n);
-  const offline=n&&(!online||!n.status.peers[0]?.connected);
   const cover=n?.status.peers[0]?.deviceId?covers.get(keyFor(n))?.size:null;
-  const playing=n&&sessionId()===n.id&&phase()!=='starting';
-  const size=(offline?saved?.window:playing?saved?.video||cover:cover||saved?.video)||[16,9];
-  stage.style.setProperty('--projection-ratio',String(size[0]/size[1]));
-  if(offline&&saved)stage.style.setProperty('--projection-remembered-width',saved.window[0]+'px');
-  else stage.style.removeProperty('--projection-remembered-width');
+  const config=n?.status.projection?.video;
+  const custom=config?.resolutionMode==='custom'?[config.width,config.height]:null;
+  const live=n&&sessionId()===n.id&&['playing','stopping'].includes(phase());
+  const size=(live?saved?.video||custom||cover:cover||saved?.video||custom)||[16,9];
+  const ratio=String(size[0]/size[1]);
+  if(stage.style.getPropertyValue('--projection-ratio')!==ratio)stage.style.setProperty('--projection-ratio',ratio);
  }
 
  function rememberSize(id, video) {
   const n=device(id);
-  if(!connected(n)||!stage?.isConnected||selected!==id||fullscreen||phase()!=='playing'||!validSize(video))return;
+  if(!connected(n)||!stage?.isConnected||selected!==id||phase()!=='playing'||!validSize(video))return;
   const key=keyFor(n), prior=lastSize(n);
-  stage.style.setProperty('--projection-ratio',String(video[0]/video[1]));
-  const rect=stage.getBoundingClientRect();
-  const windowSize=[Math.round(rect.width),Math.round(rect.height)];
-  if(!validSize(windowSize))return;
-  const record={video,window:windowSize};
-  if(prior&&JSON.stringify(record)===JSON.stringify(prior))return;
+  if(prior?.video[0]===video[0]&&prior.video[1]===video[1])return;
+  const record={video};
   playbackSizes.set(key,record);
+  sizeStage();
   try{localStorage.setItem(sizeSetting(key),JSON.stringify(record));}catch{}
  }
 
@@ -92,32 +222,52 @@ const projectionMode = (() => {
   if(!img)return;
   const revision=n?.status.projection?.coverRevision;
   const key=usable(n)?keyFor(n):'';
-  let item=covers.get(key);
-  if(page!=='projection'||!connected(n)||(!revision&&!item?.url)){
-   img.hidden=true;img.removeAttribute('src');return;
+  if(page!=='projection'||!connected(n)||img.dataset.key!==key){
+   img.hidden=true;img.removeAttribute('src');img.dataset.key=key;
   }
-  if(revision&&item?.revision!==revision){item={id:n.id,revision,url:item?.url,size:item?.size,loading:false,next:0};covers.set(key,item);}
+  if(page!=='projection'||!connected(n))return;
+  let item=covers.get(key);
+  const locked=selected===sessionId()&&['playing','stopping'].includes(phase());
+  if(!locked&&revision&&item?.revision!==revision&&!item?.frozen){
+   item={id:n.id,revision,url:item?.url,size:item?.size,next:0};
+   covers.set(key,item);
+  }
+  if(!item)return;
   const paint=()=>{
-   const view=$('projection-cover');
-   if(!view||!connected(device(n.id))||covers.get(key)!==item||selected!==n.id||page!=='projection'||!item.url)return;
-   if(view.getAttribute('src')!==item.url)view.src=item.url;
-   view.hidden=false;
-   const size=[view.naturalWidth,view.naturalHeight];
-   if(validSize(size)){
-    item.size=size;
+   if(!img.isConnected||!connected(device(n.id))||covers.get(key)!==item||selected!==n.id||page!=='projection'||!item.url)return;
+   if(img.getAttribute('src')!==item.url)img.src=item.url;
+   img.hidden=false;
+   if(img.complete&&validSize([img.naturalWidth,img.naturalHeight])){
+    item.size=[img.naturalWidth,img.naturalHeight];
     sizeStage();
    }
   };
   paint();
-  if(!revision||item.loaded||item.loading||Date.now()<item.next||!liveTools(n))return;
+  if(locked||item.frozen||!revision||item.loaded||item.loading||Date.now()<item.next||!liveTools(n))return;
   item.loading=true;
   deviceApi('cover',identity(n)).then(preview=>{
-   if(preview?.image){
+   if(preview?.image&&covers.get(key)===item){
     item.url='data:image/'+(preview.image.startsWith('/9j/')?'jpeg':'bmp')+';base64,'+preview.image;
     item.loaded=true;
     paint();
    }
   }).catch(()=>{}).finally(()=>{item.loading=false;item.next=Date.now()+3000;});
+ }
+
+ function handoff(id,reply){
+  const n=device(id),img=$('projection-cover');
+  if(!connected(n)||id!==selected||!img)return;
+  const key=keyFor(n), revision=n.status.projection.coverRevision;
+  // Invalidate even still-in-flight cover requests. Only the exact frame from
+  // this viewer, or a new preview generation, may replace the frozen child.
+  const item={id,revision,next:0,loaded:true,size:reply.video};
+  if(reply.frame?.startsWith('/9j/')){
+   item.url='data:image/jpeg;base64,'+reply.frame;
+   item.frozen=true;
+  }else{
+   img.hidden=true;img.removeAttribute('src');
+  }
+  covers.set(key,item);
  }
 
  function stageStatus(pending, hint) {
@@ -129,23 +279,15 @@ const projectionMode = (() => {
   return message?`<p id="projection-stage-status" role="status">${esc(message)}</p>`:'';
  }
 
- function moonlightAction(id, ready, pending) {
-  if (pending === 'starting') return '<button class="btn primary" type="button" disabled>串流</button>';
-  if (!workspaceState?.projectionEmbedded) return '';
-  if (!desktop) {
-   return `<button class="btn primary" data-ui-action="projection-open-desktop" ${online?'':'disabled'}>打开 ConWU 桌面</button>`;
-  }
-  const player = workspaceState?.projectionMoonlight;
-  const enabled = online && ready && player?.available && !sessionId();
-  return `<button class="btn primary" data-ui-action="projection-moonlight" data-network="${esc(id)}" ${enabled?'':'disabled'}>串流</button>`;
- }
-
  function afterRender() {
   if (!desktop) return;
+  projectionKeys.hydrate(workspaceState?.deviceSettings?.projectionShortcuts);
   if(page!=='projection'&&!transition&&endingSession&&!workspaceState?.projectionMoonlight?.networkId)endingSession='';
-  if (!sessionId()) endedSession='';
+  if (endedSession&&workspaceState?.projectionMoonlight?.networkId!==endedSession) endedSession='';
+  if (presentedSession!==sessionId())presentedSession='';
   const player=workspaceState?.projectionMoonlight;
   if(player?.stopping&&player.networkId!==endedSession)endingSession=player.networkId;
+  dockState();
   updateTransfer();
   void updateCover();
   const next = $('projection-stage');
@@ -159,7 +301,7 @@ const projectionMode = (() => {
   }
   sizeStage();
   const active = page === 'projection' && !!sessionId();
-  if (active && !poll) poll = setInterval(schedule, 150);
+  if (active && !poll) poll = setInterval(schedule, 100);
   if (!active && poll) { clearInterval(poll); poll = 0; }
   if (active) schedule();
   else if (surfacePlaced) void sync().catch(() => {});
@@ -203,7 +345,12 @@ const projectionMode = (() => {
   const height = Math.round(rect.bottom * ratio) - y;
   const radius = Math.round(parseFloat(getComputedStyle(stage).borderTopLeftRadius) * ratio);
   const dialogs=[...document.querySelectorAll('dialog[open]')];
-  const cutouts=dialogs.map(dialog=>{
+  const overlays=dialogs.slice();
+  if(phase()==='playing'&&!captured){
+   if(sidebar.getBoundingClientRect().right>0)overlays.push(sidebar);
+   if(!handle.hidden)overlays.push(handle);
+  }
+  const cutouts=overlays.map(dialog=>{
    const b=dialog.getBoundingClientRect();
    return {left:Math.floor(b.left*ratio)-x,top:Math.floor(b.top*ratio)-y,
     right:Math.ceil(b.right*ratio)-x,bottom:Math.ceil(b.bottom*ratio)-y};
@@ -211,24 +358,48 @@ const projectionMode = (() => {
   const active=device(sessionId());
   return {x,y,width,height,
    radius,cutouts,showViewer:connected(active),
-   acceptInput:phase()==='playing'};
+   acceptInput:phase()==='playing'&&!dialogs.length,files:!!(liveTools(active)&&active.status.projection.files),showStats:statsEnabled(id),hotkeys:projectionKeys.values};
  }
 
- function sync(wantFullscreen = null, toggleStats = false) {
+ function sync(wantFullscreen = null, capture = false) {
   if (!desktop) return Promise.resolve(null);
   const next = requests.then(async () => {
    const area = placement();
    const id = sessionId();
    if (!area && !surfacePlaced) return null;
    if (area) surfacePlaced = true;
-   const reply = await window.conwuProjectionSurface(area, false, wantFullscreen, toggleStats);
+   if(area&&capture)area.capture=true;
+   const reply = await window.conwuProjectionSurface(area, false, wantFullscreen);
    surfacePlaced = !!area;
    fullscreen = !!reply?.fullscreen;
+   if(area?.showViewer&&id===sessionId()&&id!==presentedSession&&reply?.attached&&validSize(reply.video)&&!reply.ended){
+    presentedSession=id;
+    const n=device(id),img=$('projection-cover');
+    if(connected(n)&&selected===id&&img){
+     // Retire the pre-stream image as soon as real pixels cover it. Losing
+     // the viewer during teardown must not uncover an older desktop.
+     covers.set(keyFor(n),{id,revision:n.status.projection.coverRevision,size:reply.video,loaded:true});
+     img.hidden=true;
+     img.removeAttribute('src');
+    }
+    if(phase()==='starting')catchUp(id,false);
+   }
+   if(area&&id===sessionId()&&phase()==='playing'){
+    if(typeof reply?.stats==='boolean'&&area.showStats===statsEnabled(id)&&reply.stats!==area.showStats)setStats(id,reply.stats);
+    if(captured!==!!reply?.captured||reply?.dock){
+     captured=!!reply?.captured;
+     if(captured)expanded=false;
+     else if(reply?.dock)expanded=!expanded;
+     paintDock();schedule();
+    }
+   }
    const endedWithoutWindow=endingSession===id&&!reply?.attached&&
     !transition&&workspaceState?.projectionMoonlight?.networkId!==id;
    if (area && (reply?.ended||endedWithoutWindow) && id===sessionId()) {
     // Replace the ending UI underneath the frozen window before closing it.
+    handoff(id,reply);
     endedSession=id;
+    presentedSession='';
     endingSession='';
     render();
     const cover=$('projection-cover');
@@ -240,7 +411,7 @@ const projectionMode = (() => {
     await window.conwuProjectionSurface(null, true);
     fullscreen=false;
     surfacePlaced=false;
-    if(!busy)void refresh();
+    catchUp(id,true);
     return null;
    }
    if(area&&reply?.stopping&&id===sessionId()&&!endingSession){
@@ -266,6 +437,7 @@ const projectionMode = (() => {
  }
 
  async function toggleFullscreen() {
+  if(phase()!=='playing')return;
   await sync(!fullscreen);
  }
 
@@ -273,7 +445,8 @@ const projectionMode = (() => {
   if (!desktop) return;
   const projection = page === 'projection';
   const label = projection ? '切换到 ConWU 组网' : '切换到 Projection 远控';
-  switcher.closest('.sidebar').dataset.mode = projection ? 'projection' : 'network';
+  sidebar.dataset.mode=projection?'projection':'network';
+  document.body.classList.toggle('projection-mode',projection);
   switcher.setAttribute('aria-label', label);
   switcher.setAttribute('aria-pressed', String(projection));
   switcher.title = label;
@@ -295,58 +468,73 @@ const projectionMode = (() => {
   for (const event of ['resize','scroll','focus','pageshow']) window.addEventListener(event,schedule,{passive:true});
   document.addEventListener('visibilitychange',()=>{if(document.hidden)void sync().catch(()=>{});else schedule();});
   new MutationObserver(schedule).observe(document.body, {subtree:true, attributes:true, attributeFilter:['open']});
-  window.addEventListener('keydown', event => {
-   if(page!=='projection'||phase()!=='playing'||document.querySelector('dialog[open]')||
-      !event.ctrlKey||!event.shiftKey||event.metaKey||event.repeat)return;
-   if(!event.altKey&&event.code==='KeyS'){
-    event.preventDefault();
-    void sync(null,true).catch(error=>notify(error.message));
-    return;
-   }
-   if(!event.altKey)return;
-   const action=event.code==='KeyX'?toggleFullscreen:event.code==='KeyQ'?()=>stopMoonlight(sessionId()):null;
-   if(!action)return;
+  handle.addEventListener('click',()=>setDock(!expanded));
+  document.addEventListener('transitionrun',followMotion);
+  document.addEventListener('transitionend',e=>{if(e.target===sidebar||e.target.tagName==='DIALOG')schedule();});
+  window.addEventListener('keydown',event=>{
+   if(page!=='projection'||phase()!=='playing'||document.querySelector('dialog[open]')||event.repeat||event.isComposing)return;
+   const action=projectionKeys.match(event);
+   if(action<0)return;
    event.preventDefault();
-   void action().catch(error=>notify(error.message));
+   const id=sessionId();
+   if(action===0){expanded=false;paintDock();void sync(null,true).catch(error=>notify(error.message));}
+   if(action===1)setDock(!expanded);
+   if(action===2)void toggleFullscreen().catch(error=>notify(error.message));
+   if(action===3)void stopMoonlight(id).catch(error=>notify(error.message));
+   if(action===4)setStats(id,!statsEnabled(id));
   });
   updateBrand();
  }
 
  function view(devices, ready) {
-  const active = sessionId();
-  const entries = devices.filter(n => n.status.networkDirect && n.status.projection && !n.status.networkRevoked && n.status.peers[0]?.deviceId);
-  const current = entries.find(n => n.id === active) || entries.find(n => n.id === selected) || entries[0];
-  const pending = current?.id===active ? phase() : 'idle';
-  selected = current?.id || '';
-  deviceList.innerHTML = entries.map(n => {
-   const peer = n.status.peers[0];
-   const name = peer.name || n.name;
-   const disabled = active && active !== n.id;
-   return `<button class="projection-peer" title="${esc(name)}" type="button" data-ui-action="projection-select-device" data-network="${esc(n.id)}" aria-pressed="${n.id === selected}" ${disabled?'disabled':''}>${icon('monitor')}<span><strong>${esc(name)}</strong><small>${online && peer.connected?'已直连':'等待直连'}</small></span></button>`;
+  const active=sessionId();
+  const entries=devices.filter(n=>n.status.networkDirect&&n.status.projection&&!n.status.networkRevoked&&n.status.peers[0]?.deviceId);
+  const current=entries.find(n=>n.id===active)||entries.find(n=>n.id===selected)||entries[0];
+  const pending=current&&current.id===active?phase():'idle';
+  selected=current?.id||'';
+  $('projection-count').textContent=entries.length;
+  const cards=entries.map(n=>{
+   const peer=n.status.peers[0],p=n.status.projection;
+   const name=peer.name||n.name, id=esc(n.id), chosen=selected===n.id;
+   const playing=chosen&&pending==='playing', stopping=chosen&&pending==='stopping';
+   const state=playing?'串流中':stopping?'正在结束':chosen&&pending==='starting'?'正在连接':online&&peer.connected?'已直连':'未在线';
+   const enabled=online&&ready(p,peer)&&workspaceState?.projectionEmbedded;
+   const action=playing?'projection-moonlight-stop':desktop?'projection-moonlight':'projection-open-desktop';
+   const button=playing||stopping?'停止':'开始';
+   const canSend=liveTools(n)&&p.files;
+   return `<article class="projection-peer${chosen?' chosen':''}">
+    <div class="peer-row">
+     <button class="peer-choose" title="${esc(name)}" type="button" data-ui-action="projection-select-device" data-network="${id}" aria-pressed="${chosen}" ${active&&active!==n.id?'disabled':''}>
+      ${icon('monitor')}<span><strong>${esc(name)}</strong><span class="peer-status"><i class="dot ${online&&peer.connected?'good':''}"></i>${state}</span></span>
+     </button>
+     ${chosen?`<button type="button" class="projection-session ${playing||stopping?'stop':'start'}" data-ui-action="${action}" data-network="${id}" ${playing||!active&&enabled?'':'disabled'} title="${button}串流">${icon(playing||stopping?'stop':'start')}${button}</button>`:''}
+    </div>
+    ${chosen?`<div class="projection-actions">
+     <button type="button" data-ui-action="projection-settings" data-network="${id}">${icon('settings')}设置</button>
+     <button type="button" data-ready="${canSend}" data-ui-action="projection-file-browser" data-network="${id}" ${canSend?'':'disabled'}>${icon('folder')}文件互传</button>
+     ${playing?`<button type="button" data-ui-action="projection-fullscreen" title="${projectionKeys.hint(2)}">${icon('expand')}全屏</button>`:''}
+    </div>`:''}
+   </article>`;
   }).join('');
-  const p = current?.status.projection, peer = current?.status.peers[0];
-  const canPlay = online && ready(p, peer);
-  const canSend = !!(online && peer?.connected && p?.files && p?.authorized && p?.companionReady);
-  const offline = !!current && (!online || !peer?.connected);
-  const hint = offline ? '' : !workspaceState?.projectionEmbedded ? '当前安装缺少同窗播放组件' :
-    !current ? '在 ConWU 中配对设备后，即可开始串流' :
-    !p.authorized ? '在设置中允许远控' : canPlay ? '' : '等待对端 Projection 自动连接组件就绪';
-  const action = pending==='stopping'?'':!current ? mark : offline ? '<button class="btn primary" type="button" disabled>未在线</button>' :
-    pending==='idle'||pending==='starting' ? moonlightAction(selected,canPlay,pending) : '';
-  const playback = desktop && (pending==='playing'||pending==='stopping');
-  const toolbar = current || playback ? `<div class="projection-device-actions">
-     ${current?`<button class="btn compact" data-ui-action="projection-settings" data-network="${esc(selected)}">设置</button>
-     <button class="btn compact" data-ready="${canSend}" data-ui-action="projection-file-browser" data-network="${esc(selected)}" ${canSend?'':'disabled'}>文件互传</button>`:''}
-     <div class="projection-session-actions" ${playback?'':'inert aria-hidden="true"'}>
-      <button class="btn compact" data-ui-action="projection-fullscreen">全屏</button>
-      <button class="btn compact" data-ui-action="projection-moonlight-stop" data-network="${esc(selected)}">结束串流</button>
-     </div></div>` : '';
-  const hotkeys = playback ? `<p class="hint projection-hotkeys"><span><kbd>Ctrl+Alt+Shift+X</kbd> 切换全屏</span>
-     <span><kbd>Ctrl+Alt+Shift+Z</kbd> 释放或捕捉键鼠</span><span><kbd>Ctrl+Alt+Shift+Q</kbd> 结束串流</span>
-     <span><kbd>Ctrl+Shift+S</kbd> 开关性能统计</span></p>` : '';
-  return `<section class="projection-page" aria-labelledby="page-title"><header class="projection-header"><h1 id="page-title">${esc(peer?.name || current?.name || 'Projection')}</h1>${toolbar}</header>
-   <div class="projection-stage" id="projection-stage"><img id="projection-cover" class="projection-cover" alt="" hidden><div class="projection-placeholder">${action}${pending==='playing'||offline&&pending!=='stopping'?'':stageStatus(pending,hint)}</div></div>
-   ${hotkeys}
+  if(deviceList.dataset.signature!==cards){
+   const focused=deviceList.contains(document.activeElement)?document.activeElement.dataset:null;
+   const top=deviceList.scrollTop;
+   deviceList.innerHTML=cards;
+   deviceList.dataset.signature=cards;
+   if(focused)[...deviceList.querySelectorAll('button')].find(b=>b.dataset.uiAction===focused.uiAction&&b.dataset.network===focused.network)?.focus({preventScroll:true});
+   deviceList.scrollTop=top;
+  }
+  const hint=!current?'请先在 ConWU 中配对设备':!workspaceState?.projectionEmbedded?'当前安装缺少同窗播放组件':
+    !current.status.projection.authorized?'请在设置中允许远控':'';
+  const status=pending==='playing'?'':stageStatus(pending,hint);
+  // Keep the same image element through ordinary status refreshes and teardown.
+  const message=$('projection-message');
+  if(message){
+   if(message.dataset.status!==status){message.innerHTML=status;message.dataset.status=status;}
+   return null;
+  }
+  return `<section class="projection-page" aria-label="Projection">
+   <div class="projection-stage" id="projection-stage"><img id="projection-cover" class="projection-cover" alt="" hidden><div id="projection-message">${status}</div></div>
    <div class="projection-transfer" id="projection-transfer"></div></section>`;
  }
 
@@ -356,7 +544,12 @@ const projectionMode = (() => {
    throw Error('此安装需要更新支持内嵌播放的 Projection 组件。');
   }
   if(sessionId())return;
+  const target=device(id);
+  if(!connected(target)||target.status.peers[0].deviceId!==peer.deviceId)throw Error('设备已变化，请重新选择。');
+  endedSession='';
   selected = id;
+  const prior=covers.get(keyFor(target));
+  if(prior)prior.frozen=false;
   transition={id,phase:'starting'};
   enter();
   if (page === 'projection') render();
@@ -392,5 +585,5 @@ const projectionMode = (() => {
   render();
  }
 
- return {desktop, view, afterRender, updateBrand, updateCover, sessionId, phase, connectMoonlight, stopMoonlight, openDesktop, selectDevice, toggleFullscreen};
+ return {desktop, view, afterRender, updateBrand, updateCover, sessionId, phase, connectMoonlight, stopMoonlight, openDesktop, selectDevice, toggleFullscreen, statsEnabled, setStats};
 })();

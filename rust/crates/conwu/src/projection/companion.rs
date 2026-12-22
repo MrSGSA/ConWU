@@ -28,6 +28,7 @@ mod drop_target;
 mod files;
 pub(crate) use clipboard::Clipboard;
 pub(crate) use desktop::{FileSource, Files, inbox};
+pub(super) use desktop::known_folder;
 pub(crate) use files::{DroppedFiles, Job, Progress};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);

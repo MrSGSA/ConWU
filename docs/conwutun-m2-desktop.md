@@ -1,22 +1,22 @@
-# ConWU 1.6.4 · Conwutun 部署与双机实网验收
+# ConWU 1.6.4.1 · Conwutun 部署与双机实网验收
 
-[ConWU 1.6.4](https://github.com/MrSGSA/ConWU/releases/tag/v1.6.4) 已包含第四种承载 Conwutun。原有的 Phantun、Mimic 和纯 TCP 网络继续使用原配置。已有公共协调地址和 16 位直连码只用于原有流程。体验新承载时另建一条网络，在受信任的两端分别配置凭据。请勿覆盖日用安装的数据目录。
+[ConWU 1.6.4.1](https://github.com/MrSGSA/ConWU/releases/tag/v1.6.4.1) 已包含第四种承载 Conwutun。原有的 Phantun、Mimic 和纯 TCP 网络继续使用原配置。已有公共协调地址和 16 位直连码只用于原有流程。体验新承载时另建一条网络，在受信任的两端分别配置凭据。请勿覆盖日用安装的数据目录。
 
-协调模式请让两端和协调器使用同一份 1.6.4 发布清单。应用版本相同不能保证不同代的协调器能重算同一个计划。目录按 Owner 签名，增减观测地址、协议或端口时要重新签发并核对双方 Pin。保留旧版客户端、旧版协调器和与它们匹配的整套设置供回退。不要混用不同目录的成员文件，或为连接旧协调器关闭校验。
+协调模式请让两端和协调器使用同一份 1.6.4.1 发布清单。应用版本相同不能保证不同代的协调器能重算同一个计划。目录按 Owner 签名，增减观测地址、协议或端口时要重新签发并核对双方 Pin。保留旧版客户端、旧版协调器和与它们匹配的整套设置供回退。不要混用不同目录的成员文件，或为连接旧协调器关闭校验。
 
 ## 1. 解包与准备
 
 | 用途 | 发布附件 |
 |---|---|
-| Windows 桌面安装或升级 | `ConWU-1.6.4-x64.msi`，含托盘、桌面窗口、Projection 和后台。完整桌面压缩包为 `ConWU-1.6.4-windows-x64.zip` |
-| Linux 常规安装 | `ConWU-1.6.4-linux-x64.tar.gz`，含 `install.sh` 和 CLI |
-| Windows 前台命令 | `ConWU-1.6.4-conwutun-windows-x64.zip`，根目录 `ConWU.exe` 为控制台版，`app` 内为托盘、服务程序及驱动组件 |
-| Linux 独立测试 | `ConWU-1.6.4-conwutun-linux-x86_64.tar.gz`，静态 `conwu` 与两种辅助程序 |
-| Conwutun 自建协调器 | `ConWU-1.6.4-conwutun-coordinator-linux-x86_64.tar.gz`，静态协调器、签发模板、systemd 单元和安装脚本 |
+| Windows 桌面安装或升级 | `ConWU-1.6.4.1-x64.msi`，含托盘、桌面窗口、Projection 和后台。完整桌面压缩包为 `ConWU-1.6.4.1-windows-x64.zip` |
+| Linux 常规安装 | `ConWU-1.6.4.1-linux-x64.tar.gz`，含 `install.sh` 和 CLI |
+| Windows 前台命令 | `ConWU-1.6.4.1-conwutun-windows-x64.zip`，根目录 `ConWU.exe` 为控制台版，`app` 内为托盘、服务程序及驱动组件 |
+| Linux 独立测试 | `ConWU-1.6.4.1-conwutun-linux-x86_64.tar.gz`，静态 `conwu` 与两种辅助程序 |
+| Conwutun 自建协调器 | `ConWU-1.6.4.1-conwutun-coordinator-linux-x86_64.tar.gz`，静态协调器、签发模板、systemd 单元和安装脚本 |
 
 后面的前台命令以独立工具包为例。各个客户端包的 `config` 均含四份示例，协调器包另含签发模板。把示例复制到受限目录后再编辑，勿将真实密钥存入发行目录或源码仓库。
 
-从可信渠道获取 `SHA256SUMS.txt`，只核对已下载的文件。Linux 可在下载目录执行 `sha256sum --ignore-missing -c SHA256SUMS.txt`，解包后在包内执行 `sha256sum -c SHA256SUMS`。Windows 用 `Get-FileHash -Algorithm SHA256 .\ConWU-1.6.4-conwutun-windows-x64.zip` 与外层清单比对，解压后在独立工具包根目录执行以下命令。校验值可以检测副本变化，不能单独证明发布者身份。
+从可信渠道获取 `SHA256SUMS.txt`，只核对已下载的文件。Linux 可在下载目录执行 `sha256sum --ignore-missing -c SHA256SUMS.txt`，解包后在包内执行 `sha256sum -c SHA256SUMS`。Windows 用 `Get-FileHash -Algorithm SHA256 .\ConWU-1.6.4.1-conwutun-windows-x64.zip` 与外层清单比对，解压后在独立工具包根目录执行以下命令。校验值可以检测副本变化，不能单独证明发布者身份。
 
 ```powershell
 Get-Content .\SHA256SUMS -Encoding utf8 | ForEach-Object {
@@ -26,7 +26,7 @@ Get-Content .\SHA256SUMS -Encoding utf8 | ForEach-Object {
 .\ConWU.exe build-info
 ```
 
-确认 `version=1.6.4`、`production=true`、`labApi=false`、`conwutun=true`。默认 `d-fast`，内层点对点 MTU 1280，Sunshine 主机 `10.233.0.1`，Moonlight 客户端 `10.233.0.2`。事先核实这两个地址与路由空闲。物理网卡需能使用指定源 IP，双方时钟已同步。旧三承载的配置与配对方式保持原样。
+确认 `version=1.6.4.1`、`production=true`、`labApi=false`、`conwutun=true`。默认 `d-fast`，内层点对点 MTU 1280，Sunshine 主机 `10.233.0.1`，Moonlight 客户端 `10.233.0.2`。事先核实这两个地址与路由空闲。物理网卡需能使用指定源 IP，双方时钟已同步。旧三承载的配置与配对方式保持原样。
 
 ## 2. 自建协调器与两组观测端点
 
@@ -107,7 +107,7 @@ $env:CONWUTUN_DRIVER_START = '1'
 | `pre_punch` | 双方同时设为 `true`，CLI 使用 `--rounds pre-punch`。与 `background` 互斥。双随机且至少一端为 R512 至 R2048 时，每侧每轮最多 112 个候选，间隔至少 41 ms，轮间冷却 130 秒并重新取样、签名，最多六轮。其他拓扑执行普通交互计划。已通过双向认证的空闲连接约每 10 秒发送加密保活，起流复用原套接字和网卡。冷却时可用 Ctrl+C 取消 |
 | `natExitHops` | 可选手工提示，范围 2 至 5。自动测量只对签名 UDP 观测点做 1 至 8 跳二分。`udp.arrival_ttl` 是成功抵达观察器的最小实测 TTL，受丢包影响。沿途有普通路由时仅能作为最后一次地址转换位置的上界 |
 
-`nat-probe` 不申请租约，也不会对成员发候选。查看 `tcp_available`、`motion.rateMilli`（除以 1000 得到每秒额外分配次数，再乘以 `motion.step` 得到端口号漂移速率）、`motion.sigmaMilli`（千分之一次分配）及 `udp.mapping`、`udp.filtering`。UDP 回测按换 IP 和换端口的签名返回区分 Eif、Adf、Apdf，控制回执缺失时为 Unknown。丢包也可表现为更严格的过滤。TCP 和 UDP 的映射与过滤不可互推。协调器与两端应同时升级到 1.6.4，再签发带 UDP 权限的新目录。原有只含 TCP 的有效目录不自动获得新权限。
+`nat-probe` 不申请租约，也不会对成员发候选。查看 `tcp_available`、`motion.rateMilli`（除以 1000 得到每秒额外分配次数，再乘以 `motion.step` 得到端口号漂移速率）、`motion.sigmaMilli`（千分之一次分配）及 `udp.mapping`、`udp.filtering`。UDP 回测按换 IP 和换端口的签名返回区分 Eif、Adf、Apdf，控制回执缺失时为 Unknown。丢包也可表现为更严格的过滤。TCP 和 UDP 的映射与过滤不可互推。协调器与两端应同时升级到 1.6.4.1，再签发带 UDP 权限的新目录。原有只含 TCP 的有效目录不自动获得新权限。
 
 TCP 单目标步进、块内回绕或短移动窗预测失败时，交互档允许一次 `RESAMPLE`。短移动窗每侧每轮至多 13 个候选，两轮合计至多 26 个。随机块和出口池不能快速重试。双方取消旧 H 后各自重新完成六点观测，后续只有新的签名计划能够发包。若结果变成离散分配，`DECLINED` 表示安全停止。不要手填旧端口重试。
 
@@ -138,6 +138,21 @@ sudo ./conwu nat-connect --coordinator "$BASE" --member "config/ct-$ROLE.json" \
 无需部署协调器。在任一测试机离线执行一次 `./conwu conwutun keygen`，把输出的 64 个十六进制字符通过安全渠道交给另一端。两端保存为同一内容的 `config/ct-pair.key`，只允许运行账户读取。Linux 可用 `(umask 077; ./conwu conwutun keygen > config/ct-pair.key)`。Windows 请用 `.\ConWU.exe conwutun keygen | Set-Content -Encoding ascii .\config\ct-pair.key`。
 
 分别复制 `direct-client.example.json` 和 `direct-server.example.json` 为本机的 `config/stream.json`，将 `local` 和 `peer` 改为互为镜像的私网 IPv4 或 `[IPv6]:端口`。双方先选相同档位，按第 3 节启动，服务端先行。示例使用 30400，Sunshine 端还要允许对端访问 TCP 30401。D 档使用 TCP 格式媒体，UDP 档使用 UDP 30400，T-Dual 使用 TCP 30400 和 30401 两条独立通道。手选 UDP 和 T-Dual 仅供固定端点直连。协调模式可在 D 档内使用独立签发的 UDP 路径。
+
+### 桌面网络设置
+
+在「创建网络」的网络设置中选择 Conwutun，然后在协议下方选择「自主打洞」或「只使用已有入口」。左侧「Conwutun 模式」提供快速和隐蔽。两端选择相同模式。角色、虚拟 IP、收发端口和凭据均从已授权配置读取。已有配置继续复用原绑定。
+
+新设备由管理员在**后台的数据目录**放置本机模板与凭据。模板使用本节和第 3 节写好的完整 `stream.json`，文件名按下表选择。Windows 安装版的数据目录通常为 `%ProgramData%\ConWU`。文件仅向后台运行账户和管理员开放，不要把密钥放在网站或共享目录中。
+
+| 连接策略 | 本机模板名 | 本机凭据 | 界面可核对的内容 |
+| --- | --- | --- | --- |
+| 自主打洞 | `ct-coordinator.json` | 本机的 `ct-client.json` 或 `ct-server.json` | 协调服务器 HTTPS 地址及已签名 TCP 观测点 |
+| 只使用已有入口 | `ct-direct.json` | `ct-pair.key` | 本机 IP 与端口 |
+
+可留空让后台自动匹配。手填内容必须和本机授权一致。缺少授权时可以保存草稿，无法发起连接。角色文件不能代替独立核对过的 Owner Pin。旧承载的直连码不能用于此流程。
+
+通过新版桌面表单创建的网络只使用 TCP 承载，协调时也不申请 UDP 媒体映射或发起 UDP 观测。独立工具可使用 `nat-connect --tcp-only` 选择同样的限制。本手册中的 UDP 画像、自动回退及双通道说明适用于保留这些功能的独立配置。桌面模板中的 `pre_punch` 与 `autoMap` 仍需管理员明确开启，界面不会替用户启用。
 
 ### 独立后台管理
 

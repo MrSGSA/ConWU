@@ -41,7 +41,7 @@ pub fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Vec<OsStrin
         .map(str::to_owned)
     {
         ensure!(
-            ["snapshot", "configure", "rollback", "commit", "ready"].contains(&action.as_str()),
+            ["snapshot", "configure", "rollback", "commit", "ready", "remove-projection-host"].contains(&action.as_str()),
             "未知安装操作"
         );
         args.splice(1..2, ["msi".into(), action.into()]);
