@@ -1,6 +1,6 @@
 # ConWU
 
-> **M1 桌面集成分支**在 1.6.3 基础上增加第四种承载 `conwutun`。使用独立凭据、固定虚拟网卡和可选的自建观测服务。请按 [M1 部署与双机实网验收手册](docs/conwutun-m1-desktop.md)使用本地便携包。下方的发行链接、安装说明与直连码流程适用于原有承载。
+> **M2 零中继直连分支**扩展了 M1 的第四种承载 `conwutun`。自建协调器负责签名信令与 TCP、UDP 独立观测，媒体由两端直送。本地便携包 `1.6.3-M2` 的配置见 [M2 部署与双机实网验收手册](docs/conwutun-m2-desktop.md)，适用拓扑和实测限制见 [CT-001](docs/rfcs/conwutun-protocol-design.md)。下方的发行链接、安装说明与直连码流程适用于原有承载。
 
 1.6.3 改进了 Phantun、Mimic 和纯 TCP 的双机直连、断线恢复与切网。Windows 的 Projection 集成同窗串流、键鼠操作、双向文件互传和文本剪贴板同步。
 

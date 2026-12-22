@@ -41,6 +41,16 @@ TEST
 
 第二次在 `cargo test` 后加 `--release`。不要修改凭据权限检查，也无需改动 WSL 全局配置。
 
+### READY 截止时刻与重复批准
+
+用以下命令单独复核提案起跑前后的签名处理。两份 Offer 通过真实回环 TLS 进入协调器。随后用同一实例的请求入口重放独立生成的签名请求，只指定接收时刻。这样可以将拒绝原因与调试构建的签名用时分开。未修改服务时钟或放宽提案期限。
+
+```text
+cargo test --manifest-path rust/Cargo.toml --locked --offline -p conwutun --lib -j1 -- --test-threads=1 --exact coord::tests::tampered_plan_ready_lifetime_and_two_member_signatures coord::tests::a_second_signature_at_the_exact_start_cannot_revive_a_proposal
+```
+
+从起跑前 5 微秒到起跑前 2 微秒，依次验证过短的批准期限返回 410（readiness）、错用另一成员批准返回 401（approval）、合法第一票保持 PROPOSED、同一成员的第二票返回 409（already_decided）。另一成员的有效批准若在起跑前 1 微秒到达则进入 ARMED，若恰好在起跑时到达则返回 410（expired）。独立的回环双端签名用例和隔离网络交接仍使用真实传输和时钟。
+
 ## Windows
 
 在 PowerShell 中把 `$M2` 设为本次构建的独立产物目录。用 `--features production,local-install,desktop-cli` 构建的控制台版放在 `win-target/console/conwu.exe`，不带 `desktop-cli` 的同版托盘程序保留在 `win-target/release`。验证过滤器时可将本进程环境变量 `CT1_WINDIVERT_DLL` 指向官方 2.2.2-A x64 DLL 的绝对路径。该项校验摘要并调用离线过滤器编译接口，不打开设备。另将 `CT1_WINTUN_DLL` 指向官方 Wintun 0.14.1 的 x64 DLL。对应的显式测试会校验并加载 DLL，使用内存回调核对部分初始化、收发槽和先会话后适配器的释放顺序，不调用真实网卡接口。等待句柄使用回环 UDP 套接字，重复收包、关闭并立即重新绑定。
@@ -53,6 +63,23 @@ python -B rust/lab/conwutun/windows_smoke.py --exe "$M2/win-target/console/conwu
 
 需要 Python 3、Playwright、Edge。用控制台版驱动同版本托盘程序的无托盘内存后台。脚本只连接本次随机实例的回环面板和命名管道，核验后台 PID，检查三种旧配置、四档新表单、协调模式预打洞与临时映射保存后重读、三个无网卡探测任务、慢连接下的并发状态和停止授权。另用 64 个只写部分请求头的本机客户端占满管道，要求新状态请求在 2 秒退避窗口内恢复。测试数据目录含一次性凭据，仅供本地排错，核对后清除。真机 Wintun 与 WinDivert 的跨网验收另见[双机手册](../../../docs/conwutun-m2-desktop.md)。
 
+### 其他桌面与 Python 回归
+
+原有页面、托盘和多网络界面测试使用同版本的独立内存后台。进程按随机验证实例、临时数据目录及 PID 分开，停止前还要确认回环控制面。托盘重建测试只向本次进程自己的窗口发送重建通知，不重启 Explorer。可选的 Windows 桌面壳是独立工作区，对 `rust/desktop/Cargo.toml` 另做开发和 Release 检查、严格 Clippy、单线程测试及 Release 构建。该独立壳不随本次便携包交付。
+
+本机对独立桌面创建 WebView2 返回 `0x80070578`。为隔离输入，另从同一份源码复制独立壳、窗口租约模块、图标和清单至本轮专用临时目录。仅给测试副本的窗口构造器加 `.visible(false).focused(false).skip_taskbar(true)`，在副本的 Cargo 清单为原 `src/main.rs` 另取 `conwu-hidden-check` 二进制名，锁文件不变。把 `rust/test-web-presentation.py` 的 `--app` 指向正式托盘程序，`--desktop-input` 指向该隐藏构建，并仅为该测试进程设置 `CONWU_TEST_HIDDEN_DESKTOP=1`。该变量要求窗口已隐藏，本身不会隐藏窗口。逐次核对 PID 和子窗口后向目标窗口发送输入消息，验证 19 次点击与主进程正常退出。脚本不移动系统光标。这个结果不覆盖可见桌面、焦点获取或真实鼠标操作。
+
+```powershell
+$env:CONWU_UI_EXECUTABLE = "$M2/win-target/release/conwu.exe"
+python -B -X utf8 rust/ui-smoke.py
+python -B -X utf8 rust/test-web-presentation.py --app $env:CONWU_UI_EXECUTABLE
+python -B -X utf8 rust/test-tray-recovery.py --app $env:CONWU_UI_EXECUTABLE
+python -B -X utf8 rust/lab/conwutun/test_matrix.py -v
+python -B -X utf8 -m unittest discover -s tests -p test_entry_registry.py -v
+```
+
+在 Linux 的无默认路由匿名命名空间内也可执行后两条并复算各组先验。旧 Registry 的 HTTP 兼容脚本需要单独提供用户授权的历史应用快照。使用本地契约替身时应单列结果，不能将其记为对实际部署快照的验证。由测试显式跳过的公开 PKARR 写入需要公网，不纳入隔离回归。其余仅依赖已准备好本地输入的忽略项，可在两种构建模式中追加测试参数 `--ignored --skip public_gateway_fallback_and_checkpoint_reopen --test-threads=1` 单独运行。
+
 ## Linux
 
 使用支持匿名网络命名空间的独立 Linux 或 WSL2，需 Python 3.12 以上、iproute2、nftables、TUN、conntrack 计数以及创建命名空间和原始套接字的权限。请设置 `M2` 为该系统内同一产物根目录的绝对路径。用静态目标与 `--features production,local-install` 构建整个工作区，另编译 `transport/phantun` 的两个 helper。
@@ -63,7 +90,7 @@ python3 -B rust/verify-linux-static.py "$bin/conwu" "$bin/conwutun-coordinator" 
 sudo python3 -B rust/lab/conwutun/smoke.py --bin "$bin" --output "$M2/evidence/linux-final"
 ```
 
-输出必须是新目录。末尾可追加单个用例名，例如 `desktop`。不传用例名则执行全套。
+输出必须是新目录。末尾可追加单个用例名，例如 `desktop`。不传用例名则执行全套。`desktop` 通过本机 CLI 访问两个隔离后台。每端状态查询至少相隔 200 ms，给操作提交和 CLI 内部查询留出本地面板请求预算。不要在同一后台上另加高频轮询。
 
 | 用例 | 验证 |
 |---|---|
@@ -191,6 +218,29 @@ cargo build --manifest-path transport/phantun/Cargo.toml --workspace --release -
 python -B rust/package-conwutun.py --artifacts "$M2" --dependency-root "$DependencyRoot" --distro "$Distro"
 ```
 
+## 双端高负载的建表前保护
+
+`moving-25`、`moving-50`、`moving-race` 与 `moving-closed` 同时有两端背景分配。每个隔离网关保留原有 64 次/秒、突发 64 的分配限速。在连接跟踪之前，按发往实验对端的 SYN 逐包计数，含重传在内最多放行 248 个，其余在建表前丢弃。留给竞争源最多 6 个同时在途请求，再留 2 个位置给控制连接。该分配依据是两端取得六点回执后才可能发出候选。独立记录防火墙收到的首包、放行数、丢弃数、转换后计数和全网关 TCP `UNREPLIED` 采样。未完成首个交互的连接不能用累计分配数代替。这里的限额只对一次性实验网关生效，不要求用户修改路由器。
+
+每端每秒 50 次是竞争源计划速率。背景流和连续 17 ms 候选持续叠加时，理想总速率近 109 次/秒，约 1.43 秒就能耗尽初始的 64 个令牌。实验用连接分配计数估算剩余量。低于 32 时，或历史待回复峰值达到 216 时，暂停背景新建连接。每次放行许可最多 200 ms，过期后跳过，不在恢复时补发。保留原候选节拍与网关硬限制。用 `loads[].offered`、`paused`、`offered_hz` 和 `actual_hz` 核验整个观测期间的计划量与实际量。两臂采用相同保护策略，实际速率可能不同。发生拦截时应单列受影响试次，即使另一臂成功，也不能直接据此推算同负载下预测算法的增益。详见[发布对照](../../../docs/rfcs/conwutun-protocol-design.md)。
+
+## 独立复核　双端连续背景与相同建表限制
+
+上一组在网关压力大时暂停背景连接。要分离这个干扰因素，另设 `moving-equal`，额外种子 7300–7347，采用同一套 M1、M2，限制两端网关各放行前 56 个对端 SYN。保留每秒 64 次、突发 64 的硬限制。背景发生器无暂停许可或跟随候选调整速率的逻辑，双端各计划每 20 ms 发起一次，最多 300 次。上限施加在实验网关，程序在未获回应时仍可能用满自身的发送预算。不能以此推断 256 个请求全部通过时的反事实结果。
+
+先运行 `continuous.py` 核对离线模型。最小间隔为 17 ms 与 20 ms。假设一个闭区间内另有最多 16 次控制或观测分配，长度 t 毫秒的窗口内总需求按 `16 + min(q, 1+floor(t/17)) + 1+floor(t/20)` 估计。计算相对于 `64+0.064t` 的最小余量，在 8 的倍数中选择至少留 4 个令牌的最大 q。模型用于确定起始限制，实测还必须检查限速丢包和转换计数。终点是稳定完成交接与回显。两个版本逐端实际背景速率的中位数都要在 45 至 50.01 次/秒内，中位数之差不超过 1，且所有记录均未暂停。每对按种子比较，预先要求净增至少 8 对、双侧精确符号检验 p<0.05。单独报告受 56 个位置约束的次数。
+
+```sh
+python3 -B "$lab/continuous.py"
+mkdir -p "$out/continuous"
+# 每批 8 对。逐批确认空闲后将 first 依次设为 7300、7308、7316、7324、7332、7340
+first=7300
+python3 -B "$lab/matrix.py" --bin "$bin" --m1 "$BASELINE" --trials 8 --seed "$first" \
+  --output "$out/continuous/continuous-$first" moving-equal
+# 收齐后执行
+python3 -B "$lab/continuous.py" --audit "$out/continuous"
+```
+
 ## 补充配对实验　重复起流与空闲失联
 
 本项独立于四张固定分母表。先不带参数运行 `sustain.py` 输出假设。两臂使用同一份正式 M2。普通模式每 100 ms 发起心跳、8 秒未收到有效回声判失联。开启预打洞的空闲路径每 10 秒发起心跳，到下次检查时若已连续 35 秒没有有效回声则结束本次会话。模型按每个心跳时钟点检查，假设回程时延为 40 ms。它描述传输循环的停留或退出，不依赖会话持有者重新发起协商。
@@ -227,6 +277,12 @@ python3 -B "$lab/matrix.py" --prior-m2 "$bin240" --bin "$bin249" \
 # 完成全部固定批次后
 python3 -B "$lab/compact.py" --audit "$out/compact"
 ```
+
+### 业务回显与中断留证
+
+客户侧业务套接字使用隧道内地址。选择临时端口后、首次发包前，检查它至少为 1024 且避开两个受保护的管理端口 47990 和 48290。若内核分配了受保护端口，暂时持有该套接字，最多再申请两次。已发送的回显超时不会自动重试。失败时区分没有建立通道、通道瞬态关闭、已就绪但回显未完成三种情况。后者在 `opening.json` 留下打开阶段的计数，不能当作完整的 `result.json`。
+
+`compact.py --audit` 要求每个固定单元都有完整记录。若另有因夹具中断而缺少计数的首次执行，应按原始日志另核算首次交接率，将未完成回显的单元计为失败，不能用补测覆盖首次结论或推算缺失的网关数值。本次种子 7049 的确切统计方法和两种结果见 [CT-001 第 10.7 节](../../../docs/rfcs/conwutun-protocol-design.md)。
 
 ## 大块低频路径在协调器退出后的复用
 

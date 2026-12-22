@@ -6,11 +6,11 @@ ConWU 自有核心、后台、配置存储、配对、发现、系统管理和�
 
 XDP C++ API 适配层、Wintun、WinDivert 和 Microsoft XDP 保留各自实现与许可。Windows Mimic 默认使用 WinDivert 和用户态 Rust 协议处理；XDP 保留为显式开发选项，启动失败会回退 WinDivert。协议栈仍在用户态。
 
-## M1 桌面集成
+## M2 桌面集成
 
-[部署手册](../docs/conwutun-m1-desktop.md)和 [CT-001](../docs/rfcs/conwutun-protocol-design.md) 对应独立的 1.6.3-M1 桌面包。`conwu` 复用设置、控制通道和 WebUI，`conwutun` 负责协议、计划、签名认证、调度与 `conwutun-coordinator`，`conwutun-platform` 在驱动入口复核许可并持有平台资源。旧设置没有 `conwutun` 字段时无需迁移。
+[部署手册](../docs/conwutun-m2-desktop.md)和 [CT-001](../docs/rfcs/conwutun-protocol-design.md) 对应独立的 1.6.3-M2 桌面包。`conwu` 复用设置、控制通道和 WebUI，`conwutun` 负责协议、计划、签名认证、调度与 `conwutun-coordinator`，`conwutun-platform` 在驱动入口复核许可并持有平台资源。旧设置没有 `conwutun` 字段时无需迁移。
 
-在 `rust/` 下执行 `cargo test --locked --workspace` 和 `cargo clippy --locked --workspace --all-targets -- -D warnings`，Release 同样加 `--release`。桌面生产构建使用 `--features production,local-install`，Windows 控制台版另加 `desktop-cli`。专用测试机的无驱动 Windows 检查和 Linux 隔离 TUN 检查见 [lab/conwutun](lab/conwutun)。在干净提交上用 `python -B package-conwutun.py --help` 查看独立 M1 打包入口。构建和发包均无需停止已有实例。
+在 `rust/` 下执行 `cargo test --locked --workspace` 和 `cargo clippy --locked --workspace --all-targets -- -D warnings`，Release 同样加 `--release`。桌面生产构建使用 `--features production,local-install`，Windows 控制台版另加 `desktop-cli`。专用测试机的无驱动 Windows 检查和 Linux 隔离 TUN 检查见 [lab/conwutun](lab/conwutun)。在干净提交上用 `python -B package-conwutun.py --help` 查看独立 M2 打包入口。构建和发包均无需停止已有实例。
 
 ## 构建身份
 

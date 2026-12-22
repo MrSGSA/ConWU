@@ -1,4 +1,4 @@
-"""Create self-contained M1 portable bundles. No installer, upload or service action."""
+"""Create self-contained M2 portable bundles. No installer, upload or service action."""
 
 import argparse
 import gzip
@@ -17,7 +17,8 @@ from package import ROOT, dependencies, encode, read, sources, zipped
 
 DEPLOY = ROOT / "rust/deploy/conwutun"
 VERSION = read(ROOT / "rust/release-version.txt").decode("ascii").strip()
-PREFIX = "ConWU-" + VERSION + "-M1"
+RELEASE = VERSION + "-M2"
+PREFIX = "ConWU-" + RELEASE
 TARGET = "x86_64-unknown-linux-musl"
 GUID = "{AD076018-A9B8-47F5-B098-97479A363416}"
 DLLS = {
@@ -256,7 +257,9 @@ def clients(args, linux, windows):
             data = read(helper)
             if suffix:
                 pe = struct.unpack_from("<I", data, 0x3C)[0]
-                require(data[pe : pe + 6] == b"PE\0\0\x64\x86", f"non-x64 helper {helper}")
+                require(
+                    data[pe : pe + 6] == b"PE\0\0\x64\x86", f"non-x64 helper {helper}"
+                )
             bundle[path + name + suffix] = data, 0o755
         for name in ("client", "server", "direct-client", "direct-server"):
             filename = name + ".example.json"
@@ -305,7 +308,7 @@ def main():
     archive = zipped(source_files)
     verify_archive(archive, source_files, True)
     shared = {
-        "README.md": (read(ROOT / "docs/conwutun-m1-desktop.md"), 0o644),
+        "README.md": (read(ROOT / "docs/conwutun-m2-desktop.md"), 0o644),
         "source/" + PREFIX + "-source.zip": (archive, 0o644),
         "licenses/LICENSE": (read(ROOT / "LICENSE"), 0o644),
     }
@@ -356,22 +359,38 @@ def main():
         coordinator[name] = read(DEPLOY / name), (
             0o755 if name.endswith(".sh") else 0o644
         )
-    index = {"source": source, "version": VERSION, "stage": "M1", "packages": {}}
+    index = {
+        "source": source,
+        "version": RELEASE,
+        "applicationVersion": VERSION,
+        "stage": "M2",
+        "sourceSha256": digest(archive),
+        "templates": {},
+        "packages": {},
+    }
     bundles = {
         "windows-x64": windows,
         "linux-x86_64": linux,
         "coordinator-linux-x86_64": coordinator,
     }
     outputs = {"README.md": shared["README.md"]}
+    for tpl in sorted(DEPLOY.glob("*.example.json")):
+        data = read(tpl)
+        json.loads(data)
+        key = "config/" + tpl.name
+        check_name(key)
+        outputs[key] = data, 0o644
+        index["templates"][key] = {"sha256": digest(data), "bytes": len(data)}
     for name, bundle in bundles.items():
         win = name == "windows-x64"
         archive_name = PREFIX + "-" + name + (".zip" if win else ".tar.gz")
-        bundle["M1.json"] = (
+        bundle["M2.json"] = (
             encode(
                 {
                     "commit": source,
                     "target": name,
-                    "version": VERSION,
+                    "version": RELEASE,
+                    "applicationVersion": VERSION,
                     "sourceSha256": digest(archive),
                 }
             ),
@@ -388,6 +407,11 @@ def main():
             "bytes": len(payload),
             "sha256": digest(payload),
             "files": len(bundle),
+            "binaries": {
+                path: {"sha256": digest(data), "bytes": len(data)}
+                for path, (data, _) in sorted(bundle.items())
+                if path.endswith(".exe") or data.startswith(b"\x7fELF")
+            },
         }
         print(archive_name, len(bundle), digest(payload), flush=True)
     outputs["manifest.json"] = encode(index), 0o644
