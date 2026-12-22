@@ -235,9 +235,23 @@ def browser_smoke(control):
             and field("ctMapping").input_value() == "off",
             "unexpected automatic mapping or background traffic",
         )
-        field("ctRounds").select_option("pre-punch")
+
+        # Exercise the actual save path. The form helpers are private to
+        # the presentation closure, while settingsDto is the editor entry.
+        def connection():
+            return page.evaluate("() => settingsDto().conwutun.connection")
+
+        for strategy in ("interactive", "background", "pre-punch"):
+            field("ctRounds").select_option(strategy)
+            draft = connection()
+            require(
+                draft["pre_punch"] is (strategy == "pre-punch")
+                and draft["background"] is (strategy == "background")
+                and draft["autoMap"] is False,
+                "round policy changed or gateway opted in implicitly",
+            )
         field("ctMapping").select_option("auto")
-        saved = page.evaluate("() => ctSettings(drafts.network).conwutun.connection")
+        saved = connection()
         require(
             saved["pre_punch"] and not saved["background"] and saved["autoMap"],
             "M2 settings",
@@ -275,7 +289,11 @@ def browser_smoke(control):
         )
         field("ctMode").select_option("direct")
         require(
-            not field("ctRounds").count() and not field("ctMapping").count(),
+            not field("ctRounds").count()
+            and not field("ctMapping").count()
+            and {"pre_punch", "prePunch", "background", "autoMap"}.isdisjoint(
+                connection()
+            ),
             "direct settings leaked",
         )
         field("ctPeer").fill("192.0.2.1:30400")

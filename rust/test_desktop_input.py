@@ -113,7 +113,28 @@ def exercise(shell, original, data):
     desktop = subprocess.Popen([str(shell), '--panel', '--desktop-only'], stdin=subprocess.PIPE,
                                env=env, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     user = ct.windll.user32
+    user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.FindWindowW.restype = wintypes.HWND
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ct.POINTER(wintypes.DWORD)]
+    user.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ct.c_int]
+    user.MapWindowPoints.argtypes = [wintypes.HWND, wintypes.HWND, ct.POINTER(wintypes.POINT), wintypes.UINT]
+    user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    require_hidden = os.environ.get('CONWU_TEST_HIDDEN_DESKTOP') == '1'
     hwnd = None
+
+    def owns_window():
+        pid = wintypes.DWORD()
+        return (hwnd and desktop.poll() is None and user.GetWindowThreadProcessId(hwnd, ct.byref(pid))
+                and pid.value == desktop.pid)
+
+    def verify_window():
+        if not owns_window():
+            raise RuntimeError('test window does not belong to this desktop child')
+        if require_hidden and user.IsWindowVisible(hwnd):
+            raise RuntimeError('test window is visible')
+
     try:
         desktop.stdin.write(f'http://127.0.0.1:{port}/#{secrets.token_hex(32).upper()}'.encode())
         desktop.stdin.close()
@@ -123,6 +144,7 @@ def exercise(shell, original, data):
             assert desktop.poll() is None, 'isolated desktop shell exited'
             time.sleep(.1)
         assert hwnd, 'isolated desktop window not found'
+        verify_window()
         user.ChildWindowFromPointEx.argtypes = [wintypes.HWND, wintypes.POINT, wintypes.UINT]
         user.ChildWindowFromPointEx.restype = wintypes.HWND
         user.SetThreadDpiAwarenessContext.argtypes = [wintypes.HANDLE]
@@ -152,16 +174,22 @@ def exercise(shell, original, data):
                 user.GetClassNameW(target, name, 128)
                 assert name.value.startswith('Chrome_'), ('native hit intercepted', name.value, selector)
                 pos = (pt.y << 16) | (pt.x & 0xffff)
-                user.PostMessageW(target, 0x200, 0, pos)
-                user.PostMessageW(target, 0x201, 1, pos)
-                user.PostMessageW(target, 0x202, 0, pos)
+                for message, state in ((0x200, 0), (0x201, 1), (0x202, 0)):
+                    verify_window()
+                    if not user.IsChild(hwnd, target):
+                        raise RuntimeError('native input target changed')
+                    if not user.PostMessageW(target, message, state, pos):
+                        raise ct.WinError()
                 steps += 1
             assert steps == 19
+            verify_window()
+            if require_hidden:
+                print('Hidden WebView2 and owning PID verified for all 19 clicks', flush=True)
             print('Native WebView2 mouse hit, press across refresh, invitation and mode switching passed', flush=True)
         finally:
             user.SetThreadDpiAwarenessContext(prior_dpi)
     finally:
-        if hwnd:
+        if owns_window():
             user.PostMessageW(hwnd, 0x10, 0, 0)
         try:
             desktop.wait(timeout=4)
@@ -170,3 +198,4 @@ def exercise(shell, original, data):
             desktop.wait(timeout=6)
         server.shutdown()
         server.server_close()
+    assert desktop.returncode == 0, 'desktop did not exit cleanly'

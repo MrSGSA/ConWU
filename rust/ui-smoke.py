@@ -5,18 +5,22 @@ import socket
 import subprocess
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-os.environ['TEMP'] = os.environ['TMP'] = str(root / 'out/tmp')
+temporary = root / 'out/tmp'
+temporary.mkdir(parents=True, exist_ok=True)
+os.environ['TEMP'] = os.environ['TMP'] = str(temporary)
 from playwright.sync_api import sync_playwright
 
 data = root / 'out/lab' / ('ui-' + uuid.uuid4().hex)
 executable = Path(os.environ.get('CONWU_UI_EXECUTABLE', str(root / 'out/rust-target/debug/conwu.exe'))).resolve()
 build_info = json.loads(subprocess.check_output([str(executable), 'build-info'], text=True, encoding='utf-8'))
 assert not build_info['labApi'], 'UI acceptance must use a deliverable build without lab commands'
-process = subprocess.Popen([str(executable), 'run', '--data', str(data), '--memory', '--no-open', '--no-tray'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+process = subprocess.Popen([str(executable), '--validation-instance', uuid.uuid4().hex,
+    'run', '--data', str(data), '--memory', '--no-open', '--no-tray'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 control = None
 errors = []
 def request(path, body):
@@ -29,7 +33,14 @@ def port():
 try:
     for _ in range(200):
         if (data / 'panel.private.json').exists():
-            control = json.loads((data / 'panel.private.json').read_text(encoding='utf-8'))
+            candidate = json.loads((data / 'panel.private.json').read_text(encoding='utf-8'))
+            origin = urlsplit(candidate['origin'])
+            if (candidate['pid'] != process.pid or process.poll() is not None
+                    or origin.scheme != 'http' or origin.hostname != '127.0.0.1'
+                    or origin.netloc != f'127.0.0.1:{origin.port}'
+                    or not candidate['url'].startswith(candidate['origin'] + '/')):
+                raise RuntimeError('Unexpected test backend')
+            control = candidate
             break
         if process.poll() is not None:
             raise RuntimeError('isolated backend exited')
@@ -83,7 +94,7 @@ try:
     print(json.dumps({'embeddedUi': 'passed', 'independentNetworks': len(ids), 'javascriptErrors': len(errors),
                       'labApiEnabled': False, 'localInstallEnabled': build_info['localInstall'], 'production': build_info['production'], 'executable': str(executable)}, ensure_ascii=False))
 finally:
-    if control is not None:
+    if control is not None and process.poll() is None:
         try:
             request('/api/stop', {'secret': control['secret']})
         except Exception:
