@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tarfile
 import tomllib
 import zipfile
@@ -23,7 +24,7 @@ VERSION = tomllib.loads((ROOT / "rust/Cargo.toml").read_text(encoding="utf-8"))[
 OUTPUT = ROOT / "out/rust-experiment"
 SOURCE_INPUTS = ["rust", "transport", "third-party", "tests", "scripts", "src/ConWU.App/Assets",
                  "src/ConWU.Web/wwwroot", "installer", "packaging", ".cargo/config.toml",
-                 "CMakeLists.txt", "LICENSE", "README.md", "docs"]
+                 "CMakeLists.txt", "LICENSE", "README.md", "docs", ".gitattributes", ".gitignore"]
 LEGACY_SOURCE_INPUTS = ("rust/compat/", "tests/ConWU.MobileTests/", "scripts/Build-Android.ps1",
                         "scripts/Test-AndroidClient.py")
 PROJECTION_ASSETS = {
@@ -314,7 +315,7 @@ def main():
             raise ValueError("The conwu-raw helper must support only Mimic")
         files[component_prefix + basename] = (payload, 0o755)
     if args.platform == 'linux':
-        subprocess.run(['python', str(ROOT / 'rust/verify-linux-static.py'), str(app)] +
+        subprocess.run([sys.executable, str(ROOT / 'rust/verify-linux-static.py'), str(app)] +
             [str(native_dir / name) for name in ('conwu-raw', 'conwu-phantun')], check=True)
     if args.platform == "windows":
         dlls = {
@@ -348,6 +349,11 @@ def main():
     for item in (ROOT / "docs/licenses").iterdir():
         if item.is_file(): files["licenses/native/" + item.name] = (read(item), 0o644)
     files["README.md"] = (read(ROOT / "rust/README.md"), 0o644)
+    if args.production and info.get("conwutun"):
+        files["docs/conwutun-m2-desktop.md"] = (read(ROOT / "docs/conwutun-m2-desktop.md"), 0o644)
+        for role in ("client", "server", "direct-client", "direct-server"):
+            template = role + ".example.json"
+            files["config/" + template] = (read(ROOT / "rust/deploy/conwutun" / template), 0o644)
     for name in ("ARCHITECTURE.md", "VALIDATION.md"):
         files["docs/" + name] = (read(ROOT / "rust" / name), 0o644)
     for name in (() if args.production else ("app-test.log", "linux-test.log", "interop.log", "migration-test.log", "ui-smoke.log", "rust-ui-smoke.png",

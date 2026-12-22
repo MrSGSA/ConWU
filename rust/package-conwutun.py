@@ -17,8 +17,8 @@ from package import ROOT, dependencies, encode, read, sources, zipped
 
 DEPLOY = ROOT / "rust/deploy/conwutun"
 VERSION = read(ROOT / "rust/release-version.txt").decode("ascii").strip()
-RELEASE = VERSION + "-M2"
-PREFIX = "ConWU-" + RELEASE
+RELEASE = VERSION
+PREFIX = "ConWU-" + RELEASE + "-conwutun"
 TARGET = "x86_64-unknown-linux-musl"
 GUID = "{AD076018-A9B8-47F5-B098-97479A363416}"
 DLLS = {
@@ -292,9 +292,9 @@ def main():
     require(not git("status", "--porcelain"), "commit release inputs first")
     source = git("rev-parse", "HEAD")
     source_files = sources()
-    for name in (".gitattributes", ".gitignore"):
-        source_files[name] = read(ROOT / name), 0o644
     for name in (
+        ".gitattributes",
+        ".gitignore",
         "rust/Cargo.lock",
         "rust/crates/conwu/src/main.rs",
         "rust/crates/conwutun/src/bin/conwutun-coordinator.rs",
@@ -309,7 +309,7 @@ def main():
     verify_archive(archive, source_files, True)
     shared = {
         "README.md": (read(ROOT / "docs/conwutun-m2-desktop.md"), 0o644),
-        "source/" + PREFIX + "-source.zip": (archive, 0o644),
+        f"source/ConWU-{VERSION}-source.zip": (archive, 0o644),
         "licenses/LICENSE": (read(ROOT / "LICENSE"), 0o644),
     }
     lin_deps = dependencies("linux", TARGET, False, None, None)

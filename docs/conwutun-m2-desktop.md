@@ -1,18 +1,22 @@
-# M2 桌面版部署与双机实网验收手册
+# ConWU 1.6.4 · Conwutun 部署与双机实网验收
 
-本包来自 [ConWU](https://github.com/MrSGSA/ConWU) 的 `feat/conwutun-m2`，发行标记为 `1.6.3-M2`。应用与旧承载沿用 1.6.3 版本号，根目录 `manifest.json` 同时记录两者。按包名中的 `M2`、`M2.json` 的提交号和可信清单中的程序摘要识别构建。单独查看 `build-info` 的版本号无法区分 M1 与 M2。下列示例仅用于自己控制并获双方授权的两台测试机。不要覆盖日用安装或复用其数据目录。
+[ConWU 1.6.4](https://github.com/MrSGSA/ConWU/releases/tag/v1.6.4) 已包含第四种承载 Conwutun。原有的 Phantun、Mimic 和纯 TCP 网络继续使用原配置。已有公共协调地址和 16 位直连码只用于原有流程。体验新承载时另建一条网络，在受信任的两端分别配置凭据。请勿覆盖日用安装的数据目录。
 
-协调模式请让两端和协调器使用同一份 M2 发布清单。应用版本相同不能保证不同代的协调器能重算同一个计划。目录按 Owner 签名，增减观测地址、协议或端口时要重新签发并核对双方 Pin。保留旧版客户端、旧版协调器和与它们匹配的整套设置供回退。不要混用不同目录的成员文件，或为连接旧协调器关闭校验。
+协调模式请让两端和协调器使用同一份 1.6.4 发布清单。应用版本相同不能保证不同代的协调器能重算同一个计划。目录按 Owner 签名，增减观测地址、协议或端口时要重新签发并核对双方 Pin。保留旧版客户端、旧版协调器和与它们匹配的整套设置供回退。不要混用不同目录的成员文件，或为连接旧协调器关闭校验。
 
 ## 1. 解包与准备
 
-| 压缩包后缀 | 内容 |
+| 用途 | 发布附件 |
 |---|---|
-| `windows-x64.zip` | 根目录 `ConWU.exe` 为控制台版，`app` 内保留托盘、服务程序及签名驱动组件 |
-| `linux-x86_64.tar.gz` | 静态 `conwu` 与原有两种辅助程序 |
-| `coordinator-linux-x86_64.tar.gz` | 静态 `conwutun-coordinator`、签发模板、systemd 单元和安装脚本 |
+| Windows 桌面安装或升级 | `ConWU-1.6.4-x64.msi`，含托盘、桌面窗口、Projection 和后台。完整桌面压缩包为 `ConWU-1.6.4-windows-x64.zip` |
+| Linux 常规安装 | `ConWU-1.6.4-linux-x64.tar.gz`，含 `install.sh` 和 CLI |
+| Windows 前台命令 | `ConWU-1.6.4-conwutun-windows-x64.zip`，根目录 `ConWU.exe` 为控制台版，`app` 内为托盘、服务程序及驱动组件 |
+| Linux 独立测试 | `ConWU-1.6.4-conwutun-linux-x86_64.tar.gz`，静态 `conwu` 与两种辅助程序 |
+| Conwutun 自建协调器 | `ConWU-1.6.4-conwutun-coordinator-linux-x86_64.tar.gz`，静态协调器、签发模板、systemd 单元和安装脚本 |
 
-用可信渠道取得外层清单。交付目录中的 `manifest.json` 列出源码提交、源码归档摘要、三个压缩包、包内可执行程序和五个配置模板的字节数或 SHA-256。校验值可以检测副本变化，不能单独证明发布者身份。Linux 在交付目录执行 `sha256sum -c SHA256SUMS`，在各自的空目录中 `tar -xzf` 解包，再在包内核对同名清单。Windows 用 `Get-FileHash -Algorithm SHA256 .\ConWU-1.6.3-M2-windows-x64.zip` 核对外层值，解压后在包根目录执行以下 PowerShell 命令。
+后面的前台命令以独立工具包为例。各个客户端包的 `config` 均含四份示例，协调器包另含签发模板。把示例复制到受限目录后再编辑，勿将真实密钥存入发行目录或源码仓库。
+
+从可信渠道获取 `SHA256SUMS.txt`，只核对已下载的文件。Linux 可在下载目录执行 `sha256sum --ignore-missing -c SHA256SUMS.txt`，解包后在包内执行 `sha256sum -c SHA256SUMS`。Windows 用 `Get-FileHash -Algorithm SHA256 .\ConWU-1.6.4-conwutun-windows-x64.zip` 与外层清单比对，解压后在独立工具包根目录执行以下命令。校验值可以检测副本变化，不能单独证明发布者身份。
 
 ```powershell
 Get-Content .\SHA256SUMS -Encoding utf8 | ForEach-Object {
@@ -22,7 +26,7 @@ Get-Content .\SHA256SUMS -Encoding utf8 | ForEach-Object {
 .\ConWU.exe build-info
 ```
 
-确认 `production=true`、`labApi=false`、`conwutun=true`。默认 `d-fast`，内层点对点 MTU 1280，Sunshine 主机 `10.233.0.1`，Moonlight 客户端 `10.233.0.2`。事先核实这两个地址与路由空闲。物理网卡需能使用指定源 IP，双方时钟已同步。旧三承载的配置与配对方式保持原样。
+确认 `version=1.6.4`、`production=true`、`labApi=false`、`conwutun=true`。默认 `d-fast`，内层点对点 MTU 1280，Sunshine 主机 `10.233.0.1`，Moonlight 客户端 `10.233.0.2`。事先核实这两个地址与路由空闲。物理网卡需能使用指定源 IP，双方时钟已同步。旧三承载的配置与配对方式保持原样。
 
 ## 2. 自建协调器与两组观测端点
 
@@ -103,7 +107,7 @@ $env:CONWUTUN_DRIVER_START = '1'
 | `pre_punch` | 双方同时设为 `true`，CLI 使用 `--rounds pre-punch`。与 `background` 互斥。双随机且至少一端为 R512 至 R2048 时，每侧每轮最多 112 个候选，间隔至少 41 ms，轮间冷却 130 秒并重新取样、签名，最多六轮。其他拓扑执行普通交互计划。已通过双向认证的空闲连接约每 10 秒发送加密保活，起流复用原套接字和网卡。冷却时可用 Ctrl+C 取消 |
 | `natExitHops` | 可选手工提示，范围 2 至 5。自动测量只对签名 UDP 观测点做 1 至 8 跳二分。`udp.arrival_ttl` 是成功抵达观察器的最小实测 TTL，受丢包影响。沿途有普通路由时仅能作为最后一次地址转换位置的上界 |
 
-`nat-probe` 不申请租约，也不会对成员发候选。查看 `tcp_available`、`motion.rateMilli`（除以 1000 得到每秒额外分配次数，再乘以 `motion.step` 得到端口号漂移速率）、`motion.sigmaMilli`（千分之一次分配）及 `udp.mapping`、`udp.filtering`。UDP 回测按换 IP 和换端口的签名返回区分 Eif、Adf、Apdf，控制回执缺失时为 Unknown。丢包也可表现为更严格的过滤。TCP 和 UDP 的映射与过滤不可互推。协调器与两端应同时升级到 M2，再签发带 UDP 权限的新目录。原有只含 TCP 的有效目录不自动获得新权限。
+`nat-probe` 不申请租约，也不会对成员发候选。查看 `tcp_available`、`motion.rateMilli`（除以 1000 得到每秒额外分配次数，再乘以 `motion.step` 得到端口号漂移速率）、`motion.sigmaMilli`（千分之一次分配）及 `udp.mapping`、`udp.filtering`。UDP 回测按换 IP 和换端口的签名返回区分 Eif、Adf、Apdf，控制回执缺失时为 Unknown。丢包也可表现为更严格的过滤。TCP 和 UDP 的映射与过滤不可互推。协调器与两端应同时升级到 1.6.4，再签发带 UDP 权限的新目录。原有只含 TCP 的有效目录不自动获得新权限。
 
 TCP 单目标步进、块内回绕或短移动窗预测失败时，交互档允许一次 `RESAMPLE`。短移动窗每侧每轮至多 13 个候选，两轮合计至多 26 个。随机块和出口池不能快速重试。双方取消旧 H 后各自重新完成六点观测，后续只有新的签名计划能够发包。若结果变成离散分配，`DECLINED` 表示安全停止。不要手填旧端口重试。
 
