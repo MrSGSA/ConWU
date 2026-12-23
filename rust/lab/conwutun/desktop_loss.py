@@ -38,8 +38,25 @@ print(json.dumps(sent))
 
 
 TCP_ECHO = """
-import socket, sys
+import socket, sys, time
 payload = bytes(range(256)) * 128
+
+def receive(conn):
+    # settimeout uses a non-blocking fd. Even MSG_WAITALL can return a
+    # single TCP segment, so keep a single deadline across all reads.
+    deadline = time.monotonic() + 8
+    data = bytearray()
+    while len(data) < len(payload):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"TCP echo stalled at {len(data)} bytes")
+        conn.settimeout(remaining)
+        part = conn.recv(len(payload) - len(data))
+        if not part:
+            raise EOFError(f"TCP echo stopped at {len(data)} bytes")
+        data.extend(part)
+    return bytes(data)
+
 if sys.argv[1] == "listen":
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -49,14 +66,14 @@ if sys.argv[1] == "listen":
     print("ready", flush=True)
     conn, addr = server.accept()
     assert addr[0] == sys.argv[3]
-    conn.settimeout(8)
-    data = conn.recv(len(payload), socket.MSG_WAITALL)
+    data = receive(conn)
     assert data == payload
+    conn.settimeout(8)
     conn.sendall(data[::-1])
 else:
     conn = socket.create_connection((sys.argv[2], 45740), 8, (sys.argv[3], 0))
     conn.sendall(payload)
-    assert conn.recv(len(payload), socket.MSG_WAITALL) == payload[::-1]
+    assert receive(conn) == payload[::-1]
 conn.close()
 """
 
