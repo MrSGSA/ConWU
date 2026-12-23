@@ -133,6 +133,14 @@ def backend_ready(index):
         return bool(rpc(index, {'method': '_status'})['status'])
     except (RuntimeError, OSError, ValueError):
         return False
+
+
+def ping_members(vip):
+    size = ['-M', 'do', '-s', '1252'] if args.ct_loss else []
+    for sender in (0, 1):
+        run('ip', 'netns', 'exec', names[sender], 'ping', '-n', '-c', '3', '-W', '2', *size, vip[1 - sender])
+
+
 try:
     for name in names:
         run('ip', 'netns', 'add', name)
@@ -247,8 +255,12 @@ try:
                     f'insert rule ip conwu_lab_nat source ip saddr 10.220.1.2 ip daddr 198.51.100.1 '
                     f'tcp sport {listen} snat to 192.0.2.1:{raw_wan_port}\n')
             subprocess.run(['ip','netns','exec',names[3],'nft','-f','-'], input=rule, text=True, check=True)
+        legacy_draft = args.ct_loss and not args.ipv6 and not assisted and args.ct_profile == 'd-fast'
+        if legacy_draft:
+            settings.pop('ctMesh')
+            settings.update(pkarrPublish=False, coordinatorBackup=False)
         config = rpc(0, {'method': 'configuration', 'configuration': {'action': 'save', 'id': '', 'name': mode, 'expectedRevision': 0, 'settings': settings}})
-        created_network = rpc(0, {'method': 'network', 'network': {'action': 'create-direct', 'name': mode, 'configurationId': config['configurationId'], 'mode': mode}})
+        created_network = rpc(0, {'method': 'network', 'network': {'action': 'create-direct', 'name': mode, 'configurationId': config['configurationId'], 'mode': mode, 'localEnrollment': mode == 'conwutun'}})
         host = created_network['status']['selectedNetworkId']
         if assisted or args.host_igd:
             wait('retained source candidate ' + mode, lambda: next(n['status'] for n in rpc(0, {'method': '_status'})['status']['networks'] if n['id'] == host)['entryPreparation']['state'] == 'Ready')
@@ -350,13 +362,14 @@ try:
         if managed:
             wait('authenticated SLN1 selection ' + mode, lambda: (row(0, host).get('managedTraversal') or {}).get('selected') and (row(1, guest).get('managedTraversal') or {}).get('selected'))
         h, g = row(0, host), row(1, guest)
+        vip = [h['virtualIp'], g['virtualIp']]
         if args.ct_loss:
             from lab.conwutun.desktop_loss import verify
-            loss = verify(names[:3], [h['virtualIp'], g['virtualIp']], args.ct_profile, args.ipv6, args.nat)
+            assert h['settings']['ctMesh'] and g['settings']['ctMesh']
+            assert h['activeCtProfile'] == g['activeCtProfile'] == args.ct_profile
+            loss = verify(names[:3], vip, args.ct_profile, args.ipv6, args.nat)
         if real_tun:
-            for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
-                size = ['-M', 'do', '-s', '1252'] if args.ct_loss else []
-                run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', *size, target)
+            ping_members(vip)
         else:
             for index, identity, source, target in [(0, host, h['virtualIp'], g['virtualIp']), (1, guest, g['virtualIp'], h['virtualIp'])]:
                 rpc(index, {'method': 'lab-inject', 'networkId': identity, 'packet': base64.b64encode(packet(source, target, index + 1)).decode()})
@@ -395,9 +408,20 @@ try:
                     expected = packet(g['virtualIp'], h['virtualIp'], 12) if index == 0 else packet(h['virtualIp'], g['virtualIp'], 11)
                     assert len(received) == 1 and base64.b64decode(received[0]) == expected
             else:
-                for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
-                    size = ['-M', 'do', '-s', '1252'] if args.ct_loss else []
-                run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', *size, target)
+                ping_members(vip)
+        if args.ct_loss:
+            # Change only the owner's mode, without a second invitation.
+            updated = 'd-fast' if args.ct_profile == 'd-stealth' else 'd-stealth'
+            current = next(item for item in rpc(0, {'method': '_status'})['status']['configurations']
+                           if item['id'] == config['configurationId'])
+            current['settings']['ctProfile'] = updated
+            rpc(0, {'method': 'configuration', 'networkId': host, 'configuration': {
+                'action': 'save', 'id': current['id'], 'name': current['name'],
+                'expectedRevision': current['revision'], 'settings': current['settings']}})
+            wait('signed profile switch', lambda: row(0, host).get('activeCtProfile') == updated
+                 and row(1, guest).get('activeCtProfile') == updated)
+            assert [row(0, host)['virtualIp'], row(1, guest)['virtualIp']] == vip
+            switched = verify(names[:3], vip, updated, args.ipv6, args.nat)
         results.append({'mode': mode, 'assisted': assisted, 'managed': managed, 'outerIpv6': args.ipv6, 'dualSnatWithConntrackFiltering': args.nat, 'unsolicitedHostEntryBlocked': args.nat, 'guestRestartRecovery': args.nat and not args.verify_raw_retry, 'pairingAndBidirectionalData': True, 'adapter':'Linux.TUN' if real_tun else 'Memory', 'seconds': round(time.monotonic() - begin, 2)})
         if args.nat and not args.verify_raw_retry:
             results[-1]['guestRestartSeconds'] = restart_seconds
@@ -406,7 +430,8 @@ try:
         if mode == 'conwutun':
             results[-1]['profile'] = args.ct_profile
             if args.ct_loss:
-                results[-1]['loss'] = loss
+                results[-1].update(loss=loss, switchedProfile=updated, switchedLoss=switched,
+                                   innerEchoBytes=1280, migratedDraft=legacy_draft)
         if measure_syn:
             results[-1]['outboundPeerSynBeforeApproval'] = syn
         if args.verify_member_round:

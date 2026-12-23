@@ -1718,6 +1718,16 @@ async fn desktop_short_form_preserves_the_authorization_boundary() -> Result<()>
     let mut forged = direct.clone();
     forged["existingEntries"] = json!([{"peerSlot":0,"source":"192.0.2.99:30400"}]);
     assert!(cmd(&app, save(&forged)).await.is_err());
+    let mut bare = direct.clone();
+    bare["existingEntries"] = json!([{"peerSlot":0,"source":"192.0.2.2"}]);
+    cmd(&app, save(&bare)).await?;
+    let resolved = app.db.read().unwrap().configurations.last().unwrap().settings.clone();
+    assert_eq!(resolved.listen_port, 30400);
+    assert_eq!(resolved.existing_entries[0].source, "192.0.2.2:30400");
+    for mismatch in ["192.0.2.2:30401", "192.0.2.3"] {
+        bare["existingEntries"][0]["source"] = json!(mismatch);
+        assert!(cmd(&app, save(&bare)).await.is_err());
+    }
     let old: model::Settings = serde_json::from_value(approved)?;
     let mut edited: model::Settings = serde_json::from_value(direct)?;
     ct_desktop::bind_selection(&app.store, &mut edited, Some(&old), true)?;

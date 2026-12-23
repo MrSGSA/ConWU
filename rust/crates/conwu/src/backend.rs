@@ -368,6 +368,11 @@ impl App {
             out["networkDirect"] = json!(p.pair.direct);
             out["totalPeers"] = json!(usize::from(peer.is_some()));
             out["directPeers"] = json!(usize::from(live));
+            // Guest settings describe the original enrollment. After the
+            // owner switches mode the signed live channel is authoritative.
+            if n.settings.ct_mesh && live {
+                out["activeCtProfile"] = json!(metrics.active_ct_profile);
+            }
             out["state"] = json!(if metrics.error.is_empty() {
                 metrics.phase.clone()
             } else {
@@ -1053,7 +1058,7 @@ impl App {
         }
         Ok(json!({"configurationId":out}))
     }
-    fn fresh_listen_port(&self, db: &Database, preferred: u16, source: u16) -> Result<u16> {
+    fn fresh_listen_port(&self, db: &Database, preferred: u16, source: u16, ct_mesh: bool) -> Result<u16> {
         let now = Instant::now();
         let mut recent = self.recent_listeners.lock().unwrap();
         recent.retain(|_, last| now.duration_since(*last) < Duration::from_secs(120));
@@ -1062,7 +1067,8 @@ impl App {
             .chain(recent.keys().copied()).chain([source]).collect();
         let nearby = std::iter::once(0).chain((1..=32).flat_map(|offset| [offset, -offset]))
             .filter_map(|offset| preferred.checked_add_signed(offset))
-            .find(|&port| conwutun::nat::media_port(port) && !reserved.contains(&port) && local_port_available(port));
+            .find(|&port| port >= 1024 && (!ct_mesh || conwutun::nat::media_port(port))
+                && !reserved.contains(&port) && local_port_available(port));
         let port = match nearby {
             Some(port) => port,
             None => {
@@ -1087,7 +1093,7 @@ impl App {
         let mut next = self.db.read().unwrap().clone();
         let prior_port = current.settings.listen_port;
         self.recent_listeners.lock().unwrap().insert(prior_port, Instant::now());
-        let port = self.fresh_listen_port(&next, prior_port, current.settings.source_port)?;
+        let port = self.fresh_listen_port(&next, prior_port, current.settings.source_port, current.settings.ct_mesh)?;
         let updated = next.networks.iter_mut().find(|n| n.id == old.id).unwrap();
         updated.settings.listen_port = port;
         let updated = updated.clone();
@@ -1212,13 +1218,14 @@ impl App {
             // New networks get their own listener. Legacy compatible listeners
             // can still be shared, but implicit sharing makes changes ambiguous.
             if !settings.existing_only() {
-                settings.listen_port = self.fresh_listen_port(&next, settings.listen_port, settings.source_port)?;
+                settings.listen_port = self.fresh_listen_port(&next, settings.listen_port, settings.source_port, settings.ct_mesh)?;
             }
             while (settings.ct_mesh && !conwutun::nat::media_port(settings.listen_port))
                 || next.networks.iter().any(|n| {
-                n.settings.listen_port == settings.listen_port
-                    || n.settings.source_port == settings.listen_port
-            }) {
+                    n.settings.listen_port == settings.listen_port
+                        || n.settings.source_port == settings.listen_port
+                })
+            {
                 settings.listen_port = settings
                     .listen_port
                     .checked_add(2)
@@ -2084,10 +2091,12 @@ async fn new_listener_avoids_occupied_and_recent_ports() -> Result<()> {
     let preferred = free_port(&[])?;
     let _occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, preferred))?;
     let db = Database::default();
-    let first = app.fresh_listen_port(&db, preferred, 44691)?;
-    let second = app.fresh_listen_port(&db, preferred, 44691)?;
+    let first = app.fresh_listen_port(&db, preferred, 44691, false)?;
+    let second = app.fresh_listen_port(&db, preferred, 44691, false)?;
     assert!(first != preferred && second != preferred && first != second);
     assert!(first.abs_diff(preferred) <= 32 && second.abs_diff(preferred) <= 32);
+    let reserved = app.fresh_listen_port(&db, 48000, 44691, true)?;
+    assert!(conwutun::nat::media_port(reserved));
     app.engine.shutdown().await?;
     Ok(())
 }

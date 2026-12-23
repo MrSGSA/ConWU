@@ -37,6 +37,50 @@ print(json.dumps(sent))
 """
 
 
+TCP_ECHO = """
+import socket, sys
+payload = bytes(range(256)) * 128
+if sys.argv[1] == "listen":
+    server = socket.socket()
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.settimeout(8)
+    server.bind((sys.argv[2], 45740))
+    server.listen(1)
+    print("ready", flush=True)
+    conn, addr = server.accept()
+    assert addr[0] == sys.argv[3]
+    conn.settimeout(8)
+    data = conn.recv(len(payload), socket.MSG_WAITALL)
+    assert data == payload
+    conn.sendall(data[::-1])
+else:
+    conn = socket.create_connection((sys.argv[2], 45740), 8, (sys.argv[3], 0))
+    conn.sendall(payload)
+    assert conn.recv(len(payload), socket.MSG_WAITALL) == payload[::-1]
+conn.close()
+"""
+
+
+def tcp_echo(names, vip, sender):
+    host = 1 - sender
+    argv = [vip[host], vip[sender]]
+    with subprocess.Popen(
+        ["ip", "netns", "exec", names[host], "python3", "-B", "-c", TCP_ECHO, "listen", *argv],
+        stdout=subprocess.PIPE, text=True,
+    ) as server:
+        try:
+            if not select.select([server.stdout], [], [], 5)[0] or server.stdout.readline().strip() != "ready":
+                raise RuntimeError("TCP listener not ready")
+            subprocess.run(
+                ["ip", "netns", "exec", names[sender], "python3", "-B", "-c", TCP_ECHO, "connect", *argv],
+                timeout=12, check=True,
+            )
+            assert server.wait(timeout=4) == 0
+        finally:
+            if server.poll() is None:
+                server.terminate()
+
+
 def routed_path(names, peers, ipv6, links):
     """Two single-stack endpoints and a loss router with no external route."""
     if os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
@@ -126,7 +170,9 @@ def verify(names, vip, profile, ipv6, nat):
             assert counts["lost"] == counts["next"] == 1 and counts["passed"] >= 3, counts
             assert counts["external_udp"] == 0
             delays = [round((t - sent[str(n)]) / 1e6, 3) for n, t in received]
-            result.append(dict(sender=i, received=order, ms=delays, magic=magic, counters=counts))
+            tcp_echo(names, vip, i)
+            result.append(dict(sender=i, received=order, ms=delays, magic=magic, counters=counts,
+                               innerTcpEchoBytes=32768))
         finally:
             subprocess.run([*nft, "delete", "table", "inet", "ct_sample"], check=True)
     return result

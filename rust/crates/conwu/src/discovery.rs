@@ -68,7 +68,7 @@ pub fn validate_endpoint(text: &str) -> Result<()> {
     );
     Ok(())
 }
-fn with_port(text: &str, port: u16) -> String {
+pub(crate) fn with_port(text: &str, port: u16) -> String {
     let raw = text.strip_prefix("tcp://").or_else(|| text.strip_prefix("udp://")).unwrap_or(text);
     if let Ok(ip) = raw.parse::<IpAddr>() {
         return SocketAddr::new(ip, port).to_string();

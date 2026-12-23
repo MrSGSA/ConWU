@@ -434,6 +434,7 @@ pub enum Event {
 pub struct Metrics {
     pub managed: Value,
     pub stream_flows: Value,
+    pub active_ct_profile: Option<crate::ct_desktop::Profile>,
     pub connected: bool,
     pub since: i64,
     pub rtt: Option<f64>,
@@ -3059,6 +3060,7 @@ impl Engine {
                     metrics.since = unix_seconds();
                 }
                 metrics.connected = connected;
+                metrics.active_ct_profile = peer.ct.active_profile();
                 metrics.phase = if n.paused {
                     "已断开连接，保持入口与控制信息更新"
                 } else if connected {

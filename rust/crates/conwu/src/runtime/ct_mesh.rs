@@ -288,6 +288,15 @@ impl Session {
         self.began = None;
     }
 
+    pub(super) fn active_profile(&self) -> Option<crate::ct_desktop::Profile> {
+        use crate::ct_desktop::Profile;
+        match self.active.as_ref()?.channel.profile() {
+            Mode::DFast => Some(Profile::Fast),
+            Mode::DStealth => Some(Profile::Stealth),
+            _ => None,
+        }
+    }
+
     pub(super) fn ready(&self) -> bool {
         self.active
             .as_ref()
@@ -394,6 +403,7 @@ mod tests {
             assert_eq!(rx.control(&b, &guest, &start).unwrap(), finish);
             tx.control(&a, &host, &finish);
             assert!(tx.ready() && rx.ready());
+            assert!(tx.active_profile() == Some(profile) && rx.active_profile() == Some(profile));
             assert!(tx.tick(&a, &settings, true).is_none());
             if let Some(old) = stale.as_ref() {
                 assert!(rx.open(old).is_none());

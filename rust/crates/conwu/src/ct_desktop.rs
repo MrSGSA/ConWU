@@ -107,7 +107,8 @@ pub(crate) fn validate_selection(settings: &Settings) -> Result<()> {
             ensure!(settings.discovery_mode == "existing" && settings.service.is_empty()
                 && settings.existing_entries.len() <= 1, "已有入口应与本机授权一致");
             for entry in &settings.existing_entries {
-                let address: SocketAddr = entry.source.parse().context("请填写本机已有的 IP:端口")?;
+                let address: SocketAddr = crate::discovery::with_port(&entry.source, settings.listen_port)
+                    .parse().context("请填写本机已授权的 IPv4 或 IPv6 地址")?;
                 ensure!(entry.peer_slot == 0 && address.port() >= 1024,
                     "已有入口须为本机已授权的地址和端口");
             }
@@ -174,7 +175,10 @@ pub(crate) fn bind_selection(
     match &cfg.connection {
         Connection::Direct { local, .. } => {
             if let Some(input) = settings.existing_entries.first() {
-                ensure!(input.source.parse::<SocketAddr>()? == *local, "已有入口与本机授权不符");
+                // A provisioned pair may omit the port, but the signed
+                // local endpoint is still the only permissible address.
+                let address = crate::discovery::with_port(&input.source, local.port());
+                ensure!(address.parse::<SocketAddr>()? == *local, "已有入口与本机授权不符");
             }
             settings.listen_port = local.port();
             settings.existing_entries = vec![crate::model::Entry { peer_slot: 0, source: local.to_string() }];
