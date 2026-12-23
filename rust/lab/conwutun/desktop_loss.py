@@ -37,29 +37,58 @@ print(json.dumps(sent))
 """
 
 
+def routed_path(names, peers, ipv6, links):
+    """Two single-stack endpoints and a loss router with no external route."""
+    if os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
+        raise RuntimeError("requires a private outer network namespace")
+
+    def run(*args):
+        subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+
+    router = names[2]
+    knob = "net.ipv6.conf.all.forwarding" if ipv6 else "net.ipv4.ip_forward"
+    run("ip", "netns", "exec", router, "sysctl", "-q", "-w", knob + "=1")
+    family = "-6" if ipv6 else "-4"
+    for i in (0, 1):
+        edge = peers[i]
+        inner = edge + "r"
+        run("ip", "link", "add", edge, "type", "veth", "peer", "name", inner)
+        links.append(edge)
+        subnet = ("fd42:7465:7374::" if not i else "fd42:7465:7374:1::") if ipv6 else ("192.0.2." if not i else "198.51.100.")
+        prefix = "/64" if ipv6 else "/30"
+        for space, device, host in ((names[i], edge, "1"), (router, inner, "2")):
+            run("ip", "link", "set", device, "netns", space)
+            run("ip", "-n", space, family, "addr", "add", subnet + host + prefix,
+                "dev", device, *(["nodad"] if ipv6 else []))
+            run("ip", "-n", space, "link", "set", device, "up")
+        run("ip", "-n", names[i], family, "route", "add", "default", "via", subnet + "2")
+
+
 def verify(names, vip, profile, ipv6, nat):
     """Two normal packets, a deliberate one-packet gap, then a valid packet."""
     if os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
         raise RuntimeError("requires a private outer network namespace")
-    if any(not re.fullmatch(r"cwru-[ab]-[0-9a-f]{8}", name) for name in names):
+    token = names[0].removeprefix("cwru-a-")
+    roles = ("a", "b", "c" if nat else "r")
+    if not re.fullmatch(r"[0-9a-f]{8}", token) or names != [f"cwru-{role}-{token}" for role in roles]:
         raise ValueError("unexpected lab endpoints")
     magic, header = {"d-fast": ("0xc7d1", 44), "d-stealth": ("0xc7d2", 60)}[profile]
-    addresses = ["192.0.2.1", "198.51.100.1" if nat else "192.0.2.2"]
+    addresses = ["192.0.2.1", "198.51.100.1"]
     if ipv6:
-        addresses = ["fd42:7465:7374::1", "fd42:7465:7374::2"]
+        addresses = ["fd42:7465:7374::1", "fd42:7465:7374:1::1"]
     result = []
     for i in (0, 1):
         def endpoint(n):
             return ["ip", "netns", "exec", names[n]]
 
-        nft = [*endpoint(i), "nft"]
+        nft = [*endpoint(2), "nft"]
         match = ("ip6" if ipv6 else "ip") + " daddr " + addresses[1 - i]
         # TCP (20 B), CNW1 + network ID (20 B), then authenticated CT/1.
         pattern = f"{match} meta l4proto tcp @th,160,32 0x434e5731 @th,320,16 {magic}"
         lost = 903 + 28 + 20 + header + 20 + (40 if ipv6 else 20)
         rules = f"""table inet ct_sample {{
  chain out {{
-  type filter hook output priority -5; policy accept;
+  type filter hook forward priority -5; policy accept;
   {match} meta l4proto udp counter comment "external_udp"
   {pattern} meta length {lost} counter drop comment "lost"
   {pattern} meta length {lost + 1} counter comment "next"

@@ -21,7 +21,6 @@ token = uuid.uuid4().hex[:8]
 names = ['cwru-a-' + token, 'cwru-b-' + token]
 peers = ['cwa' + token, 'cwb' + token]
 directory = root / 'out/lab' / ('native-' + token)
-directory.mkdir(parents=True)
 processes = []
 created = []
 def run(*args):
@@ -96,6 +95,12 @@ if args.verify_raw_retry and not (args.nat and assisted and all(m in ('phantun',
     raise ValueError('--verify-raw-retry requires coordinated dual NAT and a raw TCP carrier')
 if args.verify_next_raw_candidate and not args.verify_raw_retry:
     raise ValueError('--verify-next-raw-candidate requires --verify-raw-retry')
+if args.ct_loss:
+    if os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net') or subprocess.check_output(['ip', 'route', 'show', 'default']):
+        raise RuntimeError('--ct-loss requires an isolated outer network without a default route')
+    if not args.nat:
+        names.append('cwru-r-' + token)
+directory.mkdir(parents=True)
 if args.nat:
     names.extend(['cwru-c-' + token, 'cwru-ra-' + token, 'cwru-rb-' + token])
 coordinator_index = 2 if args.nat else 0
@@ -195,6 +200,11 @@ try:
             with (directory / 'igd.log').open('wb') as log:
                 igd = subprocess.Popen(['ip', 'netns', 'exec', names[3], 'python3', str(root / 'rust/lab-igd.py'), names[3]],
                                        stdout=log, stderr=subprocess.STDOUT)
+    elif args.ct_loss:
+        # The impairment belongs on a forwarding hop. Dropping the local
+        # output instead returns EPERM to sendto(), a different failure.
+        from lab.conwutun.desktop_loss import routed_path
+        routed_path(names, peers, args.ipv6, nat_links)
     else:
         run('ip', 'link', 'add', peers[0], 'type', 'veth', 'peer', 'name', peers[1])
         for index in range(2):
@@ -342,7 +352,7 @@ try:
         h, g = row(0, host), row(1, guest)
         if args.ct_loss:
             from lab.conwutun.desktop_loss import verify
-            loss = verify(names[:2], [h['virtualIp'], g['virtualIp']], args.ct_profile, args.ipv6, args.nat)
+            loss = verify(names[:3], [h['virtualIp'], g['virtualIp']], args.ct_profile, args.ipv6, args.nat)
         if real_tun:
             for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
                 run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', target)
