@@ -495,37 +495,56 @@ const projectionMode = (() => {
 
  if (desktop) {
   switcher.disabled = false;
-  let switching=false;
-  switcher.addEventListener('click', async () => {
-   if(switching)return;
-   switching=true;
-   const entering=page!=='projection',direction=entering?1:-1;
-   const animate=!matchMedia('(prefers-reduced-motion: reduce)').matches && sidebar.animate;
-   const before=sidebar.getBoundingClientRect().width;
-   const panels=()=>[...sidebar.children].filter(el=>el!==switcher&&el!==handle&&el.getClientRects().length);
-   const shift=(distance,opacity)=>({transform:'translateY('+distance+'px)',opacity});
+  // A second click may arrive while the new sidebar is sliding in. Keep
+  // the last requested mode and run only one set of animations at a time.
+  let requestedProjection=null, modeAnimations=[];
+  const animateMode=()=>!document.hidden&&!matchMedia('(prefers-reduced-motion: reduce)').matches&&sidebar.animate;
+  const panels=()=>[...sidebar.children].filter(el=>el!==switcher&&el!==handle&&el.getClientRects().length);
+  const shift=(distance,opacity)=>({transform:'translateY('+distance+'px)',opacity});
+  async function playMode(animations){
+   modeAnimations=animations;
+   try{await Promise.allSettled(animations.map(a=>a.finished));}
+   finally{animations.forEach(a=>a.cancel());modeAnimations=[];}
+  }
+  switcher.addEventListener('click',async ()=>{
+   if(requestedProjection!==null){
+    requestedProjection=!requestedProjection;
+    return;
+   }
+   requestedProjection=page!=='projection';
    try{
-    if(animate){
-     const leave=panels().map(el=>el.animate([shift(0,1),shift(-direction*22,0)],
-       {duration:125,easing:'ease-in',fill:'forwards'}));
-     await Promise.allSettled(leave.map(a=>a.finished));
-     leave.forEach(a=>a.cancel());
-    }
-    if(entering)enter();else navigate(lastNetworkPage);
-    if(animate){
-     const after=sidebar.getBoundingClientRect().width;
-     const options={duration:290,easing:'cubic-bezier(.2,.78,.23,1)'};
-     const motion=panels().map(el=>el.animate([shift(direction*32,0),shift(0,1)],options));
-     motion.push(sidebar.animate([{width:before+'px'},{width:after+'px'}],options));
-     await Promise.allSettled(motion.map(a=>a.finished));
+    while(requestedProjection!==(page==='projection')){
+     const entering=requestedProjection,direction=entering?1:-1;
+     const before=sidebar.getBoundingClientRect().width;
+     if(animateMode()){
+      await playMode(panels().map(el=>el.animate([shift(0,1),shift(-direction*22,0)],
+       {duration:125,easing:'ease-in',fill:'forwards'})));
+     }
+     const changed=requestedProjection===entering;
+     if(changed){
+      if(entering)enter();else navigate(lastNetworkPage);
+     }
+     if(animateMode()){
+      const after=sidebar.getBoundingClientRect().width;
+      const options={duration:changed?290:125,easing:'cubic-bezier(.2,.78,.23,1)'};
+      const offset=direction*(changed?32:-22);
+      const motion=panels().map(el=>el.animate([shift(offset,0),shift(0,1)],options));
+      if(before!==after)motion.push(sidebar.animate([{width:before+'px'},{width:after+'px'}],options));
+      await playMode(motion);
+     }
     }
    }finally{
-    switching=false;
+    requestedProjection=null;
     schedule();
    }
   });
   for (const event of ['resize','scroll','focus','pageshow']) window.addEventListener(event,schedule,{passive:true});
-  document.addEventListener('visibilitychange',()=>{if(document.hidden)void sync().catch(()=>{});else schedule();});
+  document.addEventListener('visibilitychange',()=>{
+   if(document.hidden){
+    modeAnimations.forEach(a=>a.cancel());
+    void sync().catch(()=>{});
+   }else schedule();
+  });
   new MutationObserver(schedule).observe(document.body, {subtree:true, attributes:true, attributeFilter:['open']});
   handle.addEventListener('click',()=>setDock(!expanded));
   document.addEventListener('transitionrun',followMotion);

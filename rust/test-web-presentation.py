@@ -340,8 +340,26 @@ def projection_interactions(page, feed, original):
     assert cover.is_hidden()
     page.locator('#mode-switch').click()
     page.wait_for_function("() => !document.body.classList.contains('projection-mode')")
+    page.wait_for_function("() => !document.querySelector('.sidebar').getAnimations().length")
+    # Click back as soon as the new mode is mounted, before its incoming
+    # animation finishes. The second click must not get lost.
+    page.evaluate("""() => {
+        const sidebar=document.querySelector('.sidebar'), button=$('mode-switch');
+        window.returnClickSent=false;
+        const watcher=new MutationObserver(()=>{
+            if(sidebar.dataset.mode!=='projection')return;
+            watcher.disconnect();
+            window.returnClickSent=true;
+            button.click();
+        });
+        watcher.observe(sidebar,{attributes:true,attributeFilter:['data-mode']});
+        button.click();
+    }""")
+    page.wait_for_function("""() => window.returnClickSent &&
+        !document.body.classList.contains('projection-mode') &&
+        !document.querySelector('.sidebar').getAnimations().length""",timeout=5000)
     page.unroute(pattern, projection_request)
-    print('Projection preview, focus, modal placement and tools passed', flush=True)
+    print('Projection preview, focus, modal placement, rapid return and tools passed', flush=True)
 
 try:
     for _ in range(300):
