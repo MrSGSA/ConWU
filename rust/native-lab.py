@@ -355,7 +355,8 @@ try:
             loss = verify(names[:3], [h['virtualIp'], g['virtualIp']], args.ct_profile, args.ipv6, args.nat)
         if real_tun:
             for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
-                run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', target)
+                size = ['-M', 'do', '-s', '1252'] if args.ct_loss else []
+                run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', *size, target)
         else:
             for index, identity, source, target in [(0, host, h['virtualIp'], g['virtualIp']), (1, guest, g['virtualIp'], h['virtualIp'])]:
                 rpc(index, {'method': 'lab-inject', 'networkId': identity, 'packet': base64.b64encode(packet(source, target, index + 1)).decode()})
@@ -395,7 +396,8 @@ try:
                     assert len(received) == 1 and base64.b64decode(received[0]) == expected
             else:
                 for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
-                    run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', target)
+                    size = ['-M', 'do', '-s', '1252'] if args.ct_loss else []
+                run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', *size, target)
         results.append({'mode': mode, 'assisted': assisted, 'managed': managed, 'outerIpv6': args.ipv6, 'dualSnatWithConntrackFiltering': args.nat, 'unsolicitedHostEntryBlocked': args.nat, 'guestRestartRecovery': args.nat and not args.verify_raw_retry, 'pairingAndBidirectionalData': True, 'adapter':'Linux.TUN' if real_tun else 'Memory', 'seconds': round(time.monotonic() - begin, 2)})
         if args.nat and not args.verify_raw_retry:
             results[-1]['guestRestartSeconds'] = restart_seconds

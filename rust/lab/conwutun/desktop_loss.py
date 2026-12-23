@@ -84,8 +84,11 @@ def verify(names, vip, profile, ipv6, nat):
         nft = [*endpoint(2), "nft"]
         match = ("ip6" if ipv6 else "ip") + " daddr " + addresses[1 - i]
         # TCP (20 B), CNW1 + network ID (20 B), then authenticated CT/1.
-        pattern = f"{match} meta l4proto tcp @th,160,32 0x434e5731 @th,320,16 {magic}"
-        lost = 903 + 28 + 20 + header + 20 + (40 if ipv6 else 20)
+        # An unfragmented IPv6 record has one extra WHOLE byte.
+        frame = 1 if ipv6 else 0
+        pattern = (f"{match} meta l4proto tcp @th,{160 + frame*8},32 0x434e5731 "
+                   f"@th,{320 + frame*8},16 {magic}")
+        lost = 903 + 28 + 20 + header + 20 + (40 if ipv6 else 20) + frame
         rules = f"""table inet ct_sample {{
  chain out {{
   type filter hook forward priority -5; policy accept;
