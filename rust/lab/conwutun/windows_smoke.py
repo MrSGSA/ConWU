@@ -232,9 +232,25 @@ def browser_smoke(control):
             page.locator(f'[data-key="ctProfile"][value="{profile}"]').check()
 
         def save():
-            page.locator('[data-ui-action="save-editor"]').click()
+            # Inspect the network request. A JS object can still have keys
+            # set to undefined that JSON serialization drops before saving.
+            with page.expect_request(
+                lambda request: request.url == control["origin"] + "/api/command"
+                and request.method == "POST"
+                and request.post_data_json.get("method") == "configuration"
+            ) as request:
+                page.locator('[data-ui-action="save-editor"]').click()
+            saved = request.value.post_data_json["configuration"]
+            require(saved["action"] == "save", "unexpected configuration action")
+            settings = saved["settings"]
+            require(
+                settings["ctMesh"] and "conwutun" not in settings
+                and not settings.get("gatewayMapping"),
+                "the editor must not create credentials or enable gateway mapping",
+            )
             page.locator("#network-dialog").wait_for(state="hidden")
             page.locator("#open-network-settings").click()
+            return settings
 
         require(page.locator('input[name="mode"][value="custom"]').is_checked(), "default strategy")
         section("profile")
@@ -242,14 +258,12 @@ def browser_smoke(control):
         choose("d-stealth")
         section("discovery")
         field("url").fill("https://coord.example.invalid:24443/owner/stream")
-        draft = page.evaluate("settingsDto()")
-        require(
-            draft["connectionSource"] == "custom" and draft["ctMesh"]
-            and "conwutun" not in draft and draft["ctProfile"] == "d-stealth",
-            "the editor must not create credentials or enable gateway mapping",
-        )
         # Only save to the private backend. No connection to the fixture is made.
-        save()
+        draft = save()
+        require(
+            draft["connectionSource"] == "custom" and draft["ctProfile"] == "d-stealth",
+            "wrong coordinator strategy or profile",
+        )
         section("profile")
         require(field("ctProfile").last.is_checked(), "coordinator profile was lost")
         section("discovery")
@@ -267,7 +281,13 @@ def browser_smoke(control):
         field("refresh").fill("73")
         section("port")
         field("listen").fill("45123")
-        save()
+        direct = save()
+        require(
+            direct["connectionSource"] == "existing" and direct["ctProfile"] == "d-fast"
+            and direct["listenPort"] == 45123 and direct["entryRefreshSeconds"] == 73
+            and direct["existingEntries"] == [{"peerSlot": 0, "source": "txt://entry.example.org#conwu1"}],
+            "the existing entry must use the shared subscription and listener settings",
+        )
         require(
             page.locator('input[name="mode"][value="existing"]').is_checked(),
             "existing entry strategy was lost",
