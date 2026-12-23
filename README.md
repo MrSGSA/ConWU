@@ -6,9 +6,9 @@ ConWU是一款专注于在TCP环境下，利用phantun，mimic，TCP协议来进
 
 用户可以复用已有入口（公网地址，第三方打洞地址等）直接组网，也可以经由ConWU本身的打洞功能（目前支持到NAT3-可预测NAT4以及热点）进行打洞组网。
 
-**1.6.4.1 更新了 Windows Projection。** 在设备旁开始串流，窗口会按画面比例缩放。按 `Ctrl+Alt+Shift+Z` 释放键鼠，即可展开控制栏、拖动性能统计或互传文件。快捷键可在设备设置中修改。旧版更新器只识别三段版本号，请直接下载本次安装包升级。
+**1.6.4.1 更新了 Windows Projection。** 在设备旁开始串流，窗口会按画面比例缩放。按 `Ctrl+Alt+Shift+Z` 释放键鼠，即可展开控制栏、拖动性能统计或互传文件。点击侧栏底部的键盘图标即可修改快捷键，支持单键。窗口和全屏下捕获鼠标时，Win、Alt+Tab 等系统快捷键都交给对机。旧版更新器只识别三段版本号，请直接下载本次安装包升级。
 
-**第四种承载 `conwutun`** 现在可以在新建网络时选择自主打洞或已有入口，再选择快速或隐蔽。 使用固定端点或自建的签名协调器连接两台已授权设备。协调器只处理信令和观测，媒体由双端直送。原有网络继续使用原来的承载和设置。详见 [双机部署手册](docs/conwutun-m2-desktop.md) 和 [协议与实测边界](docs/rfcs/conwutun-protocol-design.md)。
+**第四种承载 `conwutun`** 现在可以在新建网络时选择自主打洞或已有入口，再选择快速或隐蔽。两档均使用 TCP 格式的独立数据报。桌面组网采用直连码和双方校验码确认，沿用已有入口、端口和虚拟 IP 设置。协调器只处理信令和观测，媒体由双端直送。原有网络继续使用原来的承载和设置。详见 [双机部署手册](docs/conwutun-m2-desktop.md) 和 [协议与实测边界](docs/rfcs/conwutun-protocol-design.md)。
 
 [下载最新版](https://github.com/MrSGSA/ConWU/releases/latest) · [Gitee 镜像](https://gitee.com/space4sgsa/ConWU/releases) · [版本说明](docs/releases/1.6.4.1.md) · [使用文档](docs/README.md)
 
@@ -30,7 +30,7 @@ ConWU是一款专注于在TCP环境下，利用phantun，mimic，TCP协议来进
 
 每个网络一主一从、通道双向。同一设备可以同时创建和加入多个网络.
 
-公共协调服务器 https://server.conwu.top 供原有承载使用。`conwutun` 的协调模式需要独立的观测服务、成员文件和 Owner 公钥。
+公共协调服务器 https://server.conwu.top 可用于桌面直连码组网。独立 `conwutun` 工具的签名协调模式需要独立的观测服务、成员文件和 Owner 公钥。
 
 加入的网络可以“断开连接／重新连接”.
 左侧“退出网络”永久删除本机记录，并通知主机清除本设备的从机信息.
@@ -40,7 +40,7 @@ ConWU是一款专注于在TCP环境下，利用phantun，mimic，TCP协议来进
 
 实际效果取决于两端 NAT 和实际限速策略，ConWU 不保证所有网络都能打通，也很难保证在复杂的限速策略下都有用。
 
-新网络默认使用 Phantun，也可选择 Mimic、纯 TCP 或单独配置的 Conwutun。旧版退役协议的网络需要重新创建。
+新网络默认使用 Phantun，也可选择 Mimic、纯 TCP 或 Conwutun。旧版退役协议的网络需要重新创建。
 
 Windows／Linux 设置页支持更新检测，Linux 也可运行 `conwu update check`。
 

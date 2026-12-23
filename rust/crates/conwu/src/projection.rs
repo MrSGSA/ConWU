@@ -355,6 +355,7 @@ mod desktop {
                 "hostMessage": host.and_then(|status| status.message.as_ref()),
                 "video": network.projection.video,
                 "showStats": network.projection.show_stats,
+                "statsScale": network.projection.stats_scale,
                 "files": network.projection.files,
                 "fileBrowser": network.projection.file_browser,
                 "clipboard": network.projection.clipboard,
@@ -980,7 +981,7 @@ mod tests {
 
     #[test]
     fn video_datagrams_follow_packet_carriers() {
-        for mode in ["phantun", "mimic"] {
+        for mode in ["phantun", "mimic", "conwutun"] {
             assert!(supports_video_datagrams(mode), "{mode}");
         }
         for mode in ["tcp", "unknown"] {

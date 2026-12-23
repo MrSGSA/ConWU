@@ -507,7 +507,8 @@ impl Room {
     }
 
     fn raw_pair_roles_v1(&self) -> bool {
-        self.probe_hash.is_some() && self.stable_raw_round() && self.owner.raw_pair_roles_v1
+        conwu_core::code::legacy_raw_prediction(&self.mode) && self.probe_hash.is_some()
+            && self.stable_raw_round() && self.owner.raw_pair_roles_v1
             && self.guest.as_ref().is_some_and(|guest| guest.raw_pair_roles_v1)
     }
 
@@ -804,7 +805,7 @@ impl Assist {
                 withdrawn_guest: None,
                 next_host_endpoint: None,
                 gateway_endpoint: gateway_candidate(&input["GatewayEndpoint"], source),
-                raw_prediction_supported: conwu_core::code::raw_tcp_mode(&mode) && input["RawHostPrediction"] == true,
+                raw_prediction_supported: conwu_core::code::legacy_raw_prediction(&mode) && input["RawHostPrediction"] == true,
                 raw_prediction_requested: false,
                 raw_multi_supported: input["RawMultiCandidate"] == true,
                 rotate_mimic_endpoint: mode == "mimic" && input["MimicEndpointRotation"] == true,
@@ -2166,7 +2167,7 @@ mod tests {
 
     #[test]
     fn raw_port_retry_is_scoped_to_one_guest_round_and_carrier() -> Result<()> {
-        for mode in ["phantun", "mimic", "tcp"] {
+        for mode in ["phantun", "mimic", "tcp", "conwutun"] {
             let service = Assist::default();
             let owner_ip = "203.0.113.1".parse()?;
             let guest_ip = "203.0.113.2".parse()?;
@@ -2180,7 +2181,7 @@ mod tests {
             assert_eq!(first["RawHostPrediction"], false);
             service.request(room,&json!({"Token":first["Token"],"Withdraw":true}),guest_ip)?;
             let next = join(true)?;
-            let enabled = conwu_core::code::raw_tcp_mode(mode);
+            let enabled = conwu_core::code::legacy_raw_prediction(mode);
             assert_eq!(next["RawHostPrediction"], enabled);
             assert_eq!(next["RawMultiCandidate"], false);
             let guest_addr = "203.0.113.2:42003";

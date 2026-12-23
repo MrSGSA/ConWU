@@ -1,7 +1,7 @@
 use super::{Assist, Client, MemberRequest, RoomEvent, TCP_PREDICTION_TTL, raw_collision, signed};
 use anyhow::{Context, Result, ensure};
 use conwu_core::{
-    code::{raw_tcp_mode, stream_mode},
+    code::{legacy_raw_prediction, stream_mode},
     crypto as c,
     identity::{Member, Profile},
     nat_tcp_punch::collision::{NatMappingKind, PortHint},
@@ -20,7 +20,7 @@ pub(crate) const ROOM_CANDIDATE_WINDOW: Duration = Duration::from_secs(12);
 
 pub(crate) fn raw_pair_roles(state: &Value) -> bool {
     state["RawPairRoles"].as_u64() == Some(1)
-        && state["Mode"].as_str().is_some_and(raw_tcp_mode) && state["ProbeHash"].is_string()
+        && state["Mode"].as_str().is_some_and(legacy_raw_prediction) && state["ProbeHash"].is_string()
 }
 
 pub(super) fn valid_ports(ports: &[u16]) -> bool {
@@ -430,7 +430,7 @@ impl PredictionSignal {
         request: &MemberRequest,
         member: &Member,
     ) -> Result<()> {
-        ensure!(stream_mode(&request.mode) || raw_tcp_mode(&request.mode), "承载不支持 TCP 预测");
+        ensure!(stream_mode(&request.mode) || legacy_raw_prediction(&request.mode), "承载不支持 TCP 预测");
         if let Some(update) = &self.update {
             update.validate()?;
         }

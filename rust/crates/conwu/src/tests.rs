@@ -36,13 +36,32 @@ async fn projection_requires_a_desktop_playback_surface() -> Result<()> {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn projection_shortcuts_work_before_pairing() -> Result<()> {
+    let app = app().await?;
+    let _shutdown = app.engine.cancel.clone().drop_guard();
+    let defaults = projection::shortcuts::default_hotkeys();
+    let save = |keys: [u16; 5]| json!({"method":"projection-shortcuts","previousHotkeys":defaults,"hotkeys":keys});
+    assert!(cmd(&app, save([65,65,50,51,119])).await.is_err());
+    let keys = [65,66,50,51,119];
+    cmd(&app, save(keys)).await?;
+    assert!(cmd(&app, save(defaults)).await.is_err());
+    let saved = app.store.load()?;
+    assert!(saved.networks.is_empty());
+    assert_eq!(saved.device_settings["projectionShortcuts"], json!(keys));
+    app.engine.shutdown().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn idle_projection_shortcuts_and_stats_are_saved_atomically() -> Result<()> {
     let app = app().await?;
     let _shutdown = app.engine.cancel.clone().drop_guard();
     let id = create(&app, "快捷键测试", "tcp", false).await?;
     let initial = app.db.read().unwrap().networks[0].projection;
     let mut changed = initial;
+    assert_eq!(initial.stats_scale, 125);
     changed.show_stats = true;
+    changed.stats_scale = 175;
     let defaults = projection::shortcuts::default_hotkeys();
     let save = |before, after, previous_keys, hotkeys| {
         json!({"method":"network", "networkId":id, "network":{
@@ -59,6 +78,7 @@ async fn idle_projection_shortcuts_and_stats_are_saved_atomically() -> Result<()
     let saved = app.store.load()?;
     assert_eq!(saved.device_settings["projectionShortcuts"], json!(updated));
     assert!(saved.networks[0].projection.show_stats);
+    assert_eq!(saved.networks[0].projection.stats_scale, 175);
     assert!(cmd(&app, save(changed, initial, defaults, defaults)).await.is_err());
     assert!(app.store.load()?.networks[0].projection.show_stats);
     // An older page changing another field must not reset either new setting.
@@ -68,11 +88,13 @@ async fn idle_projection_shortcuts_and_stats_are_saved_atomically() -> Result<()
     fields.remove("previousHotkeys");
     for field in ["previous", "projection"] {
         fields[field].as_object_mut().unwrap().remove("showStats");
+        fields[field].as_object_mut().unwrap().remove("statsScale");
     }
     cmd(&app, legacy).await?;
     let saved = app.store.load()?;
     assert_eq!(saved.device_settings["projectionShortcuts"], json!(updated));
     assert!(saved.networks[0].projection.show_stats);
+    assert_eq!(saved.networks[0].projection.stats_scale, 175);
     assert!(app.projection_moonlight_status()["networkId"].is_null());
     app.engine.shutdown().await?;
     Ok(())
@@ -622,6 +644,8 @@ async fn create_with_entry(
     drop(listen_reservation);
     let mut settings = model::Settings {
         path_selection: format!("{mode}-only"),
+        ct_mesh: mode == "conwutun",
+        ct_profile: (mode == "conwutun").then_some(ct_desktop::Profile::Stealth),
         stream_flow_lanes: flows,
         connection_source: "existing".into(),
         discovery_mode: "existing".into(),
@@ -699,8 +723,7 @@ async fn desktop_pairing_and_packets_over_tcp() -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
-    let mode = "tcp";
-    for lanes in [false, true] {
+    for (mode, lanes) in [("tcp", false), ("tcp", true)] {
         let mut host = app().await?;
         let mut guest = app().await?;
         let hid = create(&host, "独立主网络", mode, lanes).await?;
@@ -1599,7 +1622,7 @@ fn desktop_transport_preserves_legacy_settings_and_pairing_boundary() -> Result<
     }
     let old: model::Settings = serde_json::from_value(json!({}))?;
     assert_eq!(old.mode()?, "phantun");
-    assert!(!conwu_core::code::valid_mode("conwutun"));
+    assert!(conwu_core::code::valid_mode("conwutun"));
     Ok(())
 }
 

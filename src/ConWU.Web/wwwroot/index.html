@@ -40,6 +40,7 @@
 <symbol id="i-port" viewBox="0 0 24 24"><path d="M8 3v5m8-5v5M5 8h14v4a7 7 0 0 1-14 0V8Zm7 11v3"/></symbol>
 <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
 <symbol id="i-save" viewBox="0 0 24 24"><path d="M4 3h13l4 4v14H3V3h1Zm3 0v6h9V3M7 21v-8h10v8"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M4 4.5h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15.5h8"/></symbol>
 <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
 <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 13.5A9 9 0 0 1 10.5 3a9 9 0 1 0 10 10.5Z"/></symbol>
 </svg>
@@ -64,7 +65,7 @@
  </nav>
  <div id="projection-rail-title" hidden><h1>已配对设备</h1><span id="projection-count"></span></div>
  <nav class="projection-rail" id="projection-device-list" aria-label="已配对设备"></nav>
- <div class="sidebar-bottom"><div class="sidebar-tools"><div class="backend"><span class="dot" id="backend-dot"></span><span id="backend-state" class="small muted" role="status">正在读取后台</span></div><button class="btn icon-only" data-action="theme" id="theme-button" aria-label="切换浅色外观" title="切换界面外观"><svg class="icon"><use href="#i-sun"/></svg></button></div><div class="sidebar-device"><div class="avatar" id="sidebar-initials">AK</div><div class="grow"><div class="small" id="sidebar-name">正在读取</div><div class="small dim">本机设备</div></div></div></div>
+ <div class="sidebar-bottom"><div class="sidebar-tools"><div class="backend"><span class="dot" id="backend-dot"></span><span id="backend-state" class="small muted" role="status">正在读取后台</span></div><button class="btn icon-only" id="projection-keys-open" aria-label="快捷键" title="快捷键" type="button" hidden><svg class="icon"><use href="#i-keyboard"/></svg></button><button class="btn icon-only" data-action="theme" id="theme-button" aria-label="切换浅色外观" title="切换界面外观"><svg class="icon"><use href="#i-sun"/></svg></button></div><div class="sidebar-device"><div class="avatar" id="sidebar-initials">AK</div><div class="grow"><div class="small" id="sidebar-name">正在读取</div><div class="small dim">本机设备</div></div></div></div>
  <button id="projection-handle" type="button" aria-controls="projection-device-list" hidden><span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></span></button>
 </aside>
 <div class="workspace">
@@ -84,6 +85,14 @@
 <script src="/projection-files.js" defer></script>
 <script src="/experience.js" defer></script>
 <dialog class="network-dialog" id="network-dialog" aria-labelledby="network-dialog-title"><div class="modal-header"><div><h2 id="network-dialog-title">网络设置</h2><p id="network-dialog-subtitle"></p></div><button class="btn icon-only" data-ui-action="close-editor" aria-label="关闭网络设置"><svg class="icon"><use href="#i-x"/></svg></button></div><div class="modal-grid"><nav class="modal-nav" id="network-settings-nav" aria-label="网络设置分区"></nav><div class="modal-body" id="network-settings-body"></div></div><div class="modal-footer"><span class="save-state" id="network-save-state" role="status"></span><div class="row" id="network-edit-actions"><button class="btn compact" data-ui-action="restore-editor">恢复默认设置</button><button class="btn primary compact" data-ui-action="save-editor">保存设置</button></div><button class="btn compact" id="network-readonly-close" data-ui-action="close-editor" hidden>关闭</button></div></dialog>
+<dialog class="small-dialog projection-keys" id="projection-keys-dialog" aria-labelledby="projection-keys-title">
+ <div class="pad">
+  <header class="row"><h2 id="projection-keys-title" class="grow">快捷键</h2><button id="projection-keys-close" class="btn icon-only" type="button" aria-label="关闭快捷键"><svg class="icon"><use href="#i-x"/></svg></button></header>
+  <div id="projection-key-list"></div>
+  <p id="projection-key-message" class="danger-text" role="status"></p>
+  <div class="row"><button class="btn compact" type="button" id="projection-keys-reset">恢复默认快捷键</button><span class="grow"></span><button type="button" class="btn primary compact" id="projection-keys-save">保存</button></div>
+ </div>
+</dialog>
 <dialog class="small-dialog projection-settings-dialog" id="projection-dialog" aria-labelledby="projection-title">
  <div class="pad projection-settings-body">
   <header><h2 id="projection-title">Projection 设置</h2><p class="muted" id="projection-network"></p></header>
@@ -98,7 +107,10 @@
     <label class="field"><span>帧率（FPS）</span><input id="projection-fps" type="number" min="15" max="240" step="1"></label>
     <label class="field"><span>码率</span><select id="projection-bitrate" aria-describedby="projection-bandwidth"><option value="low">低 · 保帧优先</option><option value="medium">中 · 自动估算</option><option value="high">高 · 画质优先</option></select><span id="projection-bandwidth" class="hint" role="status"></span></label>
    </div>
-   <label class="projection-check"><input id="projection-stats" type="checkbox"><span>性能统计</span></label>
+   <div class="projection-stats-controls">
+    <label class="projection-check"><input id="projection-stats" type="checkbox"><span>性能统计</span></label>
+    <label><span>统计框大小</span><select id="projection-stats-scale"><option>80%</option><option>100%</option><option selected>125%</option><option>150%</option><option>175%</option><option>200%</option></select></label>
+   </div>
   </fieldset>
   <fieldset>
    <legend>设备权限</legend>
@@ -107,11 +119,6 @@
    <label class="projection-check"><input id="projection-clipboard" type="checkbox"><span>串流时同步文本剪贴板</span></label>
    <label class="field" id="projection-legacy-port"><span>监听端口（TCP）</span><input id="projection-port" type="number" min="1024" max="65535" step="1"></label>
   </fieldset>
-  <details class="projection-keys"><summary>快捷键</summary>
-   <div id="projection-key-list"></div>
-   <button class="btn compact" type="button" id="projection-keys-reset">恢复默认快捷键</button>
-   <span id="projection-key-message" class="danger-text" role="status"></span>
-  </details>
   <p id="projection-error" role="alert" class="danger-text"></p>
  </div>
  <div class="dialog-actions"><button class="btn" data-ui-action="close-projection-settings">取消</button><button class="btn primary" data-ui-action="save-projection-settings">保存设置</button></div>

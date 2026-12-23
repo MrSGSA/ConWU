@@ -10,6 +10,8 @@ use windows_sys::Win32::{
 };
 
 use crate::window_lease::wide;
+#[path = "projection_dock.rs"]
+mod dock;
 
 const SURFACE_CLASS: &str = "ConWU.Projection.Surface";
 const VIEWER_CLASS: &str = "ConWUProjectionWindow";
@@ -30,6 +32,7 @@ const TOGGLE_STATS: u32 = WM_APP + 89;
 
 const CAPTURED: &str = "ConWU.Projection.Captured";
 const FILES: &str = "ConWU.Projection.Files";
+const STATS_FONT: &str = "ConWU.Projection.StatsFontPx";
 const SHOW_STATS: &str = "ConWU.Projection.ShowStats";
 const PENDING_DOCK: &str = "ConWU.Projection.PendingDock";
 const SHORTCUTS: [&str; 5] = [
@@ -86,6 +89,8 @@ pub struct Placement {
     radius: i32,
     #[serde(default)]
     cutouts: Vec<Cutout>,
+    #[serde(default)]
+    dock_tab: Option<dock::Tab>,
     #[serde(default = "default_visible")]
     show_viewer: bool,
     #[serde(default = "default_visible")]
@@ -94,6 +99,8 @@ pub struct Placement {
     capture: bool,
     #[serde(default)]
     show_stats: bool,
+    #[serde(default)]
+    stats_font_px: u8,
     #[serde(default)]
     files: bool,
     #[serde(default = "default_hotkeys")]
@@ -145,7 +152,7 @@ mod tests {
             let hwnd = CreateWindowExW(0, wide("STATIC").unwrap().as_ptr(), ptr::null(), WS_POPUP,
                 0, 0, 200, 100, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null());
             assert!(!hwnd.is_null());
-            let mut p = Placement { x:0, y:0, width:200, height:100, radius:0, show_viewer:true, accept_input:true, capture:false, files:false, show_stats:false, hotkeys:default_hotkeys(), cutouts:vec![
+            let mut p = Placement { x:0, y:0, width:200, height:100, radius:0, show_viewer:true, accept_input:true, capture:false, files:false, show_stats:false, stats_font_px:15, dock_tab:None, hotkeys:default_hotkeys(), cutouts:vec![
                 Cutout {left:40, top:-20, right:90, bottom:80}, Cutout {left:220, top:0, right:245, bottom:100},
             ] };
             clip_dialogs(hwnd, &p).unwrap();
@@ -233,12 +240,15 @@ pub struct ViewerState {
     captured: bool,
     stats: bool,
     dock: bool,
+    #[serde(rename = "nativeDock")]
+    native_dock: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     frame: Option<String>,
 }
 
 #[derive(Default)]
 struct PlacementState {
+    tab: dock::Dock,
     bounds: Option<Placement>,
     fullscreen: bool,
     interactive: bool,
@@ -392,6 +402,7 @@ unsafe extern "system" fn surface_proc(
                 set_flag(hwnd, PENDING_DOCK, false);
                 set_flag(hwnd, FILES, false);
                 set_flag(hwnd, SHOW_STATS, false);
+                set_flag(hwnd, STATS_FONT, false);
                 set_flag(hwnd, PENDING_FULLSCREEN, false);
                 set_flag(hwnd, FULLSCREEN, false);
                 set_flag(hwnd, INPUT_BLOCKED, false);
@@ -438,7 +449,7 @@ impl Surface {
             Ok(Self {
                 origin,
                 hwnd: hwnd as isize,
-                placement: Mutex::default(),
+                placement: Mutex::new(PlacementState { tab: dock::Dock::create(parent, hwnd), ..Default::default() }),
             })
         }
     }
@@ -529,11 +540,18 @@ impl Surface {
                     {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         ShowWindow(hwnd, SW_HIDE);
+                        last.tab.place(hwnd, None, false);
                         last.bounds = None;
                         return Err("Projection 播放区已超出窗口".into());
                     }
                     if last.bounds.as_ref().is_none_or(|old| old.show_stats != p.show_stats) {
                         set_flag(hwnd, SHOW_STATS, p.show_stats);
+                    }
+                    if last.bounds.as_ref().is_none_or(|old| old.stats_font_px != p.stats_font_px) {
+                        let px = if (9..=72).contains(&p.stats_font_px) { p.stats_font_px } else { 15 };
+                        if SetPropW(hwnd, wide(STATS_FONT).unwrap().as_ptr(), px as usize as _) == 0 {
+                            return Err("无法调整性能统计大小".into());
+                        }
                     }
                     if last.bounds.as_ref().is_none_or(|old| old.hotkeys != p.hotkeys) {
                         for (name, key) in SHORTCUTS.iter().zip(p.hotkeys) {
@@ -563,6 +581,8 @@ impl Surface {
                 PostMessageW(child, CAPTURE_INPUT, 0, 0);
             }
             let captured = interactive && !GetPropW(child, wide(CAPTURED).unwrap().as_ptr()).is_null();
+            let tab = last.bounds.as_ref().and_then(|p| p.dock_tab).filter(|_| interactive && !captured);
+            let native_dock = last.tab.place(hwnd, tab, changed || mode_changed || input_changed);
             let stats = !GetPropW(hwnd, wide(SHOW_STATS).unwrap().as_ptr()).is_null();
             let frame = if ended && visible {
                 LAST_FRAME.lock().unwrap().as_ref()
@@ -572,7 +592,7 @@ impl Surface {
                 if close_ended || !visible { LAST_FRAME.lock().unwrap().take(); }
                 None
             };
-            Ok(ViewerState { attached, ended, stopping, fullscreen, video: viewer_size(child), captured, stats, dock, frame })
+            Ok(ViewerState { attached, ended, stopping, fullscreen, video: viewer_size(child), captured, stats, dock, native_dock, frame })
         }
     }
 }

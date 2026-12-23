@@ -42,6 +42,7 @@ fn udp_endpoint() -> io::Result<UdpSocket> {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub ct: bool,
     pub server: bool,
     pub source: SocketAddr,
     pub remote: SocketAddr,
@@ -71,12 +72,14 @@ fn invalid_address(endpoint: SocketAddr) -> bool {
 fn arguments() -> io::Result<Config> {
     let mut args = std::env::args().skip(1);
     let mut role = None;
+    let mut ct = false;
     let mut peer_ip = None;
     let mut peer_port = None;
     let mut protected_tcp_peer = None;
     let (mut source, mut remote, mut owner) = (None, None, None);
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--carrier" if !ct && args.next().as_deref() == Some("conwutun") => ct = true,
             "--server" | "--client" => {
                 if role.replace(flag == "--server").is_some() {
                     return Err(invalid("role specified twice"));
@@ -137,6 +140,7 @@ fn arguments() -> io::Result<Config> {
         }
     }
     let result = Config {
+        ct,
         server: role.ok_or_else(|| invalid("missing role"))?,
         source: source.ok_or_else(|| invalid("missing source"))?,
         remote: remote.ok_or_else(|| invalid("missing remote"))?,
@@ -249,7 +253,7 @@ async fn run(config: Config) -> io::Result<()> {
         IpAddr::V4(address) => (address, None),
         IpAddr::V6(address) => (Ipv4Addr::UNSPECIFIED, Some(address)),
     };
-    let stack = Stack::new(vec![device], ipv4, ipv6);
+    let stack = Stack::with_datagrams(vec![device], ipv4, ipv6, config.ct);
     run_stack(config, stack, commands, parent_gone, input_stop).await
 }
 
@@ -260,7 +264,7 @@ async fn run_stack(config: Config, mut stack: Stack, mut commands: tokio::sync::
         let port = config.source.port();
         stack.listen(port);
         event(
-            json!({"event":"ready", "abi":ABI, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1,"multiSourcePort":1,"openingTtl":1}),
+            json!({"event":"ready", "abi":ABI, "ctDatagrams":config.ct, "role":"server", "pid":std::process::id(), "source":config.source.to_string(), "synConfirmation":config.source.is_ipv4(),"roundSummary":1,"punchOptions":1,"multiSourcePort":1,"openingTtl":1}),
         );
         let connector=stack.connector();
         let mut peers=std::collections::HashMap::<PeerKey, PeerTask>::new();
@@ -430,7 +434,7 @@ async fn run_stack(config: Config, mut stack: Stack, mut commands: tokio::sync::
     } else {
         let udp = udp_endpoint()?;
         event(
-            json!({"event":"ready", "abi":ABI, "role":"client", "pid":std::process::id(), "source":config.source.to_string(), "udp":udp.local_addr()?.to_string()}),
+            json!({"event":"ready", "abi":ABI, "ctDatagrams":config.ct, "role":"client", "pid":std::process::id(), "source":config.source.to_string(), "udp":udp.local_addr()?.to_string()}),
         );
         let client = async {
             let mut datagrams = Datagrams::new(config.remote);

@@ -32,6 +32,10 @@ use crate::model::{ProjectionResolution, ProjectionVideo};
 
 pub(crate) const DESKTOP_PLAYER: &str = "ConWU-Moonlight.exe";
 const RESPONSE_LIMIT: usize = 32 * 1024;
+// The first launch after a display change or host restart can include
+// Sunshine's full hardware encoder probe. This deadline only covers the
+// stream process. Discovery, PIN exchange and cancellation remain separate.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(35);
 // GameStream's RTP, FEC and UDP headers also have to fit inside the 1280-byte tunnel MTU.
 const VIDEO_PACKET_SIZE: &str = "1120";
 
@@ -254,6 +258,11 @@ pub(crate) struct PlayerSession {
     pub(crate) drops: mpsc::Sender<(Target, companion::DroppedFiles)>,
 }
 
+fn player_scope(target: &Target, address: &str, identity: &str) -> Result<String> {
+    let scope = serde_json::to_vec(&(&target.record, &target.device, address, identity))?;
+    Ok(hex::encode(&conwu_core::crypto::hash(&scope)[..16]))
+}
+
 pub(crate) async fn play(
     program: PathBuf,
     directory: PathBuf,
@@ -266,23 +275,11 @@ pub(crate) async fn play(
     ensure!(surface_open(surface), "ConWU 桌面播放区已关闭");
     ensure!(!player_running()?, "请先结束当前 Projection 串流");
     video.validate()?;
-    let directory = directory.as_path();
-    super::write_state(directory, "portable.dat", b"")?;
+    // Moonlight indexes hosts by address before checking the UUID. A replaced
+    // Sunshine identity at the same virtual address otherwise polls forever.
     let job = DesktopJob::new()?;
     let address = format!("{}:{}", target.remote, target.port);
-    let applications = || async {
-        tokio::time::timeout(Duration::from_secs(12), async {
-            // The read-only busy check and paired app listing are independent.
-            // Neither pairing nor playback can start until both succeed.
-            let (_, names) = tokio::try_join!(
-                super::sunshine::game_stream_busy(target.local, target.remote, target.port),
-                list_apps(&job, &program, directory, &address),
-            )?;
-            Ok::<_, anyhow::Error>(names)
-        })
-        .await
-        .context("等待 Projection 对端响应超时")?
-    };
+    let info = super::sunshine::game_stream_info(target.local, target.remote, target.port);
     let display = DisplayMode::read(Some(surface));
     let dimensions = async {
         match video.resolution_mode {
@@ -291,25 +288,46 @@ pub(crate) async fn play(
             ProjectionResolution::Custom => Ok((video.width, video.height)),
         }
     };
-    let (mut names, (width, height)) = tokio::select! {
+    let ((_, identity), (width, height)) = tokio::select! {
         biased;
         _ = stop.cancelled() => return Ok(()),
-        result = async { tokio::try_join!(applications(), dimensions) } => result?,
+        result = async { tokio::try_join!(info, dimensions) } => result?,
     };
-    if names.is_none() {
+    let directory = directory.join(player_scope(&target, &address, &identity)?);
+    crate::store::reject_link(directory.parent().unwrap())?;
+    let existing_profile = directory.try_exists()?;
+    std::fs::create_dir_all(&directory)?;
+    crate::store::reject_link(&directory)?;
+    let directory = directory.as_path();
+    super::write_state(directory, "portable.dat", b"")?;
+    let applications = || async {
+        tokio::time::timeout(Duration::from_secs(12), list_apps(&job, &program, directory, &address))
+            .await.context("Moonlight 获取对端应用列表超时，请检查对端 Sunshine 状态")?
+    };
+    // A fresh portable profile cannot already be paired. Skip the two
+    // extra list processes on first use. Existing profiles still check the
+    // live app list, including when the other end has revoked pairing.
+    let names = if existing_profile {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(()),
+            result = applications() => result?,
+        }
+    } else {
+        None
+    };
+    let app = if let Some(names) = names.as_deref() {
+        desktop_app(names)?
+    } else {
         tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(()),
             result = connect_first_time(&job, &program, directory, &address, &companion) => result?,
         }
-        names = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Ok(()),
-            result = applications() => result?,
-        };
-    }
-    let names = names.context("对端未确认 Projection 自动连接，请检查两端授权")?;
-    let app = desktop_app(&names)?;
+        // The bundled host publishes Desktop. The streaming client still
+        // verifies pairing and looks up this exact app on the live host.
+        "Desktop"
+    };
     if stop.is_cancelled() {
         return Ok(());
     }
@@ -332,8 +350,10 @@ pub(crate) async fn play(
         "auto",
         "--display-mode",
         "windowed",
+        // Moonlight only grabs the keyboard while mouse capture is active.
+        // Releasing the mouse or losing focus restores local system shortcuts.
         "--capture-system-keys",
-        "fullscreen",
+        "always",
     ];
     if display.is_ok_and(|display| {
         display.refresh_hz > 1 && u32::from(video.fps) <= display.refresh_hz + 1
@@ -352,7 +372,7 @@ pub(crate) async fn play(
     if let Some(output) = player.stdout.take() {
         tokio::spawn(read_file_drops(output, target.clone(), drops));
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
+    let deadline = tokio::time::Instant::now() + FIRST_FRAME_TIMEOUT;
     let mut window_check = tokio::time::interval(Duration::from_millis(25));
     window_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut started = false;
@@ -385,7 +405,7 @@ pub(crate) async fn play(
                 }
                 if !started && !ending && tokio::time::Instant::now() >= deadline {
                     close_player(&mut player, pid, surface).await;
-                    bail!("远控播放窗口未能打开，请重新连接");
+                    bail!("串流首帧等待超时，请检查对机显示器和 Sunshine 编码器状态");
                 }
             }
         }
@@ -413,6 +433,25 @@ async fn read_file_drops(output: tokio::process::ChildStdout, target: Target, dr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_addresses_do_not_reuse_a_different_sunshine_identity() -> Result<()> {
+        let mut target = Target {
+            record: "network-a".into(), carrier: "conwutun".into(), device: "pc-a".into(),
+            local: "10.1.0.1".parse()?, remote: "10.1.0.2".parse()?, interface: 1, port: 48289,
+        };
+        let addr = "10.1.0.2:48289";
+        let original = player_scope(&target, addr, "host-a")?;
+        assert_eq!(original, player_scope(&target, addr, "host-a")?);
+        assert_ne!(original, player_scope(&target, addr, "host-b")?);
+        assert_ne!(original, player_scope(&target, "10.1.0.2:48290", "host-a")?);
+        target.device = "pc-b".into();
+        assert_ne!(original, player_scope(&target, addr, "host-a")?);
+        target.device = "pc-a".into();
+        target.record = "network-b".into();
+        assert_ne!(original, player_scope(&target, addr, "host-a")?);
+        Ok(())
+    }
 
     #[test]
     fn desktop_selection_prefers_the_named_desktop_and_rejects_an_ambiguous_list() {

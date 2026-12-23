@@ -20,6 +20,28 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+// Ordinary CT invitations are limited to the explicit or observed endpoint.
+// Apply a common conservative budget across listeners, clients and IP families.
+// Do not prune immediately on cancellation: NAT half-open state can outlive us.
+pub(crate) const CT_STEP: Duration = Duration::from_millis(conwutun::nat::STEP_MS as u64);
+async fn admit_ct_peer(peer: SocketAddr) -> Result<()> {
+    use conwutun::nat::{MAX_PENDING, media_port, unicast};
+    use std::collections::VecDeque;
+    use tokio::{sync::Mutex, time::Instant};
+    static RECENT: Mutex<VecDeque<Instant>> = Mutex::const_new(VecDeque::new());
+    ensure!(unicast(peer.ip()) && media_port(peer.port()), "Conwutun 目标属于保留地址或端口");
+    let mut recent = RECENT.lock().await;
+    while recent.front().is_some_and(|at| at.elapsed() >= Duration::from_secs(120)) {
+        recent.pop_front();
+    }
+    ensure!(recent.len() < usize::from(MAX_PENDING), "Conwutun 正在等待网关释放连接");
+    if let Some(at) = recent.back() {
+        tokio::time::sleep_until(*at + CT_STEP).await;
+    }
+    recent.push_back(Instant::now());
+    Ok(())
+}
+
 struct HelperRoute {
     server: bool,
     source: SocketAddr,
@@ -154,6 +176,7 @@ type HandshakeStages = HashMap<(SocketAddr, &'static str), (i64, Option<u32>)>;
 
 #[derive(Clone)]
 pub struct Control {
+    ct: bool,
     commands: mpsc::Sender<Value>,
     pending: Arc<Mutex<PendingCommands>>,
     peers: Arc<Mutex<HashMap<SocketAddr, SocketAddr>>>,
@@ -202,7 +225,7 @@ impl Control {
                 }
             }
         });
-        Self { commands, pending, peers: Default::default(), peer_opened: Default::default(),
+        Self { ct: false, commands, pending, peers: Default::default(), peer_opened: Default::default(),
             bridge_socket: Default::default(), collision_batches: Default::default(),
             handshake_stages: Default::default(), source, confirms_syn: true, round_summary: false,
             phantun_punch_options: false, multi_source_port: false, opening_ttl: false }
@@ -229,6 +252,7 @@ impl Control {
         options: PhantunPunchOptions,
     ) -> Result<()> {
         ensure!(peer.is_ipv4() && hello.len() <= 128, "协同探测参数无效");
+        if self.ct { admit_ct_peer(peer).await?; }
         let mut command = json!({"command":"punch","peer":peer.to_string()});
         if !hello.is_empty() {
             command["hello"] = json!(hex::encode(hello));
@@ -250,6 +274,7 @@ impl Control {
             return self.punch_with_options(peer, &[], options).await;
         }
         ensure!(peer.is_ipv4(), "协同探测需要 IPv4");
+        if self.ct { admit_ct_peer(peer).await?; }
         let mut command = json!({"command":"round-punch","peer":peer,"round":round.simple().to_string()});
         self.apply_phantun_options(&mut command, options);
         self.commands.send(command).await?;
@@ -266,7 +291,7 @@ impl Control {
         mimic: bool,
         options: PhantunPunchOptions,
     ) -> Result<u64> {
-        ensure!(self.confirms_syn && peer.is_ipv4(), "承载不支持 TCP SYN 发送确认");
+        ensure!(!self.ct && self.confirms_syn && peer.is_ipv4(), "承载不支持 TCP SYN 发送确认");
         if mimic || !self.round_summary { return self.probe(peer, wait, mimic.then_some(round)).await; }
         let mut command = json!({"command":"round-probe","peer":peer,"round":round.simple().to_string()});
         self.apply_phantun_options(&mut command, options);
@@ -321,7 +346,7 @@ impl Control {
     }
 
     pub async fn probe(&self, peer: SocketAddr, wait: Duration, pairing_round: Option<uuid::Uuid>) -> Result<u64> {
-        ensure!(self.confirms_syn && peer.is_ipv4(), "承载不支持 TCP SYN 发送确认");
+        ensure!(!self.ct && self.confirms_syn && peer.is_ipv4(), "承载不支持 TCP SYN 发送确认");
         let command = match pairing_round {
             Some(round) => json!({"command":"pair-probe", "peer":peer, "round":round.simple().to_string()}),
             None => json!({"command":"probe", "peer":peer}),
@@ -450,9 +475,13 @@ async fn spawn(
     stop: &CancellationToken,
 ) -> Result<(Helper, SocketAddr, Option<Control>)> {
     ensure!(conwu_core::code::raw_tcp_mode(mode), "无法启动未知原始承载");
+    if mode == "conwutun" {
+        ensure!(conwutun::nat::media_port(source.port()), "Conwutun 本地端口保留");
+        if !server { admit_ct_peer(remote).await?; }
+    }
     let executable = engine.components.join(format!(
         "{}{}",
-        if mode == "phantun" {
+        if matches!(mode, "phantun" | "conwutun") {
             "conwu-phantun"
         } else {
             "conwu-raw"
@@ -556,7 +585,8 @@ async fn spawn(
                         ensure!(
                             v["abi"] == 1
                                 && v["pid"].as_u64() == Some(child.id().unwrap_or(0) as u64)
-                                && v["source"] == source.to_string(),
+                                && v["source"] == source.to_string()
+                                && (mode != "conwutun" || v["ctDatagrams"] == true),
                             "承载组件身份不符"
                         );
                         return Ok(v);
@@ -724,6 +754,7 @@ async fn spawn(
         }
     });
     let control = server.then(|| Control {
+        ct: mode == "conwutun",
         commands: commands.clone(),
         pending,
         peers,
@@ -734,9 +765,9 @@ async fn spawn(
         source,
         confirms_syn: ready["synConfirmation"] == true,
         round_summary: ready["roundSummary"] == 1,
-        phantun_punch_options: conwu_core::code::raw_tcp_mode(mode) && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
-        multi_source_port: conwu_core::code::raw_tcp_mode(mode) && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
-        opening_ttl: ready["openingTtl"] == 1,
+        phantun_punch_options: conwu_core::code::legacy_raw_prediction(mode) && (ready["punchOptions"] == 1 || ready["punchOptions"] == true),
+        multi_source_port: conwu_core::code::legacy_raw_prediction(mode) && (ready["multiSourcePort"] == 1 || ready["multiSourcePort"] == true),
+        opening_ttl: mode != "conwutun" && ready["openingTtl"] == 1,
     });
     Ok((
         Helper {
@@ -1518,7 +1549,7 @@ pub(crate) async fn open_collision_opener(
     peer: SocketAddrV4,
     observer: SocketAddr,
 ) -> Result<CandidateReceiver> {
-    ensure!(conwu_core::code::raw_tcp_mode(mode), "该承载不支持多源口碰撞");
+    ensure!(conwu_core::code::legacy_raw_prediction(mode), "该承载不支持多源口碰撞");
     ensure!(crate::discovery::raw_route(peer.into())? == local.ip(), "碰撞对端未使用对应的物理出口");
     let socket = bind_bridge().await?;
     let capture = Capture::RemoteEndpoint(peer);
@@ -1775,6 +1806,25 @@ fn run(executable: &str, args: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn ct_raw_invitation_excludes_reserved_targets_and_legacy_rounds() -> anyhow::Result<()> {
+        let mut control = super::Control::test_probe_control("10.1.2.3:44680".parse()?, true);
+        control.ct = true;
+        let round = uuid::Uuid::new_v4();
+        for target in ["127.0.0.1:44680", "169.254.169.254:44680", "10.1.2.4:443", "10.1.2.4:47989"] {
+            let peer = target.parse()?;
+            assert!(control.punch(peer, &[]).await.is_err());
+            assert!(control.round_punch(peer, round).await.is_err());
+        }
+        let peer = "10.1.2.4:44680".parse()?;
+        assert!(control.probe(peer, std::time::Duration::from_millis(100), None).await.is_err());
+        control.punch(peer, &[]).await?;
+        let start = std::time::Instant::now();
+        control.round_punch(peer, round).await?;
+        assert!(start.elapsed() >= super::CT_STEP.saturating_sub(std::time::Duration::from_millis(1)));
+        Ok(())
+    }
+
     #[test]
     fn fallback_receiver_error_preserves_address_in_use() {
         #[cfg(windows)]

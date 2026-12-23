@@ -1582,7 +1582,7 @@ index 1e9e9d1..04c7ac1 100644
      virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
 
 diff --git a/app/streaming/video/overlaymanager.cpp b/app/streaming/video/overlaymanager.cpp
-index ab1da16..b4d668f 100644
+index ab1da16..7ad7ac9 100644
 --- a/app/streaming/video/overlaymanager.cpp
 +++ b/app/streaming/video/overlaymanager.cpp
 @@ -1,8 +1,163 @@
@@ -1714,10 +1714,10 @@ index ab1da16..b4d668f 100644
 +    font.setPixelSize(fontSize);
 +    font.setWeight(QFont::Normal);
 +    const QFontMetrics metrics(font);
-+    constexpr int horizontalPadding = 7;
-+    constexpr int verticalPadding = 5;
-+    constexpr int rowHeight = 16;
-+    int width = 83;
++    const int horizontalPadding = qRound(fontSize * 7.0 / 12.0);
++    const int verticalPadding = qRound(fontSize * 5.0 / 12.0);
++    const int rowHeight = qMax(metrics.height(), qRound(fontSize * 4.0 / 3.0));
++    int width = qRound(fontSize * 83.0 / 12.0);
 +    for (const auto& row : rows) {
 +        width = qMax(width, metrics.horizontalAdvance(row));
 +    }
@@ -1734,7 +1734,7 @@ index ab1da16..b4d668f 100644
 +    painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
 +    painter.setPen(Qt::NoPen);
 +    painter.setBrush(QColor(12, 16, 22, 160));
-+    painter.drawRoundedRect(image.rect(), 5, 5);
++    painter.drawRoundedRect(image.rect(), verticalPadding, verticalPadding);
 +    painter.setFont(font);
 +    painter.setPen(QColor(248, 249, 251));
 +    int baseline = verticalPadding + metrics.ascent();
@@ -1749,13 +1749,17 @@ index ab1da16..b4d668f 100644
  OverlayManager::OverlayManager() :
      m_Renderer(nullptr),
      m_FontData(Path::readDataFile("ModeSeven.ttf"))
-@@ -122,6 +277,17 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
+@@ -122,6 +277,21 @@ void OverlayManager::notifyOverlayUpdated(OverlayType type)
          return;
      }
 
 +#ifdef Q_OS_WIN32
 +    if (type == OverlayType::OverlayDebug && ConwuProjection::requested()) {
-+        auto next = m_Overlays[type].enabled ? projectionStatsPanel(m_Overlays[type].text, 12) : nullptr;
++        // The desktop supplies physical pixels, including the current monitor DPI.
++        // Read only when the existing stats texture is refreshed.
++        const auto px = quintptr(GetPropW(ConwuProjection::surface(), L"ConWU.Projection.StatsFontPx"));
++        const int fontSize = px >= 9 && px <= 72 ? int(px) : 15;
++        auto next = m_Overlays[type].enabled ? projectionStatsPanel(m_Overlays[type].text, fontSize) : nullptr;
 +        auto old = static_cast<SDL_Surface*>(SDL_AtomicSetPtr(
 +            reinterpret_cast<void**>(&m_Overlays[type].surface), next));
 +        m_Renderer->notifyOverlayUpdated(type);

@@ -705,9 +705,27 @@ impl App {
             }
         }
     }
+    #[cfg(windows)]
+    fn set_projection_shortcuts(next: &mut crate::model::Database, action: &Value) -> Result<()> {
+        use crate::projection::shortcuts::{default_hotkeys, valid_hotkeys};
+        let keys: [u16; 5] = serde_json::from_value(action["hotkeys"].clone())?;
+        ensure!(valid_hotkeys(&keys), "快捷键无效或重复");
+        let stored = next.device_settings.get("projectionShortcuts").cloned()
+            .unwrap_or_else(|| json!(default_hotkeys()));
+        ensure!(stored == action["previousHotkeys"], "快捷键已修改，请重新打开快捷键窗口");
+        next.device_settings["projectionShortcuts"] = json!(keys);
+        Ok(())
+    }
     async fn execute(self: &Arc<Self>, body: &Value) -> Result<Value> {
         let id = body["networkId"].as_str().unwrap_or("");
         match body["method"].as_str().unwrap_or("") {
+            #[cfg(windows)]
+            "projection-shortcuts" => {
+                let mut next = self.db.read().unwrap().clone();
+                Self::set_projection_shortcuts(&mut next, body)?;
+                self.commit(next)?;
+                Ok(Value::Null)
+            }
             #[cfg(windows)]
             "projection-connect" => self.request_projection(
                 id,
@@ -923,7 +941,7 @@ impl App {
                     }
                     settings
                 };
-                if settings.ct_profile.is_some() {
+                if settings.ct_profile.is_some() && !settings.ct_mesh {
                     let original = index.map(|i| &next.configurations[i].settings);
                     let bound = next.networks.iter().any(|n| n.configuration_id == id);
                     crate::ct_desktop::bind_selection(&self.store, &mut settings, original, bound)?;
@@ -965,7 +983,7 @@ impl App {
                         );
                     }
                     ensure!(
-                        n.desktop_pair() == settings.is_ct(),
+                        n.desktop_pair() == (settings.is_ct() && !settings.ct_mesh),
                         "请为 Conwutun 创建独立网络"
                     );
                     n.settings = settings.clone();
@@ -995,7 +1013,7 @@ impl App {
                     ensure!(p.pair.mode == c.settings.mode()?, "协议与网络身份不符");
                 }
                 ensure!(
-                    n.desktop_pair() == c.settings.is_ct(),
+                    n.desktop_pair() == (c.settings.is_ct() && !c.settings.ct_mesh),
                     "请为 Conwutun 创建独立网络"
                 );
                 n.configuration_id = id.into();
@@ -1044,7 +1062,7 @@ impl App {
             .chain(recent.keys().copied()).chain([source]).collect();
         let nearby = std::iter::once(0).chain((1..=32).flat_map(|offset| [offset, -offset]))
             .filter_map(|offset| preferred.checked_add_signed(offset))
-            .find(|&port| port >= 1024 && !reserved.contains(&port) && local_port_available(port));
+            .find(|&port| conwutun::nat::media_port(port) && !reserved.contains(&port) && local_port_available(port));
         let port = match nearby {
             Some(port) => port,
             None => {
@@ -1111,7 +1129,14 @@ impl App {
                 !next.networks.iter().any(|n| n.configuration_id == cid),
                 "请为新网络保存独立设置"
             );
-            if settings.is_ct() && settings.ct_profile.is_some() {
+            // An unbound draft saved by the first 1.6.4.1 UI has a mode but
+            // no provisioned identity. Only migrate a new local enrollment.
+            if action["localEnrollment"] == true && settings.is_ct() && !settings.ct_mesh
+                && settings.ct_profile.is_some() && settings.conwutun.is_none()
+            {
+                settings.ct_mesh = true;
+            }
+            if settings.is_ct() && settings.ct_profile.is_some() && !settings.ct_mesh {
                 let original = settings.clone();
                 crate::ct_desktop::bind_selection(&self.store, &mut settings, Some(&original), true)?;
                 let requested = action["requestedVirtualIp"].as_str().unwrap_or("");
@@ -1124,7 +1149,7 @@ impl App {
                 }
             }
             settings.validate()?;
-            if settings.is_ct() {
+            if settings.is_ct() && !settings.ct_mesh {
                 let n = Network {
                     projection: Default::default(),
                     legacy_adapter: None,
@@ -1189,7 +1214,8 @@ impl App {
             if !settings.existing_only() {
                 settings.listen_port = self.fresh_listen_port(&next, settings.listen_port, settings.source_port)?;
             }
-            while next.networks.iter().any(|n| {
+            while (settings.ct_mesh && !conwutun::nat::media_port(settings.listen_port))
+                || next.networks.iter().any(|n| {
                 n.settings.listen_port == settings.listen_port
                     || n.settings.source_port == settings.listen_port
             }) {
@@ -1260,7 +1286,7 @@ impl App {
                 let mode = action["mode"].as_str().unwrap_or("phantun");
                 ensure!(
                     conwu_core::code::valid_mode(mode),
-                    "请选择 Phantun、Mimic 或 TCP"
+                    "请选择 Phantun、Mimic、TCP 或 Conwutun"
                 );
                 let entry = crate::model::Entry {
                     peer_slot: 0,
@@ -1268,6 +1294,7 @@ impl App {
                 };
                 let endpoints = discovery::resolve(
                     &[entry],
+                    44680,
                     mode,
                     &self.engine.pkarr,
                     &Settings::default().pkarr_gateways,
@@ -1320,6 +1347,10 @@ impl App {
             settings.local_port_range = serde_json::from_value(action["localPortRange"].clone())?;
             let local_port_range = settings.local_port_range;
             settings.path_selection = format!("{}-only", code.mode);
+            if settings.is_ct() {
+                settings.ct_mesh = true;
+                settings.ct_profile = Some(crate::ct_desktop::Profile::Fast);
+            }
             let mut reserved = next
                 .networks
                 .iter()
@@ -1381,6 +1412,7 @@ impl App {
             settings.validate()?;
             let rows = discovery::detailed(
                 &settings.existing_entries,
+                settings.listen_port,
                 settings.mode()?,
                 &self.engine.pkarr,
                 &settings.pkarr_gateways,
@@ -1430,21 +1462,15 @@ impl App {
                 let mut requested: crate::model::ProjectionSettings = serde_json::from_value(action["projection"].clone())?;
                 if action["previous"].get("video").is_none() { expected.video = n.projection.video; }
                 if action["projection"].get("video").is_none() { requested.video = n.projection.video; }
+                if action["previous"].get("statsScale").is_none() { expected.stats_scale = n.projection.stats_scale; }
+                if action["projection"].get("statsScale").is_none() { requested.stats_scale = n.projection.stats_scale; }
                 if action["previous"].get("showStats").is_none() { expected.show_stats = n.projection.show_stats; }
                 if action["projection"].get("showStats").is_none() { requested.show_stats = n.projection.show_stats; }
                 ensure!(n.projection == expected, "远控设置已修改，请刷新后重试");
                 requested.validate(&n.settings)?;
                 let mut next = self.db.read().unwrap().clone();
-                if let Some(raw) = action.get("hotkeys") {
-                    use crate::projection::shortcuts::{default_hotkeys, valid_hotkeys};
-                    let keys: [u16; 5] = serde_json::from_value(raw.clone())?;
-                    ensure!(valid_hotkeys(&keys), "快捷键无效或重复");
-                    let stored = next.device_settings.get("projectionShortcuts").cloned()
-                        .unwrap_or_else(|| json!(default_hotkeys()));
-                    ensure!(stored == action["previousHotkeys"], "快捷键已修改，请重新打开设置");
-                    if stored != *raw {
-                        next.device_settings["projectionShortcuts"] = json!(keys);
-                    }
+                if action.get("hotkeys").is_some() {
+                    Self::set_projection_shortcuts(&mut next, action)?;
                 }
                 next.networks.iter_mut().find(|network| network.id == id).unwrap().projection = requested;
                 self.commit(next)?;
@@ -1486,6 +1512,7 @@ impl App {
                 } else {
                     discovery::resolve(
                         &local,
+                        n.settings.listen_port,
                         n.settings.mode()?,
                         &self.engine.pkarr,
                         &n.settings.pkarr_gateways,
@@ -1500,7 +1527,7 @@ impl App {
                 endpoints.retain(|e| {
                     conwu_core::code::valid_endpoint(e)
                         && (e.is_ipv4()
-                            || conwu_core::code::stream_mode(n.settings.mode().unwrap()))
+                            || conwu_core::code::ipv6_entry_mode(n.settings.mode().unwrap()))
                         && (family.is_empty()
                             || if family == "ipv4" {
                                 e.is_ipv4()
@@ -1703,6 +1730,7 @@ impl App {
                         owner_key: p.owner_key.clone(),
                         mode: p.pair.mode.clone(),
                         entries,
+                        entry_port: Some(n.host_port()),
                         bootstrap: n.bootstrap.clone(),
                         pkarr_gateways: n.settings.pkarr_gateways.clone(),
                     });
@@ -1923,7 +1951,7 @@ impl App {
         let targets = if n.entries.is_empty() {
             n.bootstrap.iter().filter_map(|s| s.parse().ok()).collect()
         } else {
-            discovery::resolve(&n.entries, &n.mode, &self.engine.pkarr, &n.pkarr_gateways).await
+            discovery::resolve(&n.entries, n.entry_port.unwrap_or_else(|| Settings::default().listen_port), &n.mode, &self.engine.pkarr, &n.pkarr_gateways).await
         };
         for endpoint in targets {
             let token = self.engine.cancel.child_token();
@@ -2042,7 +2070,7 @@ fn free_port(reserved: &[u16]) -> Result<u16> {
     // UI/HTTPS connections can otherwise take that port before boot binds it.
     for _ in 0..256 {
         let port = rand::thread_rng().gen_range(20000..30000);
-        if !reserved.contains(&port) && local_port_available(port) {
+        if !reserved.contains(&port) && conwutun::nat::media_port(port) && local_port_available(port) {
             return Ok(port);
         }
     }

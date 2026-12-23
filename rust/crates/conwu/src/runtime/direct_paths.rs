@@ -150,7 +150,7 @@ impl Engine {
                 MEMBER_PATH_WINDOW
             },
             stop,
-            Duration::ZERO,
+            if mode == "conwutun" { crate::raw::CT_STEP } else { Duration::ZERO },
             |peer, source| async move {
                 let tier = if public_peers.contains(&peer) { 2 } else { usize::from(paths.ipv6 == Some(peer)) };
                 attempted[tier].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -209,7 +209,9 @@ impl Engine {
             return false;
         };
         let window = MEMBER_PATH_WINDOW;
-        let pacing = if stream_mode(mode) {
+        let pacing = if mode == "conwutun" {
+            crate::raw::CT_STEP
+        } else if stream_mode(mode) {
             Duration::from_millis(u64::from(network.settings.pacing_interval_ms.unwrap_or(0)))
         } else {
             Duration::ZERO

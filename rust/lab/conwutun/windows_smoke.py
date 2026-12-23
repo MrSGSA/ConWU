@@ -241,10 +241,10 @@ def browser_smoke(control):
         require(field("ctProfile").first.is_checked(), "missing default profile")
         choose("d-stealth")
         section("discovery")
-        field("ctService").fill("https://coord.example.invalid:24443/owner/stream")
+        field("url").fill("https://coord.example.invalid:24443/owner/stream")
         draft = page.evaluate("settingsDto()")
         require(
-            draft["connectionSource"] == "custom" and draft["tcpStun"] == []
+            draft["connectionSource"] == "custom" and draft["ctMesh"]
             and "conwutun" not in draft and draft["ctProfile"] == "d-stealth",
             "the editor must not create credentials or enable gateway mapping",
         )
@@ -254,25 +254,19 @@ def browser_smoke(control):
         require(field("ctProfile").last.is_checked(), "coordinator profile was lost")
         section("discovery")
         require(
-            field("ctService").input_value() == draft["service"],
+            field("url").input_value() == draft["service"],
             "signed coordinator address was lost",
         )
-        bound = page.evaluate("""() => workspaceState.configurations.find(
-            c=>c.settings.ctProfile==='d-stealth')?.settings.conwutun""")
-        require(
-            bound and bound["connection"]["pre_punch"] and bound["connection"]["autoMap"]
-            and not bound["connection"]["background"] and bound["role"] == "server"
-            and bound["credential"] == "ct-server.json" and bound["profile"] == "d-stealth",
-            "the local template's authorization or policy was overwritten",
-        )
+        require(page.evaluate("settingsDto().ctMesh && !settingsDto().conwutun"), "template leaked into network")
         section("network")
         page.locator('input[name="mode"][value="existing"]').check()
         choose("d-fast")
         section("entry")
-        field("ctEntry").fill("192.0.2.99:30400")
-        page.locator('[data-ui-action="save-editor"]').click()
-        page.get_by_text("已有入口与本机授权不符", exact=False).first.wait_for()
-        field("ctEntry").fill("192.0.2.2:30400")
+        entry = page.locator('[data-entry-index="0"]')
+        entry.fill("txt://entry.example.org#conwu1")
+        field("refresh").fill("73")
+        section("port")
+        field("listen").fill("45123")
         save()
         require(
             page.locator('input[name="mode"][value="existing"]').is_checked(),
@@ -281,22 +275,22 @@ def browser_smoke(control):
         section("profile")
         require(field("ctProfile").first.is_checked(), "direct profile was lost")
         section("entry")
-        require(field("ctEntry").input_value() == "192.0.2.2:30400", "direct entry was lost")
-        bound = page.evaluate("""() => workspaceState.configurations.find(
-            c=>c.settings.ctProfile==='d-fast')?.settings.conwutun""")
-        require(
-            bound and bound["credential"] == "ct-pair.key"
-            and bound["connection"]["mode"] == "direct" and bound["profile"] == "d-fast"
-            and {"pre_punch", "prePunch", "background", "autoMap"}.isdisjoint(bound["connection"]),
-            "coordinator or unrelated profile leaked to direct setup",
-        )
+        require(entry.input_value() == "txt://entry.example.org#conwu1", "subscription was lost")
+        require(field("refresh").input_value() == "73", "refresh was lost")
+        section("port")
+        require(field("listen").input_value() == "45123", "listener was lost")
+        section("entry")
+        entry.fill("2001:db8::5")
+        page.locator('[data-ui-action="test-entry"]').click()
+        page.get_by_text("[2001:db8::5]:45123", exact=True).first.wait_for()
+        entry.fill("txt://entry.example.org#conwu1")
         page.locator('#network-dialog [aria-label="关闭网络设置"]').click()
         browser.close()
     require(not errors, f"panel errors {errors}")
     return {
         "direct_profiles": 2,
         "signed_profiles": 2,
-        "gateway_and_pre_punch_persistence": True,
+        "entry_port_refresh_persistence": True,
         "persistence": True,
         "page_errors": 0,
     }

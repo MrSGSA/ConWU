@@ -47,7 +47,7 @@ const OPENER_LEAD: Duration = Duration::from_millis(500);
 pub(crate) const ACTIVE_WINDOW: Duration = OPENER_LEAD.saturating_add(WINDOW);
 
 pub(crate) fn supported(mode: &str) -> bool {
-    conwu_core::code::supports_coordinated_direct_paths(mode)
+    conwu_core::code::stream_mode(mode) || conwu_core::code::legacy_raw_prediction(mode)
 }
 
 pub(crate) fn enabled(state: &Value) -> bool {

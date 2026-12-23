@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use conwu_core::{
-    code::{DirectCode, raw_tcp_mode, stream_mode},
+    code::{DirectCode, legacy_raw_prediction, raw_tcp_mode, stream_mode},
     crypto as c,
     identity::{self, Member, Profile},
     link::{self, Link},
@@ -27,6 +27,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::{sync::{CancellationToken, DropGuard}, task::TaskTracker};
 
 mod candidates;
+mod ct_mesh;
 mod tcp_prediction;
 mod reconnect;
 mod direct_paths;
@@ -583,6 +584,7 @@ impl CarrierDial {
 }
 struct Peer {
     link: Link,
+    ct: ct_mesh::Session,
     routes: BTreeMap<String, Route>,
     chosen: Option<String>,
     drain: Option<mobility::RouteDrain>,
@@ -863,7 +865,7 @@ impl Engine {
         if !network.enabled {
             return self.remove(&network.id).await;
         }
-        if network.settings.is_ct() {
+        if network.desktop_pair() {
             ensure!(
                 self.current(&network.id).is_none(),
                 "已有旧承载不能转换为 Conwutun"
@@ -900,6 +902,7 @@ impl Engine {
                 let next_peer = remote_member(profile)
                     .map(|m| {
                         Ok::<_, anyhow::Error>(Peer {
+                            ct: Default::default(),
                             link: Link::new(profile.member.slot, m.slot, *profile.shared_key(&m)?)?,
                             routes: BTreeMap::new(),
                             chosen: None,
@@ -977,6 +980,7 @@ impl Engine {
             .and_then(|d| d.members.iter().find(|m| m.slot != profile.member.slot))
             .map(|m| {
                 Ok::<_, anyhow::Error>(Peer {
+                    ct: Default::default(),
                     link: Link::new(profile.member.slot, m.slot, *profile.shared_key(m)?)?,
                     routes: BTreeMap::new(),
                     chosen: None,
@@ -1583,7 +1587,7 @@ impl Engine {
         let config = running.config.read().unwrap().clone();
         let profile = config.profile.as_ref().unwrap();
         let mode = config.settings.mode()?;
-        if !config.settings.existing_only() && !stream_mode(mode) {
+        if endpoint.is_ipv4() && !config.settings.existing_only() && !stream_mode(mode) {
             let control = self
                 .raw_controls
                 .lock()
@@ -1615,7 +1619,7 @@ impl Engine {
             if source_port != config.settings.source_port {
                 let _ = self.events.try_send(Event::Log {
                     level: "INFO".into(),
-                    text: format!("网络 {}：Phantun 现有入口使用新源端口 {} 重连", config.name, source_port),
+                    text: format!("网络 {}：{mode} 现有入口使用新源端口 {} 重连", config.name, source_port),
                 });
             }
             let (pipe, released) = crate::raw::connect(
@@ -2386,7 +2390,7 @@ impl Engine {
         let mut create = json!({
             "Endpoint":endpoint.map(|endpoint| endpoint.to_string()).unwrap_or_default(),"HostRoom":host.ticket.code,"Commitment":host.key.commitment,
             "Mode":mode,"Ready":true,"TcpPrediction":prediction.is_some() || trickle && stream_mode(mode),
-            "RawHostPrediction":raw_tcp_mode(mode) && n.settings.manual_endpoint.is_empty(),
+            "RawHostPrediction":legacy_raw_prediction(mode) && n.settings.manual_endpoint.is_empty(),
             "RawMultiCandidate":true,"RawRoundSync":true,"MimicEndpointRotation":mode == "mimic","ProbePlan":probe,"ProbeHash":probe_hash
         });
         if let Some(gateway) = gateway { create["GatewayEndpoint"] = json!(gateway); }
@@ -2402,7 +2406,7 @@ impl Engine {
         }
         if trickle { create[crate::assistance::TRICKLE] = json!(1); }
         if automatic && (probe.is_some() || trickle) {
-            if raw_tcp_mode(mode) { create["RawPairRoles"] = json!(1); }
+            if legacy_raw_prediction(mode) { create["RawPairRoles"] = json!(1); }
             crate::assistance::raw_collision::advertise(&mut create, mode, n.settings.disable_symmetric_collision);
         }
         create[crate::assistance::FORECAST_CAPABILITY] = json!(1);
@@ -2443,7 +2447,7 @@ impl Engine {
         }
         if probe.is_some()
             && let Some(path) = prediction.or_else(|| {
-                same_source.filter(|_| raw_tcp_mode(mode))
+                same_source.filter(|_| legacy_raw_prediction(mode))
                     .and_then(|path| tcp_prediction::ObservedPath::new(path.local, path.mapped, path.observer))
             })
         {
@@ -2725,7 +2729,7 @@ impl Engine {
                                     updated["LocalPathSummary"]["attemptedIpv4"] = json!(1);
                                     host.pair_log("INFO", format!("首配主机启动 round={round} generation={} {}",
                                         updated["GuestGeneration"].as_str().unwrap_or("legacy"), direct_paths::summary_fields(&updated["LocalPathSummary"])));
-                                    if raw_roles || updated["RawHostPrediction"] == true {
+                                    if raw_roles || updated["Mode"].as_str().is_some_and(legacy_raw_prediction) && updated["RawHostPrediction"] == true {
                                         let result = tokio::select! {
                                             _=token.cancelled()=>return,
                                             result=host.raw_pair_probe(&task_id, peer, (&client, &updated), round, same_source, &token)=>result,
@@ -2953,7 +2957,15 @@ impl Engine {
                         .find(|(_, r)| r.verified)
                         .map(|(id, _)| id.clone());
                 }
-                let connected = peer.chosen.is_some() && peer.link.connected();
+                let authenticated = peer.chosen.is_some() && peer.link.connected();
+                if authenticated && n.settings.ct_mesh
+                    && let Some(offer) = peer.ct.tick(&peer.link, &n.settings, !profile.owner_private.is_empty())
+                    && let Ok(Some(frame)) = peer.link.synchronize(&offer)
+                    && let Some(route) = peer.chosen.as_ref().and_then(|id| peer.routes.get(id))
+                {
+                    let _ = route.tx.try_send(link::wrap(&profile.pair.network, &frame).unwrap());
+                }
+                let connected = authenticated && (!n.settings.ct_mesh || peer.ct.ready());
                 if connected && !n.paused && !running.pair_delivery_pending() {
                     let degraded = peer.chosen.as_ref().and_then(|id| peer.routes.get(id)).and_then(|route| {
                         if route.missed_pongs >= 2 { Some("keepalive_loss") }
@@ -3170,7 +3182,12 @@ impl Engine {
                 } else {
                     0
                 };
-                if let Ok(Some(bytes)) = peer.link.data(&packet, lane) {
+                let data = if n.settings.ct_mesh {
+                    if peer.link.connected() && route.verified { peer.ct.seal(&packet) } else { None }
+                } else {
+                    peer.link.data(&packet, lane).ok().flatten()
+                };
+                if let Some(bytes) = data {
                     if route
                         .tx
                         .try_send(link::wrap(&profile.pair.network, &bytes).unwrap())
@@ -3323,6 +3340,7 @@ impl Engine {
             }).and_then(|observed| tcp_prediction::ObservedPath::for_report(observed, endpoint));
             (endpoint, prediction, None)
         };
+        let prediction = prediction.filter(|_| stream_mode(mode) || legacy_raw_prediction(mode));
         if prewarm.is_none() && temporary && !needs_dedicated_sample && let Some(base) = prediction {
             let prepared = tokio::select! {
                 _ = running.cancel.cancelled() => return false,
@@ -3364,7 +3382,7 @@ impl Engine {
                         wait: true,
                         prediction: prediction.is_some(),
                         finished,
-                        collision: !settings.disable_symmetric_collision,
+                        collision: crate::assistance::raw_collision::supported(mode) && !settings.disable_symmetric_collision,
                     },
                 )
                 .await?;
@@ -3425,7 +3443,7 @@ impl Engine {
         let (round, delay) = (*round, *delay);
         let peer_boot = state["PeerBoot"].as_str().and_then(|id| id.parse().ok());
         let collision_deadline = crate::assistance::raw_collision::member_deadline(&state, rtt);
-        let collision_deadline = collision_deadline.filter(|_| !settings.disable_symmetric_collision);
+        let collision_deadline = collision_deadline.filter(|_| crate::assistance::raw_collision::supported(mode) && !settings.disable_symmetric_collision);
         let admitted = {
             let mut reconnect = running.reconnect.lock().unwrap();
             let admitted = reconnect.begin(round, peer_boot, &request);
@@ -3444,7 +3462,7 @@ impl Engine {
         }
         if prewarm.is_none() { self.member_readiness(running, admitted.err().unwrap_or("scheduled")); }
         if admitted.is_err() { return true; }
-        let predicts = state["TcpPrediction"] == true;
+        let predicts = prediction.is_some() && state["TcpPrediction"] == true;
         let path = prediction.filter(|_| predicts);
         let private = (temporary && prediction.is_some()).then(|| raw_reconnect.take()).flatten();
         let (raw_private, tcp_private) = if isolated_raw { (private, None) } else { (None, private) };
@@ -3492,7 +3510,7 @@ impl Engine {
                         return if mode == "tcp" && prewarm.is_none() { RoundOutcome::NativeCollisionMiss } else { RoundOutcome::RawTimedOut };
                     }
                     let registered = trace.dialed_registered_endpoint();
-                    if mode == "phantun" && (trace.raw_reconnect_timed_out() || registered) {
+                    if matches!(mode.as_str(), "phantun" | "conwutun") && (trace.raw_reconnect_timed_out() || registered) {
                         return RoundOutcome::RawTimedOut;
                     }
                     if registered { return RoundOutcome::CandidatesTried; }
@@ -3853,7 +3871,7 @@ impl Engine {
                 .filter(|e| e.peer_slot == 0)
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut own = tokio::select! {_=running.cancel.cancelled()=>break,r=discovery::resolve(&local,mode,&self.pkarr,&n.settings.pkarr_gateways)=>r};
+            let mut own = tokio::select! {_=running.cancel.cancelled()=>break,r=discovery::resolve(&local,n.settings.listen_port,mode,&self.pkarr,&n.settings.pkarr_gateways)=>r};
             let mut mapping = None;
             let gateway = ipv4_available.then(|| self.gateway_endpoint(&n.settings)).flatten();
             if let Some(endpoint) = gateway {
@@ -3861,7 +3879,7 @@ impl Engine {
                 own.insert(0, endpoint);
             }
             if !n.settings.existing_only() {
-                let ipv6 = if let Some(paths) = &paths { paths.ipv6 } else if stream_mode(mode) {
+                let ipv6 = if let Some(paths) = &paths { paths.ipv6 } else if conwu_core::code::ipv6_entry_mode(mode) {
                     self.local_direct_paths(&n, None).ipv6
                 } else { None };
                 if let Some(candidate) = ipv6 {
@@ -4128,6 +4146,7 @@ impl Engine {
                 // Direct discovery has no subscription to resolve. A peer
                 // may still advertise its PKARR identity during a live link.
                 let direct = !n.settings.existing_only() && n.settings.discovery_mode == "direct";
+                let host_port = n.host_port();
                 let mut targets: Vec<SocketAddr> = if entries.is_empty() && (direct || n.peer_pkarr.is_empty())
                 {
                     // Give a responding coordinator time to schedule both
@@ -4141,7 +4160,7 @@ impl Engine {
                         n.bootstrap.iter().filter_map(|s| s.parse().ok()).collect()
                     }
                 } else {
-                    tokio::select! {_=running.cancel.cancelled()=>break,r=discovery::resolve(&entries,mode,&self.pkarr,&n.settings.pkarr_gateways)=>r}
+                    tokio::select! {_=running.cancel.cancelled()=>break,r=discovery::resolve(&entries,host_port,mode,&self.pkarr,&n.settings.pkarr_gateways)=>r}
                 };
                 if !n.settings.existing_only() {
                     targets.extend(peer_candidates);
@@ -4212,7 +4231,7 @@ impl Engine {
                     Err(error) => { last = error; break; }
                 };
                 let mut exchange = GuestExchange { key, rejoin: None, host_binding: None, stun_servers: &stun_servers };
-                let mut raw_retry = code.coordinator && raw_tcp_mode(&code.mode);
+                let mut raw_retry = code.coordinator && legacy_raw_prediction(&code.mode);
                 let mut retried = 0;
                 let mut refreshed = false;
                 loop {
@@ -4229,7 +4248,7 @@ impl Engine {
                         break;
                     }
                     let reason = match error.downcast_ref() {
-                        Some(FirstContact::TryPrediction) => {
+                        Some(FirstContact::TryPrediction) if legacy_raw_prediction(&code.mode) => {
                             raw_retry = true;
                             "正在协调主机 TCP 端口预测"
                         }
@@ -4356,7 +4375,7 @@ impl Engine {
                     return Err(error.context(FirstContact::RetryGuestStun));
                 }
                 if let Some(FirstContact::NoReply { prediction, .. }) = error.downcast_ref() {
-                    if !raw_retry && state["RawPredictionSupported"] == true {
+                    if !raw_retry && legacy_raw_prediction(&code.mode) && state["RawPredictionSupported"] == true {
                         return Err(error.context(FirstContact::TryPrediction));
                     }
                     if updated["HostEndpoint"] != state["HostEndpoint"] {
@@ -4633,8 +4652,11 @@ impl Engine {
     ) -> Result<()> {
         let mut target = code.clone();
         let stream_pair = stream_mode(&code.mode);
+        // A retained CT transport becomes a member route after approval. Pipe::drop
+        // still cancels failed and superseded invitations immediately.
+        let carrier_stop = if code.mode == "conwutun" { &self.cancel } else { stop };
         let raw_roles = assistance.is_some_and(|(_, state)| tcp_prediction::raw_pair_roles(state));
-        let raw_prediction = raw_tcp_mode(&code.mode) &&
+        let raw_prediction = legacy_raw_prediction(&code.mode) &&
             assistance.is_some_and(|(_, state)| state["RawHostPrediction"] == true);
         let probe = assistance.map(|(_, state)| crate::assistance::ProbePlan::read(state, &code.mode))
             .transpose()?.flatten();
@@ -4801,7 +4823,7 @@ impl Engine {
                     // The stream can outlive the invitation after approval.
                     transport::connect(target.endpoint, &self.cancel).await?
                 } else {
-                    crate::raw::connect_ref(self, &code.mode, target.endpoint, 0, stop, "首次配对").await?
+                    crate::raw::connect_ref(self, &code.mode, target.endpoint, 0, carrier_stop, "首次配对").await?
                 };
                 let ticket = rpc(&mut pipe, &mut request, stop)
                     .await?
@@ -4892,7 +4914,7 @@ impl Engine {
                                     &code.mode,
                                     target.endpoint,
                                     assistance.is_some(),
-                                    stop,
+                                    carrier_stop,
                                 )
                                 .await?,
                         )
@@ -5399,7 +5421,7 @@ impl Engine {
                 let mut settings = Settings::default();
                 settings.inherit(&profile, &approved)?;
                 let (send, recv) = oneshot::channel();
-                let keep_carrier = stream_pair || (coordinated && raw_tcp_mode(mode));
+                let keep_carrier = stream_pair || mode == "conwutun" || (coordinated && raw_tcp_mode(mode));
                 let (installed, wait_install) = oneshot::channel();
                 self.events
                     .send(Event::Joined(Box::new(JoinedNetwork {
@@ -5517,7 +5539,8 @@ impl Running {
         let guard = self.peer.lock().unwrap();
         let peer = guard.as_ref()?;
         let route = peer.routes.get(peer.chosen.as_ref()?)?;
-        if !peer.link.connected() || !route.verified || route.cancel.is_cancelled() {
+        if !peer.link.connected() || !route.verified || route.cancel.is_cancelled()
+            || network.settings.ct_mesh && !peer.ct.ready() {
             return None;
         }
         let remote_port = peer.projection.as_ref().map_or(0, |ad| ad.port(peer.link.remote_epoch()));
@@ -5553,7 +5576,20 @@ impl Running {
             .get(route_id)
             .and_then(|r| r.flow.as_ref())
             .is_some_and(|f| f.negotiated());
-        let received = peer.link.receive(body, allow_lanes);
+        let received = if n.settings.ct_mesh && !body.starts_with(b"SLM4") {
+            if !peer.link.connected() || !peer.routes.get(route_id).is_some_and(|r| r.verified) {
+                return false;
+            }
+            let Some(packet) = peer.ct.open(body) else {return false};
+            packet
+        } else {
+            let received = peer.link.receive(body, allow_lanes);
+            if n.settings.ct_mesh {
+                if received.packet.is_some() { return false; }
+                if received.authenticated { peer.ct.bind(&peer.link); }
+            }
+            received
+        };
         if !received.authenticated {
             return false;
         }
@@ -5588,6 +5624,12 @@ impl Running {
             route.missed_pongs = 0;
             if peer.chosen.is_none() && route.verified {
                 peer.chosen = Some(route_id.into());
+            }
+            if newly_verified && route.verified && n.settings.ct_mesh
+                && let Some(offer) = peer.ct.tick(&peer.link, &n.settings, !profile.owner_private.is_empty())
+                && let Ok(Some(frame)) = peer.link.synchronize(&offer)
+            {
+                let _ = route.tx.try_send(link::wrap(&profile.pair.network, &frame).unwrap());
             }
             if newly_verified && route.verified && n.settings.tcp_peer_reflexive
                 && self.reconnect.lock().unwrap().authenticated_endpoint(route.endpoint, &n.bootstrap)
@@ -5646,7 +5688,13 @@ impl Running {
         }
         if let Some(payload) = received.synchronization
             && route.verified {
-                if let Some(endpoint) = crate::projection::parse(&payload) {
+                if n.settings.ct_mesh && payload.starts_with(ct_mesh::PREFIX) {
+                    if let Some(answer) = peer.ct.control(&peer.link, profile, &payload)
+                        && let Ok(Some(frame)) = peer.link.synchronize(&answer)
+                    {
+                        let _ = route.tx.try_send(link::wrap(&profile.pair.network, &frame).unwrap());
+                    }
+                } else if let Some(endpoint) = crate::projection::parse(&payload) {
                     use crate::projection::{Advertisement, Endpoint};
                     match endpoint {
                         Endpoint::Legacy(port) => Advertisement::receive(&mut peer.projection, port, body),

@@ -31,6 +31,10 @@ pub(super) const PANEL: u16 = PORT + 1;
 const STARTUP_WINDOW: Duration = Duration::from_secs(75);
 
 pub(super) async fn game_stream_busy(local: Ipv4Addr, host: Ipv4Addr, port: u16) -> Result<bool> {
+    Ok(game_stream_info(local, host, port).await?.0)
+}
+
+pub(super) async fn game_stream_info(local: Ipv4Addr, host: Ipv4Addr, port: u16) -> Result<(bool, String)> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -62,9 +66,11 @@ pub(super) async fn game_stream_busy(local: Ipv4Addr, host: Ipv4Addr, port: u16)
                 .any(|tag| tag.has_tag_name("uniqueid") && tag.text().is_some()),
         "对端未返回有效的 Sunshine 设备信息"
     );
-    Ok(root
-        .children()
-        .any(|tag| tag.has_tag_name("state") && tag.text() == Some("SUNSHINE_SERVER_BUSY")))
+    let id = root.children().find(|tag| tag.has_tag_name("uniqueid"))
+        .and_then(|tag| tag.text()).map(str::trim)
+        .filter(|id| !id.is_empty() && id.len() <= 128).context("Sunshine 设备标识无效")?;
+    Ok((root.children().any(|tag| tag.has_tag_name("state")
+        && tag.text() == Some("SUNSHINE_SERVER_BUSY")), id.to_owned()))
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]

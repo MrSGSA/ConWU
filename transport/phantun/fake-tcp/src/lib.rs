@@ -91,6 +91,7 @@ impl AddrTuple {
 }
 
 struct Shared {
+    ct: bool,
     tuples: RwLock<Tuples>,
     listening: RwLock<HashSet<u16>>,
     tun: Vec<Arc<dyn TunDevice>>,
@@ -138,6 +139,22 @@ pub enum State {
     Established,
 }
 
+fn advance_edge(edge: &AtomicU32, next: u32) -> bool {
+    edge.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+        (next.wrapping_sub(previous) as i32 > 0).then_some(next)
+    }).is_ok()
+}
+
+#[test]
+fn ct_ack_never_rewinds_across_gaps_or_wrap() {
+    let edge = AtomicU32::new(u32::MAX - 30);
+    assert!(advance_edge(&edge, 128));
+    assert!(!advance_edge(&edge, u32::MAX - 5));
+    assert!(!advance_edge(&edge, 128));
+    assert_eq!(edge.load(Ordering::Relaxed), 128);
+    assert!(advance_edge(&edge, 180));
+}
+
 pub struct Socket {
     shared: Arc<Shared>,
     tun: Arc<dyn TunDevice>,
@@ -149,6 +166,7 @@ pub struct Socket {
     last_ack: AtomicU32,
     state: State,
     handshake_ack: u32,
+    handshake_seq: u32,
     registered: bool,
     quiet_on_drop: bool,
 }
@@ -172,6 +190,9 @@ impl Socket {
         state: State,
     ) -> (Socket, flume::Sender<Bytes>) {
         let (incoming_tx, incoming_rx) = flume::bounded(MPMC_BUFFER_LEN);
+        // Legacy Phantun listeners require zero. CT has an independent
+        // listener and a fresh sequence space on every tuple incarnation.
+        let isn = if shared.ct { rand::random::<u32>().max(1) } else { 0 };
 
         (
             Socket {
@@ -180,7 +201,8 @@ impl Socket {
                 incoming: incoming_rx,
                 local_addr,
                 remote_addr,
-                seq: AtomicU32::new(0),
+                seq: AtomicU32::new(isn),
+                handshake_seq: isn.wrapping_add(1),
                 ack: AtomicU32::new(ack.unwrap_or(0)),
                 last_ack: AtomicU32::new(ack.unwrap_or(0)),
                 state,
@@ -226,8 +248,8 @@ impl Socket {
         match self.state {
             State::Established => {
                 let mut flags = tcp::TcpFlags::ACK;
-                if self.local_addr.is_ipv6() && !payload.is_empty() {
-                    // Each IPv6 segment carries a separate datagram record.
+                if (self.shared.ct || self.local_addr.is_ipv6()) && !payload.is_empty() {
+                    // CT and IPv6 segments carry separate datagram records.
                     // Flush it at the receive offload boundary.
                     flags |= tcp::TcpFlags::PSH;
                 }
@@ -265,7 +287,7 @@ impl Socket {
                     if tcp_packet.get_flags() & tcp::TcpFlags::SYN != 0 {
                         if tcp_packet.get_flags() & tcp::TcpFlags::ACK != 0
                             && tcp_packet.get_sequence().wrapping_add(1) == self.handshake_ack {
-                            let ack = build_tcp_packet(self.local_addr,self.remote_addr,1,self.handshake_ack,tcp::TcpFlags::ACK,None);
+                            let ack = build_tcp_packet(self.local_addr,self.remote_addr,self.handshake_seq,self.handshake_ack,tcp::TcpFlags::ACK,None);
                             let _ = self.tun.try_send(&ack);
                         }
                         return Some(0);
@@ -277,9 +299,16 @@ impl Socket {
 
                     let new_ack = tcp_packet.get_sequence().wrapping_add(payload.len() as u32);
                     let last_ask = self.last_ack.load(Ordering::Relaxed);
-                    self.ack.store(new_ack, Ordering::Relaxed);
-
-                    if new_ack.overflowing_sub(last_ask).0 > MAX_UNACKED_LEN {
+                    let ack_due = if self.shared.ct {
+                        // Retire a gap without reassembly. Late datagrams are
+                        // still handed to the parent's authenticated PN window.
+                        !payload.is_empty() && advance_edge(&self.ack, new_ack)
+                            && new_ack.wrapping_sub(last_ask) >= 32 * 1024
+                    } else {
+                        self.ack.store(new_ack, Ordering::Relaxed);
+                        new_ack.wrapping_sub(last_ask) > MAX_UNACKED_LEN
+                    };
+                    if ack_due {
                         let buf = self.build_tcp_packet(tcp::TcpFlags::ACK, None);
                         if let Err(e) = self.tun.try_send(&buf) {
                             // This should not really happen as we have not sent anything for
@@ -476,10 +505,20 @@ impl Stack {
         local_ip: Ipv4Addr,
         local_ip6: Option<Ipv6Addr>,
     ) -> Stack {
+        Self::with_datagrams(tun, local_ip, local_ip6, false)
+    }
+
+    pub fn with_datagrams(
+        tun: Vec<Arc<dyn TunDevice>>,
+        local_ip: Ipv4Addr,
+        local_ip6: Option<Ipv6Addr>,
+        ct: bool,
+    ) -> Stack {
         let (ready_tx, ready_rx) = mpsc::channel(MPSC_BUFFER_LEN);
         let (tuples_purge_tx, _tuples_purge_rx) = broadcast::channel(1024);
         let (failure, _) = watch::channel(None);
         let shared = Arc::new(Shared {
+            ct,
             tuples: RwLock::new(Tuples::default()),
             tun: tun.clone(),
             listening: RwLock::new(HashSet::new()),
@@ -642,7 +681,7 @@ impl Stack {
                                     .contains(&tcp_packet.get_destination())
                             {
                                 // SYN seen on listening socket
-                                if tcp_packet.get_sequence() == 0 {
+                                if (tcp_packet.get_sequence() != 0) == shared.ct && tcp_packet.payload().is_empty() {
                                     let mut tuples = shared.tuples.write().unwrap();
                                     // Locally scheduled active opens have their own bounded pool.
                                     // They cannot consume the listener's admission quota.

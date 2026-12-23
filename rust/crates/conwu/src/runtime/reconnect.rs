@@ -258,7 +258,7 @@ impl Reconnect {
         endpoint: SocketAddr,
     ) -> anyhow::Result<u16> {
         let configured = settings.source_port;
-        if mode != "phantun" || !settings.existing_only() || !endpoint.is_ipv4()
+        if !matches!(mode, "phantun" | "conwutun") || !settings.existing_only() || !endpoint.is_ipv4()
             || !crate::discovery::public(endpoint.ip())
         {
             return Ok(configured);

@@ -473,7 +473,7 @@ async fn process(panel: Arc<Panel>, remote: SocketAddr, request: Request) -> Res
         ));
     }
     if post && path == "/api/command" {
-        if panel.remote.is_some() && matches!(body["method"].as_str(), Some("projection-connect" | "projection-open-desktop" | "projection-stop" | "projection-files" | "projection-files-cancel")) {
+        if panel.remote.is_some() && matches!(body["method"].as_str(), Some("projection-shortcuts" | "projection-connect" | "projection-open-desktop" | "projection-stop" | "projection-files" | "projection-files-cancel")) {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
         return Ok(panel.authenticated(

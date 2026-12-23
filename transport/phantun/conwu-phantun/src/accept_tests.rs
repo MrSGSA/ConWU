@@ -40,6 +40,7 @@ async fn passive_winner_keeps_its_queued_greeting_and_udp_bridge() -> io::Result
     let application = udp_endpoint()?;
     let listen = SocketAddr::from((local, 41000));
     let config = Config {
+        ct: false,
         server: true,
         source: listen,
         remote: application.local_addr()?,
@@ -113,6 +114,7 @@ async fn passive_syn_before_queued_open_keeps_the_greeting_until_final_ack() -> 
     let application = udp_endpoint()?;
     let listen = SocketAddr::from((local, 41000));
     let config = Config {
+        ct: false,
         server: true,
         source: listen,
         remote: application.local_addr()?,

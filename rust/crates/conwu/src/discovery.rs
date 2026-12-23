@@ -68,6 +68,21 @@ pub fn validate_endpoint(text: &str) -> Result<()> {
     );
     Ok(())
 }
+fn with_port(text: &str, port: u16) -> String {
+    let raw = text.strip_prefix("tcp://").or_else(|| text.strip_prefix("udp://")).unwrap_or(text);
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return SocketAddr::new(ip, port).to_string();
+    }
+    if let Some(ip) = raw.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
+        .and_then(|v| v.parse::<std::net::Ipv6Addr>().ok()) {
+        return format!("[{ip}]:{port}");
+    }
+    if !raw.contains(':') && crate::dns::valid_host(raw) {
+        return format!("{raw}:{port}");
+    }
+    text.to_owned()
+}
+
 pub fn validate_source(text: &str) -> Result<()> {
     ensure!(
         text == text.trim()
@@ -109,19 +124,20 @@ pub fn validate_source(text: &str) -> Result<()> {
         );
     } else {
         ensure!(tag.is_none(), "地址入口不支持订阅标签");
-        validate_endpoint(raw)?;
+        validate_endpoint(&with_port(raw, 44680))?;
     }
     Ok(())
 }
 
 pub async fn resolve(
     entries: &[Entry],
+    port: u16,
     mode: &str,
     client: &std::sync::Arc<crate::pkarr::Client>,
     gateways: &[String],
 ) -> Vec<SocketAddr> {
     let mut result = vec![];
-    for row in detailed(entries, mode, client, gateways).await {
+    for row in detailed(entries, port, mode, client, gateways).await {
         if let Some(endpoints) = row["endpoints"].as_array() {
             for endpoint in endpoints {
                 let Some(endpoint) = endpoint.as_str().and_then(|s| s.parse::<SocketAddr>().ok())
@@ -141,6 +157,7 @@ pub async fn resolve(
 }
 pub async fn detailed(
     entries: &[Entry],
+    port: u16,
     mode: &str,
     client: &std::sync::Arc<crate::pkarr::Client>,
     gateways: &[String],
@@ -152,7 +169,7 @@ pub async fn detailed(
         let gateways = gateways.to_vec();
         Box::pin(async move {
         let begin = std::time::Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(12), source(&entry.source, &mode, &client, &gateways)).await
+        let result = tokio::time::timeout(Duration::from_secs(12), source(&entry.source, port, &mode, &client, &gateways)).await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("入口解析超时")));
         let kind = if entry.source.starts_with("pkarr://") { "PKARR" } else if entry.source.starts_with("txt://") || entry.source.contains('#') && !entry.source.contains("://") { "TXT" } else if entry.source.starts_with("https://") { "HTTPS" } else if entry.source.starts_with("http://") { "HTTP" } else { "地址" };
         serde_json::json!({"index":index,"peerSlot":entry.peer_slot,"kind":kind,"endpoints":result.as_ref().map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap_or_default(),"error":result.err().map(|e|{let message=crate::logging::redact(&e.to_string());if kind=="TXT"{format!("{message}，或请检查#标签名")}else{message}}).unwrap_or_default(),"elapsedMs":begin.elapsed().as_millis() as u64,"attempts":1,"allowCached":false,"lookupDetail":"独立解析，不沿用首次配对地址"})
@@ -166,6 +183,7 @@ pub async fn detailed(
 }
 pub async fn source(
     text: &str,
+    port: u16,
     mode: &str,
     client: &crate::pkarr::Client,
     gateways: &[String],
@@ -277,9 +295,9 @@ pub async fn source(
                 "source protocol differs from selected carrier"
             )
         }
-        for endpoint in endpoint(&value).await? {
+        for endpoint in endpoint(&with_port(&value, port)).await? {
             if valid_endpoint(&endpoint)
-                && (endpoint.is_ipv4() || stream_mode(mode))
+                && (endpoint.is_ipv4() || conwu_core::code::ipv6_entry_mode(mode))
                 && !out.contains(&endpoint)
             {
                 out.push(endpoint)
@@ -415,7 +433,7 @@ fn documents(records: &[String], tag: Option<&str>) -> Result<Vec<String>> {
     let mut out = vec![];
     for value in source {
         let value = value.trim();
-        if value.starts_with('{') || value.starts_with('[') && !value.contains("]:") {
+        if value.starts_with('{') || value.starts_with('[') && !value.contains("]:") && value.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_err() {
             let root: Value = serde_json::from_str(value)?;
             let values = root
                 .as_array()
@@ -447,6 +465,29 @@ fn documents(records: &[String], tag: Option<&str>) -> Result<Vec<String>> {
 }
 #[cfg(test)]
 mod document_tests {
+    use super::{documents, validate_source, with_port};
+    use anyhow::Result;
+    #[test]
+    fn optional_entry_ports_preserve_subscriptions_and_explicit_mappings() -> Result<()> {
+        for (input, expected) in [
+            ("203.0.113.7", "203.0.113.7:45123"),
+            ("node.example.org", "node.example.org:45123"),
+            ("2001:db8::8", "[2001:db8::8]:45123"),
+            ("[2001:db8::8]", "[2001:db8::8]:45123"),
+            ("[2001:db8::8]:41234", "[2001:db8::8]:41234"),
+            ("node.example.org:41234", "node.example.org:41234"),
+            ("txt://entry.example.org#conwu1", "txt://entry.example.org#conwu1"),
+            ("https://entry.example.org/list#conwu1", "https://entry.example.org/list#conwu1"),
+        ] {
+            validate_source(input)?;
+            assert_eq!(with_port(input, 45123), expected);
+        }
+        let records = ["other=example.org:1234 conwu1=203.0.113.1:48123".to_owned()];
+        let resolved = documents(&records, Some("conwu1"))?;
+        assert_eq!(with_port(&resolved[0], 45123), "203.0.113.1:48123");
+        Ok(())
+    }
+
     #[test]
     fn tags_json_and_shared_txt_records() {
         let parse = |s: &[&str], tag| {

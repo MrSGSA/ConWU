@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
 mod profile;
-pub use conwutun_platform::admission::batch::{Batch, Block, Mode, Round};
+pub use conwutun_platform::admission::batch::{Batch, Block, MAX_PENDING, Mode, Round, STEP_MS};
 pub use profile::{COUNT, Mapping, PerIpMapping, WIDTHS, classify};
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod gateway;

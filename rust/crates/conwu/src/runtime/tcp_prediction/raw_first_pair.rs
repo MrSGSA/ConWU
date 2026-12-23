@@ -5,7 +5,7 @@ use crate::{
     runtime::{FirstContact, RAW_CANDIDATE_INTERVAL, pair_delivery::{CollisionListener, CollisionPath}, rpc, validate_pair_ticket},
     transport::{PINNED_HTTP_TIMEOUT, Pipe},
 };
-use conwu_core::{code::raw_tcp_mode, pairing::{Request, Ticket}};
+use conwu_core::{code::legacy_raw_prediction, pairing::{Request, Ticket}};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -72,7 +72,7 @@ fn role_wait(round_remaining: Duration) -> Duration {
 
 fn collision_capable(mode: &str, state: &Value, locally_disabled: bool) -> bool {
     !locally_disabled && state[raw_collision::DISABLED] != true
-        && raw_tcp_mode(mode)
+        && legacy_raw_prediction(mode)
 }
 
 

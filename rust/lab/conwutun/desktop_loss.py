@@ -1,0 +1,100 @@
+"""Measure independent desktop CT/1 datagrams in the native-lab namespaces."""
+import json
+import os
+import re
+import select
+import subprocess
+
+RECV = """
+import json, socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 45739))
+print("ready", flush=True)
+end = time.monotonic() + 3
+packets = []
+while time.monotonic() < end:
+    s.settimeout(max(.001, end - time.monotonic()))
+    try:
+        data, address = s.recvfrom(2048)
+    except socket.timeout:
+        break
+    assert address[0] == sys.argv[2] and data == bytes([data[0]]) * (900 + data[0])
+    packets.append([data[0], time.monotonic_ns()])
+    if data[0] == 4:
+        end = time.monotonic() + 1.3
+print(json.dumps(packets))
+"""
+SEND = """
+import json, socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], 0))
+sent = {}
+for n in (1, 2, 3, 4):
+    sent[n] = time.monotonic_ns()
+    s.sendto(bytes([n]) * (900 + n), (sys.argv[2], 45739))
+    time.sleep(.005)
+print(json.dumps(sent))
+"""
+
+
+def verify(names, vip, profile, ipv6, nat):
+    """Two normal packets, a deliberate one-packet gap, then a valid packet."""
+    if os.readlink("/proc/self/ns/net") == os.readlink("/proc/1/ns/net"):
+        raise RuntimeError("requires a private outer network namespace")
+    if any(not re.fullmatch(r"cwru-[ab]-[0-9a-f]{8}", name) for name in names):
+        raise ValueError("unexpected lab endpoints")
+    magic, header = {"d-fast": ("0xc7d1", 44), "d-stealth": ("0xc7d2", 60)}[profile]
+    addresses = ["192.0.2.1", "198.51.100.1" if nat else "192.0.2.2"]
+    if ipv6:
+        addresses = ["fd42:7465:7374::1", "fd42:7465:7374::2"]
+    result = []
+    for i in (0, 1):
+        def endpoint(n):
+            return ["ip", "netns", "exec", names[n]]
+
+        nft = [*endpoint(i), "nft"]
+        match = ("ip6" if ipv6 else "ip") + " daddr " + addresses[1 - i]
+        # TCP (20 B), CNW1 + network ID (20 B), then authenticated CT/1.
+        pattern = f"{match} meta l4proto tcp @th,160,32 0x434e5731 @th,320,16 {magic}"
+        lost = 903 + 28 + 20 + header + 20 + (40 if ipv6 else 20)
+        rules = f"""table inet ct_sample {{
+ chain out {{
+  type filter hook output priority -5; policy accept;
+  {match} meta l4proto udp counter comment "external_udp"
+  {pattern} meta length {lost} counter drop comment "lost"
+  {pattern} meta length {lost + 1} counter comment "next"
+  {pattern} counter comment "passed"
+ }}
+}}
+"""
+        subprocess.run([*nft, "-f", "-"], input=rules, text=True, check=True)
+        try:
+            with subprocess.Popen(
+                [*endpoint(1 - i), "python3", "-B", "-c", RECV, vip[1 - i], vip[i]],
+                stdout=subprocess.PIPE, text=True,
+            ) as rx:
+                try:
+                    if not select.select([rx.stdout], [], [], 5)[0] or rx.stdout.readline().strip() != "ready":
+                        raise RuntimeError("TUN receiver not ready")
+                    sent = json.loads(subprocess.check_output(
+                        [*endpoint(i), "python3", "-B", "-c", SEND, vip[i], vip[1 - i]],
+                        timeout=5,
+                    ))
+                    received = json.loads(rx.communicate(timeout=6)[0])
+                    assert rx.returncode == 0
+                finally:
+                    if rx.poll() is None:
+                        rx.terminate()
+            table = json.loads(subprocess.check_output([*nft, "-j", "list", "table", "inet", "ct_sample"]))
+            counts = {rule["comment"]: exp["counter"]["packets"]
+                      for item in table["nftables"] if (rule := item.get("rule"))
+                      for exp in rule["expr"] if "counter" in exp}
+            order = [n for n, _ in received]
+            assert order == [1, 2, 4], (order, counts)
+            assert counts["lost"] == counts["next"] == 1 and counts["passed"] >= 3, counts
+            assert counts["external_udp"] == 0
+            delays = [round((t - sent[str(n)]) / 1e6, 3) for n, t in received]
+            result.append(dict(sender=i, received=order, ms=delays, magic=magic, counters=counts))
+        finally:
+            subprocess.run([*nft, "delete", "table", "inet", "ct_sample"], check=True)
+    return result

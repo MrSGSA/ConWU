@@ -281,6 +281,84 @@ impl Keys {
     }
 }
 
+/// The desktop already has a mutually authenticated link. Split the standard
+/// CT/1 Noise KK exchange into flights so that the caller can retransmit
+/// control messages without ever retransmitting user datagrams.
+pub struct MemberExchange {
+    state: snow::HandshakeState,
+    profile: Profile,
+    local: [u8; 8],
+    remote: [u8; 8],
+}
+
+impl Keys {
+    /// The caller must first verify the peer's signature over both static
+    /// pins, the directory, epochs and profile. This does not grant a route.
+    pub fn member_exchange(
+        &self,
+        profile: Profile,
+        peer: &Digest,
+        binding: &Digest,
+        initiator: bool,
+    ) -> Result<MemberExchange> {
+        ensure!(profile.datagram() && self.public != *peer);
+        validate_public(peer)?;
+        let domain = hash(&[b"ConWU-CT1-member-v1", binding, &profile.magic()]);
+        let builder = Builder::new(PATTERN.parse()?)
+            .local_private_key(&self.private)?
+            .remote_public_key(peer)?
+            .prologue(&domain)?;
+        let state = if initiator {
+            builder.build_initiator()?
+        } else {
+            builder.build_responder()?
+        };
+        let cid = |pin: &Digest| {
+            hash(&[b"CT1-member-cid", binding, pin])[..8]
+                .try_into()
+                .unwrap()
+        };
+        Ok(MemberExchange {
+            state,
+            profile,
+            local: cid(&self.public),
+            remote: cid(peer),
+        })
+    }
+}
+
+impl MemberExchange {
+    pub fn write(&mut self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; 48];
+        ensure!(self.state.write_message(&[], &mut bytes)? == 48);
+        Ok(bytes)
+    }
+
+    pub fn read(&mut self, input: &[u8]) -> Result<()> {
+        ensure!(input.len() == 48);
+        validate_public(&input[..32])?;
+        ensure!(self.state.read_message(input, &mut [0; 48])? == 0);
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Channel> {
+        ensure!(self.state.is_handshake_finished());
+        let epoch = be64(self.state.get_handshake_hash());
+        let codec = Codec {
+            state: self.state.into_stateless_transport_mode()?,
+            profile: self.profile,
+            epoch,
+            to: self.remote,
+            local: self.local,
+            tx: 0,
+            next: 0,
+            window: Window::default(),
+            cap: MTU,
+        };
+        Channel::new(self.profile, Backend::Noise(Box::new(codec)), 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

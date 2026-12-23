@@ -118,6 +118,9 @@ def projection_interactions(page, feed, original):
     page.locator('#mode-switch').click()
     cover = page.locator('#projection-cover')
     page.wait_for_function("() => $('projection-cover')?.naturalWidth===1")
+    page.wait_for_function("() => !document.querySelector('.sidebar').getAnimations().length")
+    assert page.locator('.sidebar-device .dim').is_visible()
+    assert page.locator('.sidebar-device').evaluate("e=>getComputedStyle(e).borderTopWidth==='0px'")
     assert cover.evaluate("e=>getComputedStyle(e).objectFit==='contain' && getComputedStyle(e).transform==='none'")
     assert not page.get_by_role('button', name='终端', exact=True).count()
     peer['connected'] = False
@@ -140,11 +143,33 @@ def projection_interactions(page, feed, original):
     assert page.locator('.peer-choose strong').evaluate('e=>e.scrollWidth>e.clientWidth')
     assert page.locator('.projection-peer').evaluate('e=>e.scrollWidth<=e.clientWidth')
     assert not page.locator('.projection-placeholder,.projection-header,.projection-hotkeys').count()
-    # Shortcuts and the overlay can be configured before a stream exists.
+    # Device-wide shortcuts have their own footer button and do not need a network.
+    save_path = control['origin']+'/api/command'
+    def save(route):
+        payload = route.request.post_data_json
+        if payload['method']=='projection-shortcuts':
+            assert payload['previousHotkeys']==[0x75a,0x744,0x758,0x751,0x553]
+            assert payload['hotkeys']==[82,0x744,0x758,0x751,119]
+            snapshot.setdefault('deviceSettings',{})['projectionShortcuts']=payload['hotkeys']
+        else:
+            request = payload['network']
+            assert request['action']=='projection-settings' and request['projection']['showStats']
+            assert 'hotkeys' not in request and request['projection']['statsScale']==175
+            p.update(showStats=True,statsScale=175)
+        route.fulfill(json=dict(ok=True,status=snapshot))
+    page.route(save_path,save)
     fixed.click()
+    assert not page.locator('#projection-dialog #projection-key-list').count()
     assert page.locator('#projection-stats').is_enabled()
     page.locator('#projection-stats').check()
-    page.locator('.projection-keys summary').click()
+    scale = page.locator('#projection-stats-scale')
+    assert scale.input_value()=='125%'
+    scale.select_option('175%')
+    page.locator('[data-ui-action="save-projection-settings"]').click()
+    page.locator('#projection-dialog').wait_for(state='hidden')
+    shortcuts = page.locator('.sidebar-bottom #projection-keys-open')
+    assert shortcuts.is_visible() and shortcuts.bounding_box()['x'] < page.locator('#theme-button').bounding_box()['x']
+    shortcuts.click()
     key_buttons = page.locator('#projection-key-list button')
     key_buttons.first.click()
     page.keyboard.press('Control+Alt+Shift+X')
@@ -153,23 +178,15 @@ def projection_interactions(page, feed, original):
     assert '避开' in page.locator('#projection-key-message').inner_text()
     page.keyboard.press('Control+Alt+R')
     assert key_buttons.first.inner_text() == 'Ctrl + Alt + R'
+    key_buttons.first.click()
+    page.keyboard.press('r')
+    assert key_buttons.first.inner_text() == 'R'
     key_buttons.nth(4).click()
     page.keyboard.press('F8')
-    save_path = control['origin']+'/api/command'
-    def save(route):
-        payload = route.request.post_data_json
-        request = payload['network']
-        assert request['action']=='projection-settings' and request['projection']['showStats']
-        assert request['previousHotkeys']==[0x75a,0x744,0x758,0x751,0x553]
-        assert request['hotkeys']==[0x352,0x744,0x758,0x751,119]
-        snapshot.setdefault('deviceSettings',{})['projectionShortcuts']=request['hotkeys']
-        p['showStats']=True
-        route.fulfill(json=dict(ok=True,status=snapshot))
-    page.route(save_path,save)
-    page.locator('[data-ui-action="save-projection-settings"]').click()
-    page.locator('#projection-dialog').wait_for(state='hidden')
+    page.locator('#projection-keys-save').click()
+    page.locator('#projection-keys-dialog').wait_for(state='hidden')
     page.unroute(save_path,save)
-    assert page.evaluate('projectionKeys.values') == [0x352,0x744,0x758,0x751,119]
+    assert page.evaluate('projectionKeys.values') == [82,0x744,0x758,0x751,119]
     player.update(networkId=n['id'], opened=False)
     paint()
     assert cover.is_visible() and start.is_disabled()
@@ -186,7 +203,7 @@ def projection_interactions(page, feed, original):
     print('First-frame presentation fixture: %.0f ms' % ((time.monotonic()-started)*1000),flush=True)
     assert page.locator('#projection-handle').is_disabled()
     assert page.locator('#projection-device-list').evaluate('e=>e.inert')
-    assert page.evaluate('surfaceArea.showStats && surfaceArea.hotkeys[4]===119')
+    assert page.evaluate('surfaceArea.showStats && surfaceArea.hotkeys[4]===119 && surfaceArea.statsFontPx===Math.round(21*devicePixelRatio) && !surfaceArea.dockTab')
     viewport = page.viewport_size
     for w,h in ((760,540),(1260,940),(1600,690),(840,1000),(viewport['width'],viewport['height'])):
         page.set_viewport_size(dict(width=w,height=h))
@@ -204,7 +221,7 @@ def projection_interactions(page, feed, original):
     size = page.locator('#projection-stage').evaluate('e=>[e.offsetWidth,e.offsetHeight]')
     page.evaluate('window.captured=false')
     handle = page.locator('#projection-handle')
-    page.wait_for_function("() => !$('projection-handle').disabled")
+    page.wait_for_function("() => !$('projection-handle').disabled && surfaceArea.dockTab?.open===false")
     handle.click()
     page.wait_for_function("() => $('projection-handle').getAttribute('aria-expanded')==='true' && surfaceArea.cutouts.length===2")
     assert toolbar.get_by_role('button').all_text_contents() == ['设置','文件互传','全屏']
@@ -227,7 +244,7 @@ def projection_interactions(page, feed, original):
     paint()
     for button, dialog in [('projection-settings','projection-dialog'), ('projection-file-browser','projection-file-dialog')]:
         page.locator('[data-ui-action="'+button+'"]').click()
-        page.wait_for_function("() => window.surfaceArea?.showViewer && !surfaceArea.acceptInput && surfaceArea.cutouts.length===3")
+        page.wait_for_function("() => window.surfaceArea?.showViewer && !surfaceArea.acceptInput && !surfaceArea.dockTab && surfaceArea.cutouts.length===2")
         if dialog == 'projection-dialog':
             permissions = page.locator('#projection-dialog fieldset').filter(has_text='设备权限')
             assert permissions.get_by_role('checkbox').count() == 3
@@ -289,12 +306,15 @@ def projection_interactions(page, feed, original):
     assert settings.evaluate("e=>getComputedStyle(e).cursor==='pointer'")
     settings.click()
     assert page.locator('#projection-dialog').is_visible()
-    page.locator('.projection-keys summary').click()
-    page.locator('#projection-keys-reset').click()
-    assert key_buttons.first.inner_text() == 'Ctrl + Alt + Shift + Z'
+    assert scale.input_value()=='175%'
     page.locator('#projection-dialog').press('Escape')
     page.locator('#projection-dialog').wait_for(state='hidden')
-    assert page.evaluate('projectionKeys.values[0]') == 0x352
+    shortcuts.click()
+    page.locator('#projection-keys-reset').click()
+    assert key_buttons.first.inner_text() == 'Ctrl + Alt + Shift + Z'
+    page.locator('#projection-keys-dialog').press('Escape')
+    page.locator('#projection-keys-dialog').wait_for(state='hidden')
+    assert page.evaluate('projectionKeys.values[0]') == 82
     assert len(cover_reads) == 2
     peer['connected'] = False
     paint()
@@ -319,6 +339,7 @@ def projection_interactions(page, feed, original):
     assert not page.locator('#projection-stage-status').count()
     assert cover.is_hidden()
     page.locator('#mode-switch').click()
+    page.wait_for_function("() => !document.body.classList.contains('projection-mode')")
     page.unroute(pattern, projection_request)
     print('Projection preview, focus, modal placement and tools passed', flush=True)
 
@@ -488,18 +509,32 @@ window.conwuProjectionSurface=async (area, closeEnded, fullscreen)=>{
         assert page.locator('[data-key="ctProfile"][value="d-fast"]').is_checked()
         page.locator('[data-key="ctProfile"][value="d-stealth"]').check()
         section('discovery')
-        page.locator('[data-key="ctService"]').fill('https://test.invalid/ct')
-        carrier_settings = page.evaluate('settingsDto()')
-        assert carrier_settings['ctProfile']=='d-stealth' and 'conwutun' not in carrier_settings and carrier_settings['tcpStun']==[]
-        assert carrier_settings['service']=='https://test.invalid/ct' and carrier_settings['discoveryMode']=='coordinator'
+        page.locator('[data-key="url"]').fill('https://test.invalid/ct')
+        carrier_settings = page.evaluate('JSON.parse(JSON.stringify(settingsDto()))')
+        assert carrier_settings['ctProfile']=='d-stealth' and 'conwutun' not in carrier_settings and carrier_settings['ctMesh']
+        assert carrier_settings['service']=='https://test.invalid/ct/' and carrier_settings['discoveryMode']=='coordinator'
         section('stun')
-        assert '观测地址' in page.locator('#settings-fields').inner_text()
+        assert page.locator('[data-key="tcp"]').is_editable()
         section('network')
         page.locator('input[name="mode"][value="existing"]').check()
         assert sections() == ['network', 'profile', 'entry', 'virtual', 'port']
         section('entry')
-        page.locator('[data-key="ctEntry"]').fill('192.0.2.4:30400')
-        carrier_settings = page.evaluate('settingsDto()')
+        assert page.locator('[data-key="refresh"]').input_value() == '60'
+        assert page.locator('[data-ui-action="test-entry"]').is_visible()
+        assert not page.locator('[data-key="ctEntry"]').count()
+        page.locator('[data-entry-index="0"]').fill('txt://entry.example.org#conwu1')
+        assert page.evaluate('settingsDto().existingEntries[0].source') == 'txt://entry.example.org#conwu1'
+        section('virtual')
+        assert page.locator('[name="virtual-mode"]').count() == 2
+        section('port')
+        assert page.locator('[data-key="listen"]').is_editable()
+        section('entry')
+        for address in ('192.0.2.4','2001:db8::9','entry.example.org','https://example.org/endpoint#conwu1'):
+            page.locator('[data-entry-index="0"]').fill(address)
+            assert not page.evaluate("validateSection('entry')")
+            assert page.evaluate('settingsDto().existingEntries[0].source') == address
+        page.locator('[data-entry-index="0"]').fill('192.0.2.4:30400')
+        carrier_settings = page.evaluate('JSON.parse(JSON.stringify(settingsDto()))')
         assert carrier_settings['ctProfile']=='d-stealth' and carrier_settings['existingEntries']==[{'peerSlot':0,'source':'192.0.2.4:30400'}]
         assert carrier_settings['service']=='' and carrier_settings['directMode']
         section('profile')

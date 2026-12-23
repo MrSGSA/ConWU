@@ -6,6 +6,7 @@ mod admission;
 pub(crate) mod network;
 pub use network::PeerKeys;
 mod noise;
+pub use noise::{Keys as MemberKeys, MemberExchange};
 pub use admission::PathEvidence;
 mod tls;
 

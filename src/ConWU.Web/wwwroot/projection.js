@@ -9,9 +9,9 @@
   let saved=defaults.slice(),pending=defaults.slice(),recording=-1;
   function valid(n){
    if(!Number.isInteger(n)||n<0||n>0x7ff)return false;
-   const key=n&255,mod=n>>8;
+   const key=n&255;
    if([0x143,0x156,0x158,0x141,0x15a,0x273,0x157,0x557,0x354,0x152].includes(n))return false;
-   return key>=112&&key<=123 || !!(mod&3)&&(key>=65&&key<=90||key>=48&&key<=57);
+   return key>=112&&key<=123||key>=65&&key<=90||key>=48&&key<=57;
   }
   function chord(e){
    const code=e.code;
@@ -45,23 +45,43 @@
    row.append(button);list.append(row);
   }
   $('projection-keys-reset').onclick=()=>{pending=defaults.slice();show();};
-  $('projection-dialog').addEventListener('close',()=>show());
+  const dialog=$('projection-keys-dialog');
+  let previous;
+  $('projection-keys-open').onclick=()=>{
+   hydrate(workspaceState?.deviceSettings?.projectionShortcuts);
+   previous=saved.slice();
+   pending=saved.slice();
+   show();
+   dialog.showModal();
+  };
+  $('projection-keys-close').onclick=()=>dismissDialog(dialog);
+  $('projection-keys-save').onclick=async()=>{
+   const before=previous,hotkeys=pending.slice();
+   try{
+    await command('projection-shortcuts',{networkId:'',previousHotkeys:before,hotkeys},true);
+    if(previous===before&&dialog.open){
+     hydrate(hotkeys);
+     await dismissDialog(dialog);
+     notify('快捷键已保存');
+    }
+   }catch(error){if(previous===before&&dialog.open)show(-1,error.message);}
+  };
+  dialog.addEventListener('close',()=>show());
   window.addEventListener('keydown',e=>{
-   if(recording<0||!$('projection-dialog').open)return;
+   if(recording<0||!dialog.open)return;
    if(e.key==='Tab'){show();return;}
    e.stopImmediatePropagation();
    e.preventDefault();
    if(e.key==='Escape'){show();return;}
    if(e.repeat||['Shift','Alt','Control','Meta'].includes(e.key))return;
    const n=chord(e),other=pending.indexOf(n);
-   if(!valid(n))return show(recording,'请用 Ctrl 或 Alt 搭配字母、数字，或使用 F1–F12。请避开系统和复制粘贴快捷键。');
+   if(!valid(n))return show(recording,'支持单个字母、数字、F1–F12 或组合键。请避开系统和复制粘贴快捷键。');
    if(other!==-1&&other!==recording)return show(recording,'已用于“'+definitions[other]+'”');
    pending[recording]=n;
    show();
   },true);
   return {
-   edit(){pending=saved.slice();list.closest('details').open=false;show();},
-   hydrate,get pending(){return pending.slice();},
+   hydrate,
    match:e=>saved.indexOf(chord(e)),get values(){return saved;},hint:i=>label(saved[i])
   };
  })();
@@ -108,6 +128,7 @@ const projectionMode = (() => {
   const projection=page==='projection',playing=projection&&phase()==='playing';
   const visible=!playing||expanded;
   $('projection-rail-title').hidden=!projection;
+  $('projection-keys-open').hidden=!projection;
   sidebar.dataset.dock=visible?'open':'closed';
   for(const child of sidebar.children)if(child!==handle)child.inert=projection&&!visible;
   handle.hidden=!playing;
@@ -346,9 +367,16 @@ const projectionMode = (() => {
   const radius = Math.round(parseFloat(getComputedStyle(stage).borderTopLeftRadius) * ratio);
   const dialogs=[...document.querySelectorAll('dialog[open]')];
   const overlays=dialogs.slice();
+  let dockTab=null;
   if(phase()==='playing'&&!captured){
    if(sidebar.getBoundingClientRect().right>0)overlays.push(sidebar);
-   if(!handle.hidden)overlays.push(handle);
+   if(!handle.hidden&&!dialogs.length){
+    const b=handle.getBoundingClientRect();
+    const left=Math.round(b.left*ratio)-(expanded?Math.ceil(ratio):0);
+    dockTab={x:left,y:Math.round(b.top*ratio),width:Math.round(b.right*ratio)-left,
+     height:Math.round(b.height*ratio),open:expanded,light:document.documentElement.dataset.theme==='light'};
+    if(!handle.classList.contains('native-tab'))overlays.push(handle);
+   }
   }
   const cutouts=overlays.map(dialog=>{
    const b=dialog.getBoundingClientRect();
@@ -357,8 +385,9 @@ const projectionMode = (() => {
   });
   const active=device(sessionId());
   return {x,y,width,height,
-   radius,cutouts,showViewer:connected(active),
-   acceptInput:phase()==='playing'&&!dialogs.length,files:!!(liveTools(active)&&active.status.projection.files),showStats:statsEnabled(id),hotkeys:projectionKeys.values};
+   radius,cutouts,dockTab,showViewer:connected(active),
+   acceptInput:phase()==='playing'&&!dialogs.length,files:!!(liveTools(active)&&active.status.projection.files),showStats:statsEnabled(id),
+   statsFontPx:Math.min(72,Math.max(9,Math.round(12*ratio*(active?.status.projection?.statsScale??125)/100))),hotkeys:projectionKeys.values};
  }
 
  function sync(wantFullscreen = null, capture = false) {
@@ -371,6 +400,11 @@ const projectionMode = (() => {
    if(area&&capture)area.capture=true;
    const reply = await window.conwuProjectionSurface(area, false, wantFullscreen);
    surfacePlaced = !!area;
+   const nativeTab=!!reply?.nativeDock;
+   if(nativeTab!==handle.classList.contains('native-tab')){
+    handle.classList.toggle('native-tab',nativeTab);
+    schedule();
+   }
    fullscreen = !!reply?.fullscreen;
    if(area?.showViewer&&id===sessionId()&&id!==presentedSession&&reply?.attached&&validSize(reply.video)&&!reply.ended){
     presentedSession=id;
@@ -461,9 +495,34 @@ const projectionMode = (() => {
 
  if (desktop) {
   switcher.disabled = false;
-  switcher.addEventListener('click', () => {
-   if (page === 'projection') navigate(lastNetworkPage);
-   else enter();
+  let switching=false;
+  switcher.addEventListener('click', async () => {
+   if(switching)return;
+   switching=true;
+   const entering=page!=='projection',direction=entering?1:-1;
+   const animate=!matchMedia('(prefers-reduced-motion: reduce)').matches && sidebar.animate;
+   const before=sidebar.getBoundingClientRect().width;
+   const panels=()=>[...sidebar.children].filter(el=>el!==switcher&&el!==handle&&el.getClientRects().length);
+   const shift=(distance,opacity)=>({transform:'translateY('+distance+'px)',opacity});
+   try{
+    if(animate){
+     const leave=panels().map(el=>el.animate([shift(0,1),shift(-direction*22,0)],
+       {duration:125,easing:'ease-in',fill:'forwards'}));
+     await Promise.allSettled(leave.map(a=>a.finished));
+     leave.forEach(a=>a.cancel());
+    }
+    if(entering)enter();else navigate(lastNetworkPage);
+    if(animate){
+     const after=sidebar.getBoundingClientRect().width;
+     const options={duration:290,easing:'cubic-bezier(.2,.78,.23,1)'};
+     const motion=panels().map(el=>el.animate([shift(direction*32,0),shift(0,1)],options));
+     motion.push(sidebar.animate([{width:before+'px'},{width:after+'px'}],options));
+     await Promise.allSettled(motion.map(a=>a.finished));
+    }
+   }finally{
+    switching=false;
+    schedule();
+   }
   });
   for (const event of ['resize','scroll','focus','pageshow']) window.addEventListener(event,schedule,{passive:true});
   document.addEventListener('visibilitychange',()=>{if(document.hidden)void sync().catch(()=>{});else schedule();});

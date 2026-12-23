@@ -69,6 +69,10 @@ pub struct Settings {
     pub conwutun: Option<Box<crate::ct_desktop::Config>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ct_profile: Option<crate::ct_desktop::Profile>,
+    // Compact-code networks have a signed ConWU directory. Pre-provisioned
+    // CT jobs keep their independent credential and admission rules.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ct_mesh: bool,
     pub listen_port: u16,
     pub source_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +108,7 @@ impl Default for Settings {
             path_selection: "phantun-only".into(),
             conwutun: None,
             ct_profile: None,
+            ct_mesh: false,
             listen_port: 44680,
             source_port: 44691,
             local_port_range: None,
@@ -154,7 +159,7 @@ impl Settings {
         Ok(m)
     }
     pub fn validate(&self) -> Result<()> {
-        if self.is_ct() {
+        if self.is_ct() && !self.ct_mesh {
             if self.ct_profile.is_some() {
                 crate::ct_desktop::validate_selection(self)?;
                 if self.conwutun.is_none() {
@@ -163,7 +168,14 @@ impl Settings {
             }
             return self.ct_config()?.validate();
         }
-        ensure!(self.ct_profile.is_none(), "当前网络没有选择 Conwutun");
+        if self.ct_mesh {
+            use crate::ct_desktop::Profile::{Fast, Stealth};
+            ensure!(conwutun::nat::media_port(self.listen_port), "接收端口已被保留，请更换接收端口");
+            ensure!(self.is_ct() && self.conwutun.is_none() && !self.stream_flow_lanes
+                && matches!(self.ct_profile, Some(Fast | Stealth)), "请选择快速或隐蔽模式");
+        } else {
+            ensure!(self.ct_profile.is_none(), "当前网络没有选择 Conwutun");
+        }
         self.mode()?;
         ensure!(
             self.listen_port >= 1024
@@ -242,10 +254,12 @@ impl Settings {
         self.connection_source == "existing" || !self.manual_endpoint.is_empty()
     }
     pub fn approved(&self, profile: &Profile, name: &str, entries: &[Entry]) -> Value {
-        json!({"PathSelection":self.path_selection,"ConnectionSource":self.connection_source,"Entries":entries.iter().map(|e|json!({"PeerSlot":profile.member.slot,"Source":e.source})).collect::<Vec<_>>(),"EntryRefreshSeconds":self.entry_refresh_seconds,
+        let mut approved = json!({"PathSelection":self.path_selection,"ConnectionSource":self.connection_source,"Entries":entries.iter().map(|e|json!({"PeerSlot":profile.member.slot,"Source":e.source})).collect::<Vec<_>>(),"EntryRefreshSeconds":self.entry_refresh_seconds,
             "TcpStun":self.tcp_stun,"CoordinatorBackup":false,"Service":self.service,"CertificatePin":self.certificate_pin,"HostListenPort":self.listen_port,
             "StreamFlowLanes":self.stream_flow_lanes,"DisableSymmetricCollision":self.disable_symmetric_collision,
-            "NetworkName":name,"DiscoveryMode":self.discovery_mode,"PairingService":self.pairing_service,"PairingCertificatePin":self.pairing_certificate_pin,"PkarrGateways":self.pkarr_gateways})
+            "NetworkName":name,"DiscoveryMode":self.discovery_mode,"PairingService":self.pairing_service,"PairingCertificatePin":self.pairing_certificate_pin,"PkarrGateways":self.pkarr_gateways});
+        if self.ct_mesh { approved["CtProfile"] = json!(self.ct_profile); }
+        approved
     }
     pub fn inherit(&mut self, profile: &Profile, approved: &Value) -> Result<()> {
         ensure!(
@@ -253,6 +267,10 @@ impl Settings {
             "获批身份和主机协议不一致"
         );
         self.path_selection = format!("{}-only", profile.pair.mode);
+        self.ct_mesh = self.is_ct();
+        if self.ct_mesh {
+            self.ct_profile = Some(serde_json::from_value(approved["CtProfile"].clone())?);
+        }
         self.connection_source = approved["ConnectionSource"]
             .as_str()
             .unwrap_or("existing")
@@ -336,6 +354,7 @@ pub struct ProjectionSettings {
     pub file_browser: bool,
     pub clipboard: bool,
     pub show_stats: bool,
+    pub stats_scale: u16,
     pub video: ProjectionVideo,
 }
 impl Default for ProjectionSettings {
@@ -347,6 +366,7 @@ impl Default for ProjectionSettings {
             file_browser: false,
             clipboard: false,
             show_stats: false,
+            stats_scale: 125,
             video: ProjectionVideo::default(),
         }
     }
@@ -355,6 +375,7 @@ impl ProjectionSettings {
     pub fn validate(self, network: &Settings) -> Result<()> {
         ensure!(self.port >= 1024 && (!self.allowed || ![network.source_port, network.listen_port].contains(&self.port)),
             "Projection 端口须为1024–65535，启用远控时须与组网端口区分");
+        ensure!(matches!(self.stats_scale, 80 | 100 | 125 | 150 | 175 | 200), "请选择有效的性能统计大小");
         self.video.validate()
     }
 }
@@ -520,8 +541,13 @@ pub struct Network {
     pub bootstrap: Vec<String>,
 }
 impl Network {
+    pub fn host_port(&self) -> u16 {
+        self.approved_settings.as_ref().and_then(|v| v["HostListenPort"].as_u64())
+            .and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024)
+            .unwrap_or_else(|| Settings::default().listen_port)
+    }
     pub(crate) fn desktop_pair(&self) -> bool {
-        self.created_here && self.profile.is_none() && self.settings.is_ct()
+        self.created_here && self.profile.is_none() && self.settings.is_ct() && !self.settings.ct_mesh
     }
     pub fn is_join_request(&self) -> bool {
         !self.created_here && self.profile.is_none() && self.enabled
@@ -579,6 +605,8 @@ pub struct PendingDeparture {
     pub owner_key: String,
     pub mode: String,
     pub entries: Vec<Entry>,
+    #[serde(default)]
+    pub entry_port: Option<u16>,
     pub bootstrap: Vec<String>,
     #[serde(default = "default_gateways")]
     pub pkarr_gateways: Vec<String>,

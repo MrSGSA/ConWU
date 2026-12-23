@@ -76,12 +76,16 @@ parser.add_argument('--verify-raw-retry', action='store_true', help='Drop peer T
 parser.add_argument('--verify-next-raw-candidate', action='store_true', help='With --verify-raw-retry, reserve the reachable mapping for a later candidate')
 parser.add_argument('--app', type=Path, default=root / 'out/rust-target-linux/debug/conwu')
 parser.add_argument('--components', type=Path, default=root / 'out/rust-components-linux')
-parser.add_argument('modes', nargs='*', choices=['tcp', 'phantun', 'mimic'])
+parser.add_argument('--ct-profile', choices=['d-fast', 'd-stealth'], default='d-fast')
+parser.add_argument('--ct-loss', action='store_true', help='Drop a single CT record on each path and verify the next datagram on real TUNs')
+parser.add_argument('modes', nargs='*', choices=['tcp', 'phantun', 'mimic', 'conwutun'])
 args = parser.parse_args()
 real_tun, assisted, managed = args.tun, args.assisted, args.managed
 modes = args.modes or (['tcp'] if args.ipv6 else ['tcp', 'phantun', 'mimic'])
-if args.ipv6 and (assisted or managed or any(mode != 'tcp' for mode in modes)):
-    raise ValueError('IPv6 currently covers direct TCP, without IPv4 assistance flags')
+if args.ct_loss and (not args.tun or modes != ['conwutun']):
+    raise ValueError('--ct-loss requires --tun and only conwutun')
+if args.ipv6 and (assisted or managed or any(mode not in ('tcp', 'conwutun') for mode in modes)):
+    raise ValueError('IPv6 covers direct TCP and Conwutun, without IPv4 assistance flags')
 if args.host_igd and (not args.nat or len(modes) != 1 or modes[0] != 'tcp'):
     raise ValueError('--host-igd requires --nat and exactly one TCP mode')
 if args.nat and (assisted == args.host_igd or managed or args.ipv6):
@@ -207,12 +211,17 @@ try:
         pin = rpc(coordinator_index, {'method': '_status'})['status']['coordinator']['certificatePin']
     for offset, mode in enumerate(modes):
         begin = time.monotonic()
-        listen = 48000 + offset * 10
+        listen = (45680 if mode == 'conwutun' else 48000) + offset * 10
         raw_wan_port = listen + 2000 if args.verify_next_raw_candidate else listen
         settings = rpc(0, {'method': '_status'})['status']['networkDefaults']
         settings.update(pathSelection=mode + '-only', connectionSource='existing', discoveryMode='existing', listenPort=listen, sourcePort=listen + 1, existingEntries=[{'peerSlot': 0, 'source': '192.0.2.1:' + str(listen)}])
         if args.ipv6:
             settings['existingEntries'] = [{'peerSlot': 0, 'source': '[fd42:7465:7374::1]:' + str(listen)}]
+        if mode == 'conwutun':
+            # Use the same bare addresses and defaults as the network editor.
+            settings.update(ctMesh=True, ctProfile=args.ct_profile, entryRefreshSeconds=60,
+                            tcpStun=[], service='', certificatePin='', streamFlowLanes=False,
+                            existingEntries=[dict(peerSlot=0, source='fd42:7465:7374::1' if args.ipv6 else '192.0.2.1')])
         if assisted:
             settings.update(connectionSource='custom', discoveryMode='coordinator', service=f'https://{coordinator_address}:1145', certificatePin=pin, existingEntries=[], tcpStun=[f'{coordinator_address}:1145'], disableGatewayMapping=True)
         if args.host_igd:
@@ -251,7 +260,9 @@ try:
         join_code = host_pair.get('shareCode') or host_pair['code']
         if args.ipv6:
             assert len(host_pair['code'].replace('-', '')) == 36
-        measure_syn = args.nat and assisted and mode == 'tcp'
+        elif mode == 'conwutun' and not assisted:
+            assert len(host_pair['code'].replace('-', '')) == 16
+        measure_syn = args.nat and assisted and mode in ('tcp', 'conwutun')
         if measure_syn:
             host_port = int(endpoint.rsplit(':', 1)[1])
             watch_peer_syn(3, '198.51.100.1', 'sport', host_port)
@@ -329,6 +340,9 @@ try:
         if managed:
             wait('authenticated SLN1 selection ' + mode, lambda: (row(0, host).get('managedTraversal') or {}).get('selected') and (row(1, guest).get('managedTraversal') or {}).get('selected'))
         h, g = row(0, host), row(1, guest)
+        if args.ct_loss:
+            from lab.conwutun.desktop_loss import verify
+            loss = verify(names[:2], [h['virtualIp'], g['virtualIp']], args.ct_profile, args.ipv6, args.nat)
         if real_tun:
             for index, target in [(0, g['virtualIp']), (1, h['virtualIp'])]:
                 run('ip', 'netns', 'exec', names[index], 'ping', '-n', '-c', '3', '-W', '2', target)
@@ -377,6 +391,10 @@ try:
             results[-1]['guestRestartSeconds'] = restart_seconds
         if args.host_igd:
             results[-1].update(unsolicitedHostEntryBlocked=False, hostAssignedExternalPort=51000, hostListenPort=48000)
+        if mode == 'conwutun':
+            results[-1]['profile'] = args.ct_profile
+            if args.ct_loss:
+                results[-1]['loss'] = loss
         if measure_syn:
             results[-1]['outboundPeerSynBeforeApproval'] = syn
         if args.verify_member_round:
@@ -388,7 +406,7 @@ try:
             results[-1]['outboundPeerSynAfterRetry'] = raw_syn
         print(json.dumps(results[-1]), flush=True)
     result_name = ('nat-' if args.nat else '') + ('host-igd-' if args.host_igd else 'ipv6-' if args.ipv6 else 'managed-' if managed else 'assisted-' if assisted else '') + ('tun-lab-result.json' if real_tun else 'native-lab-result.json')
-    result_directory = directory if args.verify_raw_retry else root / 'out'
+    result_directory = directory if args.verify_raw_retry or args.ct_loss else root / 'out'
     (result_directory / result_name).write_text(json.dumps(results, indent=2))
 finally:
     for index in range(len(processes)):

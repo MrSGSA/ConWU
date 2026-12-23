@@ -15,10 +15,18 @@ pub fn valid_mode(mode: &str) -> bool {
 pub fn stream_mode(mode: &str) -> bool {
     mode == "tcp"
 }
+pub fn ipv6_entry_mode(mode: &str) -> bool {
+    matches!(mode, "tcp" | "conwutun")
+}
 pub fn supports_coordinated_direct_paths(mode: &str) -> bool {
     valid_mode(mode)
 }
 pub fn raw_tcp_mode(mode: &str) -> bool {
+    legacy_raw_prediction(mode) || mode == "conwutun"
+}
+/// Only the two original carriers negotiate the legacy prediction rounds.
+/// CT/1 batches require their own signed plan and observation receipts.
+pub fn legacy_raw_prediction(mode: &str) -> bool {
     matches!(mode, "phantun" | "mimic")
 }
 pub fn valid_endpoint(e: &SocketAddr) -> bool {
@@ -67,6 +75,12 @@ fn crc(bytes: &[u8]) -> u8 {
     }
     crc
 }
+// Give CT its own checksum domain. Header slots 5 and 13 alone would
+// otherwise revive retired invitation formats. This is only a typo check.
+// Device authentication remains mandatory after parsing the locator.
+fn checksum(bits: &[bool], mode: &str) -> u8 {
+    crc(&bytes(bits)) ^ if mode == "conwutun" { 0xc1 } else { 0 }
+}
 fn bits(value: u128, n: usize, out: &mut Vec<bool>) {
     for i in (0..n).rev() {
         out.push((value >> i) & 1 == 1)
@@ -105,6 +119,7 @@ impl DirectCode {
         );
         let (header, coordinated) = match self.mode.as_str() {
             "tcp" => (4, 14),
+            "conwutun" => (5, 13),
             "phantun" => (6, 12),
             "mimic" => (7, 10),
             _ => anyhow::bail!("unknown carrier"),
@@ -129,8 +144,8 @@ impl DirectCode {
             }
             IpAddr::V6(ip) => {
                 ensure!(
-                    stream_mode(&self.mode) && !self.punch && !self.coordinator,
-                    "IPv6 direct code requires TCP without IPv4 assistance flags"
+                    ipv6_entry_mode(&self.mode) && !self.punch && !self.coordinator,
+                    "invalid IPv6 direct-code mode or flags"
                 );
                 bits(1, 4, &mut out);
                 bits(header, 4, &mut out);
@@ -139,7 +154,7 @@ impl DirectCode {
         }
         bits(self.endpoint.port() as u128, 16, &mut out);
         bits(self.room.parse::<u128>()?, 20, &mut out);
-        let crc = crc(&bytes(&out));
+        let crc = checksum(&out, &self.mode);
         bits(crc as u128, 8, &mut out);
         let text: Vec<char> = out
             .chunks_exact(5)
@@ -180,19 +195,17 @@ impl DirectCode {
             matches!(value.len(), 80 | 180),
             "direct code must contain 16 or 36 symbols"
         );
-        let checksum = value.len() - 8;
-        let mut at = checksum;
-        ensure!(
-            take(&value, &mut at, 8) as u8 == crc(&bytes(&value[..checksum])),
-            "direct-code checksum mismatch"
-        );
-        at = 0;
+        let mut at = 0;
         let header = take(&value, &mut at, 4) as u8;
         let (mode, address, punch, coordinator) = if value.len() == 180 {
             ensure!(header == 1, "unsupported IPv6 code version");
-            ensure!(take(&value, &mut at, 4) == 4, "unsupported IPv6 carrier");
+            let mode = match take(&value, &mut at, 4) {
+                4 => "tcp",
+                5 => "conwutun",
+                _ => anyhow::bail!("unsupported IPv6 carrier"),
+            };
             (
-                "tcp",
+                mode,
                 IpAddr::V6(take(&value, &mut at, 128).into()),
                 false,
                 false,
@@ -200,6 +213,7 @@ impl DirectCode {
         } else {
             let mode = match header {
                 4 | 14 => "tcp",
+                5 | 13 => "conwutun",
                 6 | 12 => "phantun",
                 7 | 9 | 10 => "mimic",
                 _ => anyhow::bail!("unsupported direct-code carrier"),
@@ -213,6 +227,8 @@ impl DirectCode {
         };
         let port = take(&value, &mut at, 16) as u16;
         let room = take(&value, &mut at, 20);
+        let expected = checksum(&value[..at], mode);
+        ensure!(take(&value, &mut at, 8) as u8 == expected, "direct-code checksum mismatch");
         let code = Self {
             endpoint: SocketAddr::new(address, port),
             mode: mode.into(),
@@ -250,6 +266,16 @@ mod tests {
     }
 
     #[test]
+    fn conwutun_addresses_round_trip() -> Result<()> {
+        for addr in ["203.0.113.10:42000", "[2606:4700:4700::1111]:44680"] {
+            let code = DirectCode { endpoint: addr.parse()?, mode: "conwutun".into(),
+                room: "123456".into(), punch: false, coordinator: false };
+            assert_eq!(DirectCode::import(&code.issue()?)?, code);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retired_codes_are_rejected() {
         assert!(DirectCode::import("5JR0-E45A-840Y-4G12").is_err());
         assert!(DirectCode::import("7JR0-E45A-840Y-4G57").is_err());
@@ -263,7 +289,7 @@ mod tests {
 
     #[test]
     fn locator_only_room_keeps_sixteen_symbols() -> Result<()> {
-        for mode in ["tcp", "phantun", "mimic"] {
+        for mode in ["tcp", "phantun", "mimic", "conwutun"] {
             let code = DirectCode { endpoint: "0.0.0.0:1145".parse()?, mode: mode.into(),
                 room: "123456".into(), punch: false, coordinator: true };
             let text = code.issue()?;
